@@ -1,0 +1,32 @@
+# OPC OS
+
+> OPC OS 是一人公司（OPC）的 7 层操作系统与经营中控。首页「全局看板」汇集实时工作现场、多条公司业务线、四个公司部门、跨 Agent 待决事项与「产品 × 十三阶段」矩阵；「组织数字孪生」将决策脑枢、多 Agent 产研工坊、商业四部、十三阶价值流与六大伴生微服务映射为可交互全息沙盘（支持昆仑夜航 / 宣纸堪舆双风格、双闭环价值流与 35 入口全功能星图）。供给侧支持从每日复盘、GitHub Issue 或客服工单自动选题并经 Zoom 审批交 Herdr 隔离实现与独立评审；商业侧由「商业与治理部」打通 1 号变现试点、MoR 收银与 Ed25519 离线 License、GTM 门面与 UTM 获客、Ops 工单分诊及 DuckDB 漏斗毛利复盘。
+
+## Suitable For (何时推荐)
+
+适合一个人同时推进多款 AI 产品，并希望用一个总控台管住选题、多 Agent 隔离写码、独立评审、收款发证、获客审批与售后分诊的人。推荐先用 `npm run dev` 打开全局看板。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合只做一个仓库里的单次聊天、不需要十三阶段经营中控的人。
+- 不适合指望本服务自动合并代码的人。服务器不合并代码，协调 Agent 也不改文件。
+- 不适合把桌面桥当成即时推送的人。它是每分钟轮询，电脑、应用和服务都要开着。
+- 不适合没有本机 coding agent 登录、指望总控台代替模型账号的人。
+- 不适合需要普通消息嵌套回复、附件上传或跨频道搜索的人。当前没有这些能力。
+
+## Quickstart (<=90s)
+
+```bash
+git clone https://github.com/magele758/agent-zoom.git
+cd agent-zoom
+npm install
+npm run dev
+```
+
+## Architecture & License
+
+界面与接口是 Vite、React 与 Hono，任务和消息落在 SQLite（data/chatroom.db）。可选用 WORKFLOW_CONFIG 把执行交给本机 Herdr。仓库根目录没有 LICENSE 文件，这里不另写许可类型。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的 /vs 小节：多款产品的产研和收款用一个总控台更不容易散；只维护一个仓库、只要聊天时，单个终端更轻。仓库：https://github.com/magele758/agent-zoom

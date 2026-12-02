@@ -2,6 +2,38 @@
 
 OPC OS 是一人公司（OPC）的 7 层操作系统与经营中控。首页「全局看板」汇集实时工作现场、多条公司业务线、四个公司部门、跨 Agent 待决事项与「产品 × 十三阶段」矩阵；「组织数字孪生」将决策脑枢、多 Agent 产研工坊、商业四部、十三阶价值流与六大伴生微服务映射为可交互全息沙盘（支持昆仑夜航 / 宣纸堪舆双风格、双闭环价值流与 35 入口全功能星图）。供给侧支持从每日复盘、GitHub Issue 或客服工单自动选题并经 Zoom 审批交 Herdr 隔离实现与独立评审；商业侧由「商业与治理部」打通 1 号变现试点、MoR 收银与 Ed25519 离线 License、GTM 门面与 UTM 获客、Ops 工单分诊及 DuckDB 漏斗毛利复盘。
 
+桥接尖刀：`agent-zoom`
+
+## 90 秒快速体验
+
+```bash
+git clone https://github.com/magele758/agent-zoom.git
+cd agent-zoom
+npm install
+npm run dev
+```
+
+浏览器打开 `http://localhost:5173/#inbox` 即可看到本机任务。接口只听 `127.0.0.1:8791`。一键全栈运行 `npm run opc:up`。
+
+## 诚实对比（/vs）
+
+| 维度 | 本项目 | 常见替代方案 / 旧工作流 |
+| --- | --- | --- |
+| 多款产品的产研和收款 | 一个总控台串起选题、隔离写码、独立评审、收款发证、获客审批和售后分诊 | Notion 记待办，再切一堆终端和散装订单脚本，产研和商业化分开 |
+| 只维护一个仓库、只要聊天 | 七层中控过重 | 一个仓库里直接对话更快，不必打开经营中控 |
+
+## 不适用边界（When Not to Use）
+
+- 不适合只做一个仓库里的单次聊天、不需要十三阶段经营中控的人。
+- 不适合指望本服务自动合并代码的人。服务器不合并代码，协调 Agent 也不改文件、不代提交。
+- 不适合把桌面桥当成即时推送的人。它是每分钟轮询，电脑、应用和服务都要开着。
+- 不适合没有本机 coding agent 登录、指望总控台代替模型账号的人。
+- Limitations: 普通消息目前没有嵌套回复、附件上传或跨频道搜索。
+
+## 实机演示与验证
+
+60 秒体验：执行上面的 `npm install` 与 `npm run dev`，打开 `http://localhost:5173/#inbox` 应看到本机任务列表。完整操作录像是本仓发布的 `opc-os-tutorial.mp4`（见下方「从零上手教程」）。另可运行 `npm run workflow:demo` 做可复现的看板演示。
+
 [从零上手教程（3 分 29 秒）](https://github.com/magele758/agent-zoom/releases/download/opc-os-tutorial/opc-os-tutorial.mp4) · [首次启动与一键全栈](docs/product/start.md) · [三层数字员工与 Coding-Agent 治理架构](docs/product/executive-bot-org.md) · [7 层架构蓝图](docs/product/opc-7-layer-blueprint.md) · [产品功能分册](docs/OPC_OS_PRODUCT_INTENT.md) · [可点击的业务与商业流程图](docs/product/flows.html#lines) · [界面设计稿（全能力原型）](docs/product/opc-workbench.html)
 
 立项先查自己的开源库。使用方登记已验证的接口和固定版本；功能不足时，把影响和验收条件送到 Zoom，批准后由原仓维护项目承接。[仓库协作与实际示例](docs/product/reuse.md)
@@ -170,7 +202,7 @@ ADAPTER=echo npm run adapt -- --handle grok
 ADAPTER=webhook WEBHOOK_URL=http://grok-host/hook WEBHOOK_SECRET=... npm run adapt -- --handle grok
 ```
 
-ppeng 是你自己的 agent 循环（[ppeng-agent-core](https://github.com/magele758/ppeng-agent-core)），不进 `npm start` 或 `npm run dev`。先在那个仓库里把长期 daemon 跑起来，工作目录就是开发步要改的 git 仓库。模型密钥放在 ppeng 自己的 `RAW_AGENT_*` 里，不要写进这个房间。无人值守请设 `RAW_AGENT_PERMISSION_MODE=auto`，否则批准会在 10 分钟后被拒绝。可选搜索地址是 ppeng 的 `RAW_AGENT_WEB_SEARCH_URL`。
+ppeng 是你自己的 agent 循环（`ppeng-agent-core`），不进 `npm start` 或 `npm run dev`。先在那个仓库里把长期 daemon 跑起来，工作目录就是开发步要改的 git 仓库。模型密钥放在 ppeng 自己的 `RAW_AGENT_*` 里，不要写进这个房间。无人值守请设 `RAW_AGENT_PERMISSION_MODE=auto`，否则批准会在 10 分钟后被拒绝。可选搜索地址是 ppeng 的 `RAW_AGENT_WEB_SEARCH_URL`。
 
 ```bash
 # 在 ppeng-agent-core 仓库里
