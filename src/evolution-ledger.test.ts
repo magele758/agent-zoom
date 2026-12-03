@@ -548,6 +548,9 @@ test("strict ISO timestamps, backdated revalidations, non-live supersession, and
   assert.equal(isValidIsoTimestamp("2026"), false);
   assert.equal(isValidIsoTimestamp("2026-02-30T00:00:00Z"), false);
   assert.equal(isValidIsoTimestamp("2026-12-03 04:00:00"), false);
+  assert.equal(isValidIsoTimestamp("0000-02-29T00:00:00.000Z"), true);
+  assert.equal(isValidIsoTimestamp("1900-02-29T00:00:00.000Z"), false);
+  assert.equal(isValidIsoTimestamp("2000-02-29T00:00:00.000Z"), true);
   assert.equal(isValidIsoTimestamp("9999-12-31T23:59:59.999Z"), true);
   assert.equal(isValidIsoTimestamp("9999-12-31T23:59:59.999-01:00"), false);
   assert.equal(isValidIsoTimestamp("0000-01-01T00:00:00.000+01:00"), false);
@@ -568,6 +571,24 @@ test("strict ISO timestamps, backdated revalidations, non-live supersession, and
     fails(409, "evolution_timestamp_overflow"),
   );
   assert.equal(maxTsStore.get("evl_max_ts").entry.updatedAt, "9999-12-31T23:59:59.999Z");
+
+  // Superseding an already-inactive (superseded/reverted) entry at max timestamp must NOT throw overflow
+  maxTsStore.record(
+    sampleInput({
+      id: "evl_max_ts_historical",
+      status: "superseded",
+      createdAt: "9999-12-31T23:59:59.999Z",
+      updatedAt: "9999-12-31T23:59:59.999Z",
+    }),
+  );
+  const childOfHistorical = maxTsStore.record(
+    sampleInput({
+      id: "evl_child_of_max_historical",
+      supersedes: ["evl_max_ts_historical"],
+    }),
+  );
+  assert.equal(childOfHistorical.created, true);
+  assert.equal(maxTsStore.get("evl_max_ts_historical").entry.updatedAt, "9999-12-31T23:59:59.999Z");
 
   const db = openDatabase(":memory:");
   t.after(() => db.close());

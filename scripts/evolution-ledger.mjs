@@ -53,6 +53,13 @@ export function nextMonotonicTimestamp(prevUpdatedAt, candidateNow) {
   return candidateNow;
 }
 
+function daysInGregorianMonth(year, month) {
+  if (month === 2) {
+    return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 29 : 28;
+  }
+  return [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month];
+}
+
 export function isValidIsoTimestamp(raw) {
   const m = ISO_8601_RE.exec(raw);
   if (!m) return false;
@@ -63,7 +70,7 @@ export function isValidIsoTimestamp(raw) {
   const minute = Number(m[5]);
   const second = Number(m[6]);
   if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
-  const maxDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const maxDay = daysInGregorianMonth(year, month);
   if (day < 1 || day > maxDay) return false;
   if (m[8]) {
     const tzHour = Number(m[9]);

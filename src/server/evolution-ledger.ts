@@ -460,7 +460,8 @@ export class EvolutionLedgerStore {
         );
         for (const depId of entry.supersedes) {
           const dep = this.findRaw(depId);
-          updateStmt.run(dep ? nextMonotonicTimestamp(dep.updatedAt, now) : now, depId);
+          if (!dep || (dep.status !== "active" && dep.status !== "needs_revalidation")) continue;
+          updateStmt.run(nextMonotonicTimestamp(dep.updatedAt, now), depId);
         }
       }
 
