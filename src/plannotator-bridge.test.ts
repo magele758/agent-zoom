@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,6 +12,7 @@ import {
   CliPlannotatorTransport,
   PlannotatorBridgeService,
   PlannotatorCommandError,
+  PlannotatorUnavailableError,
   formatOpcRefAnchor,
   formatPlannotatorQuestion,
   mapRawReadThreadResponse,
@@ -1378,4 +1379,188 @@ test("reconcileStaleItems default git branch-merged check detects real merged br
     .get("dec_git_unmerged") as { status: string };
   assert.equal(mergedRow.status, "superseded");
   assert.equal(unmergedRow.status, "pending");
+});
+
+test("CliPlannotatorTransport omits agent_name and does not treat empty or malformed CLI JSON as offline", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "opc-plannotator-cli-"));
+  const bin = join(dir, "plannotator");
+  const modePath = join(dir, "mode.txt");
+  const logPath = join(dir, "calls.jsonl");
+  writeFileSync(modePath, "ok\n");
+  writeFileSync(
+    bin,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const modePath = ${JSON.stringify(modePath)};
+const logPath = ${JSON.stringify(logPath)};
+function mode() {
+  try { return fs.readFileSync(modePath, "utf8").trim(); } catch { return "ok"; }
+}
+function log(stdin) {
+  fs.appendFileSync(logPath, JSON.stringify({ args, stdin }) + "\\n");
+}
+function status() {
+  const current = mode();
+  if (current === "empty-status") return process.exit(0);
+  if (current === "bad-status") {
+    process.stdout.write("{");
+    return process.exit(0);
+  }
+  if (current === "offline-status") {
+    process.stderr.write("no_inbox: Inbox is off\\n");
+    return process.exit(1);
+  }
+  if (current === "nonoffline-status-error") {
+    process.stderr.write("warning: status glitch\\n");
+    return process.exit(1);
+  }
+  if (current === "stopped-status") {
+    process.stdout.write(JSON.stringify({ running: false, state: "stopped", reason: "dead_pid" }));
+    return process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({
+    running: true,
+    state: "running",
+    url: "http://localhost:53798/",
+    port: 53798,
+    version: "0.29.17",
+  }));
+  process.exit(0);
+}
+function call(stdin) {
+  log(stdin);
+  const current = mode();
+  if (current === "empty-call") return process.exit(0);
+  if (current === "bad-call") {
+    process.stdout.write("{");
+    return process.exit(0);
+  }
+  if (current === "offline-call") {
+    process.stderr.write("connection_refused: connect ECONNREFUSED 127.0.0.1:53798\\n");
+    return process.exit(1);
+  }
+  let body = {};
+  try { body = JSON.parse(stdin || "{}"); } catch { body = {}; }
+  if (Object.prototype.hasOwnProperty.call(body, "agent_name")) {
+    process.stderr.write("invalid_arguments: agent_name: not taken here, so nothing was sent. --session and this shell say who is calling.\\n");
+    return process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({
+    message_id: "msg_test",
+    thread_id: "msg_thread",
+    new_thread: true,
+    url: "http://localhost:53798/",
+  }));
+  process.exit(0);
+}
+if (args[0] === "inbox" && args[1] === "status") status();
+else {
+  let stdin = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => { stdin += chunk; });
+  process.stdin.on("end", () => call(stdin));
+}
+`,
+  );
+  chmodSync(bin, 0o755);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const transport = new CliPlannotatorTransport({
+    cliBin: bin,
+    sessionId: "sess-opc",
+    projectPath: dir,
+    timeoutMs: 5_000,
+  });
+
+  const sent = await transport.sendMessage({
+    body: "hello from opc",
+    subject: "digest",
+    thread: "OPC",
+    agentName: "OPC OS",
+  });
+  assert.equal(sent.messageId, "msg_test");
+
+  const calls = readFileSync(logPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { args: string[]; stdin: string });
+  const sendCall = calls.find((call) => call.args.includes("send_message"));
+  assert.ok(sendCall, "send_message must be invoked");
+  assert.ok(sendCall.args.includes("--session"));
+  assert.ok(sendCall.args.includes("sess-opc"));
+  const payload = JSON.parse(sendCall.stdin) as Record<string, unknown>;
+  assert.equal(Object.hasOwn(payload, "agent_name"), false);
+  assert.equal(payload.body, "hello from opc");
+  assert.equal(payload.project_path, dir);
+
+  writeFileSync(modePath, "empty-status\n");
+  const emptyHealth = await transport.healthCheck();
+  assert.equal(emptyHealth.available, true);
+  assert.equal(emptyHealth.running, false);
+  assert.equal(emptyHealth.state, "unknown");
+  assert.equal(emptyHealth.reason ?? null, null);
+
+  writeFileSync(modePath, "bad-status\n");
+  const badHealth = await transport.healthCheck();
+  assert.equal(badHealth.available, true);
+  assert.equal(badHealth.running, false);
+  assert.equal(badHealth.state, "unknown");
+  assert.equal(badHealth.reason ?? null, null);
+  assert.doesNotMatch(String(badHealth.reason), /Unexpected end of JSON input/);
+
+  writeFileSync(modePath, "nonoffline-status-error\n");
+  const warnHealth = await transport.healthCheck();
+  assert.equal(warnHealth.available, true);
+  assert.equal(warnHealth.state, "unknown");
+  assert.doesNotMatch(String(warnHealth.reason), /Unexpected end of JSON input/);
+
+  writeFileSync(modePath, "offline-status\n");
+  const offlineHealth = await transport.healthCheck();
+  assert.equal(offlineHealth.available, false);
+  assert.match(String(offlineHealth.reason), /no_inbox/);
+
+  writeFileSync(modePath, "stopped-status\n");
+  const stoppedHealth = await transport.healthCheck();
+  assert.equal(stoppedHealth.available, false);
+  assert.equal(stoppedHealth.running, false);
+  assert.equal(stoppedHealth.reason, "dead_pid");
+
+  writeFileSync(modePath, "empty-call\n");
+  const emptyCall = await transport.sendMessage({
+    body: "empty stdout",
+    agentName: "OPC OS",
+  });
+  assert.equal(emptyCall.messageId, "");
+
+  writeFileSync(modePath, "bad-call\n");
+  await assert.rejects(
+    () => transport.sendMessage({ body: "truncated", agentName: "OPC OS" }),
+    (err: unknown) => {
+      assert.ok(err instanceof PlannotatorCommandError);
+      assert.equal(err instanceof PlannotatorUnavailableError, false);
+      assert.equal(err.code, "invalid_json");
+      assert.doesNotMatch(err.message, /Unexpected end of JSON input/);
+      return true;
+    },
+  );
+
+  writeFileSync(modePath, "offline-call\n");
+  await assert.rejects(
+    () => transport.sendMessage({ body: "down", agentName: "OPC OS" }),
+    (err: unknown) => {
+      assert.ok(err instanceof PlannotatorUnavailableError);
+      assert.match(err.message, /ECONNREFUSED/);
+      return true;
+    },
+  );
+
+  const after = readFileSync(logPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { args: string[]; stdin: string });
+  for (const call of after) {
+    const body = JSON.parse(call.stdin) as Record<string, unknown>;
+    assert.equal(Object.hasOwn(body, "agent_name"), false);
+  }
 });

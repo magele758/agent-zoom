@@ -1023,6 +1023,66 @@ export interface CliPlannotatorTransportOptions {
   timeoutMs?: number;
 }
 
+function parseCliJson(raw: string): { ok: true; value: unknown } | { ok: false } {
+  const text = raw.trim();
+  if (!text) return { ok: false };
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function cliJsonObject(raw: string): Record<string, unknown> | null {
+  const parsed = parseCliJson(raw);
+  if (!parsed.ok || !parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+    return null;
+  }
+  return parsed.value as Record<string, unknown>;
+}
+
+/** Real Inbox-down signals. A JSON parse failure is not one of them. */
+function isPlannotatorOfflineSignal(code: string, detail: string): boolean {
+  const token = code.toLowerCase();
+  if (
+    token === "no_inbox" ||
+    token === "connection_refused" ||
+    token === "econnrefused" ||
+    token === "inbox_stopped"
+  ) {
+    return true;
+  }
+  return /\b(no_inbox|connection_refused|econnrefused|inbox_stopped)\b/i.test(detail);
+}
+
+function healthFromStatusJson(parsed: Record<string, unknown>, cliPath: string): PlannotatorHealth {
+  const running = Boolean(parsed.running);
+  return {
+    available: running,
+    running,
+    state: String(parsed.state ?? (running ? "running" : "stopped")),
+    url: typeof parsed.url === "string" ? parsed.url : null,
+    port: typeof parsed.port === "number" ? parsed.port : null,
+    version: typeof parsed.version === "string" ? parsed.version : null,
+    cliPath,
+    reason: typeof parsed.reason === "string" ? parsed.reason : running ? null : "inbox_stopped",
+  };
+}
+
+/** Status stdout was empty or not JSON, and stderr did not say the Inbox is down. */
+function healthFromUnparsedStatus(cliPath: string): PlannotatorHealth {
+  return {
+    available: true,
+    running: false,
+    state: "unknown",
+    url: null,
+    port: null,
+    version: null,
+    cliPath,
+    reason: null,
+  };
+}
+
 /**
  * Sanctioned local Plannotator transport backed by `plannotator inbox status --json`
  * and `plannotator inbox call <action> -`.
@@ -1048,53 +1108,40 @@ export class CliPlannotatorTransport implements PlannotatorTransport {
         timeout: Math.min(this.timeoutMs, 5_000),
         maxBuffer: 1024 * 1024,
       });
-      const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
-      const running = Boolean(parsed.running);
-      return {
-        available: running,
-        running,
-        state: String(parsed.state ?? (running ? "running" : "stopped")),
-        url: typeof parsed.url === "string" ? parsed.url : null,
-        port: typeof parsed.port === "number" ? parsed.port : null,
-        version: typeof parsed.version === "string" ? parsed.version : null,
-        cliPath: this.cliBin,
-        reason: typeof parsed.reason === "string" ? parsed.reason : running ? null : "inbox_stopped",
-      };
+      const parsed = cliJsonObject(typeof stdout === "string" ? stdout : "");
+      if (!parsed) return healthFromUnparsedStatus(this.cliBin);
+      return healthFromStatusJson(parsed, this.cliBin);
     } catch (err) {
       const e = err as { code?: string | number; stdout?: string; stderr?: string; message?: string };
-      // `plannotator inbox status --json` may exit non-zero while still writing JSON on stdout
-      if (typeof e.stdout === "string" && e.stdout.trim().startsWith("{")) {
-        try {
-          const parsed = JSON.parse(e.stdout.trim()) as Record<string, unknown>;
-          const running = Boolean(parsed.running);
-          return {
-            available: running,
-            running,
-            state: String(parsed.state ?? "stopped"),
-            url: typeof parsed.url === "string" ? parsed.url : null,
-            port: typeof parsed.port === "number" ? parsed.port : null,
-            version: typeof parsed.version === "string" ? parsed.version : null,
-            cliPath: this.cliBin,
-            reason: typeof parsed.reason === "string" ? parsed.reason : "inbox_stopped",
-          };
-        } catch {
-          // fall through to unavailable
-        }
+      if (e.code === "ENOENT") {
+        return {
+          available: false,
+          running: false,
+          state: "unavailable",
+          url: null,
+          port: null,
+          version: null,
+          cliPath: this.cliBin,
+          reason: "plannotator_cli_not_found",
+        };
       }
-      const reason =
-        e.code === "ENOENT"
-          ? "plannotator_cli_not_found"
-          : (e.stderr?.trim() || e.message || "plannotator_status_failed").slice(0, 240);
-      return {
-        available: false,
-        running: false,
-        state: "unavailable",
-        url: null,
-        port: null,
-        version: null,
-        cliPath: this.cliBin,
-        reason,
-      };
+      // Non-zero `inbox status --json` can still print a usable status object.
+      const parsed = cliJsonObject(typeof e.stdout === "string" ? e.stdout : "");
+      if (parsed) return healthFromStatusJson(parsed, this.cliBin);
+      const stderr = e.stderr?.trim() ?? "";
+      if (isPlannotatorOfflineSignal("", stderr)) {
+        return {
+          available: false,
+          running: false,
+          state: "unavailable",
+          url: null,
+          port: null,
+          version: null,
+          cliPath: this.cliBin,
+          reason: (stderr || "plannotator_status_failed").slice(0, 240),
+        };
+      }
+      return healthFromUnparsedStatus(this.cliBin);
     }
   }
 
@@ -1172,7 +1219,7 @@ export class CliPlannotatorTransport implements PlannotatorTransport {
       const codeMatch = /^([a-z0-9_]+):\s*(.*)$/i.exec(stderr);
       const errCode = codeMatch ? codeMatch[1] : "plannotator_call_failed";
       const errMsg = codeMatch ? codeMatch[2] || stderr : stderr || `exit ${exitCode}`;
-      if (errCode === "no_inbox" || errCode === "connection_refused") {
+      if (isPlannotatorOfflineSignal(errCode, stderr)) {
         throw new PlannotatorUnavailableError(errMsg);
       }
       throw new PlannotatorCommandError(errCode, errMsg, exitCode);
@@ -1181,14 +1228,22 @@ export class CliPlannotatorTransport implements PlannotatorTransport {
     if (!stdout) {
       return {} as T;
     }
-    return JSON.parse(stdout) as T;
+    const parsed = parseCliJson(stdout);
+    if (!parsed.ok) {
+      throw new PlannotatorCommandError(
+        "invalid_json",
+        `plannotator inbox call ${action} 返回了无法解析的 JSON`,
+        exitCode,
+      );
+    }
+    return parsed.value as T;
   }
 
   async sendMessage(input: PlannotatorSendMessageInput): Promise<PlannotatorSendMessageResult> {
+    // Identity is `--session` (and the calling shell). The CLI rejects `agent_name` in this JSON.
     const payload: Record<string, unknown> = {
       body: input.body,
       project_path: input.projectPath || this.projectPath,
-      agent_name: input.agentName || "OPC OS",
     };
 
     if (input.replyTo) {

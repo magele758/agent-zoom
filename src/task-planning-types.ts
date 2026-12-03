@@ -9,6 +9,7 @@ export type PlanningTaskType = (typeof PLANNING_TASK_TYPES)[number];
 
 export const PLANNING_TASK_STATUSES = [
   "todo",
+  "designing",
   "assigned",
   "in_progress",
   "pr_open",

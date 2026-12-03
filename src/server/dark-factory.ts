@@ -12,6 +12,7 @@ import {
   type AgentRecord,
   type AgentRegistryStatus,
   type AgentRunRecord,
+  type ReferenceRepoContext,
   type AgentRunStatus,
   type AgentRunVerification,
   type AgentType,
@@ -159,6 +160,18 @@ const dispatchSchema = z.object({
   forceNew: z.boolean().default(false),
   bypassCooldown: z.boolean().default(false),
   isEmergency: z.boolean().default(false),
+  referenceRepos: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(160),
+        repoPath: z.string().trim().min(1).max(500),
+        branch: z.string().trim().max(200).nullable().optional(),
+        role: z.enum(["upstream", "reference"]).default("reference"),
+        summary: z.string().max(1000).optional(),
+      }),
+    )
+    .max(8)
+    .optional(),
 });
 
 const cleanupWorktreesSchema = z
@@ -205,6 +218,39 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function parseReferenceRepos(raw: unknown): ReferenceRepoContext[] {
+  const parsed = safeJsonParse<unknown>(raw, []);
+  if (!Array.isArray(parsed)) return [];
+  const repos: ReferenceRepoContext[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? rec.name.trim() : "";
+    const repoPath = typeof rec.repoPath === "string" ? rec.repoPath.trim() : "";
+    if (!name || !repoPath) continue;
+    const role = rec.role === "upstream" ? "upstream" : "reference";
+    const branch = rec.branch == null ? null : typeof rec.branch === "string" ? rec.branch : null;
+    const repo: ReferenceRepoContext = { name, repoPath, role, branch };
+    if (typeof rec.summary === "string") repo.summary = rec.summary;
+    repos.push(repo);
+  }
+  return repos;
+}
+
+function formatReferenceRepoPrompt(repos: ReferenceRepoContext[] | undefined): string {
+  if (!repos || repos.length === 0) return "";
+  const lines = repos.map((repo) => {
+    const branch = typeof repo.branch === "string" && repo.branch.trim() ? repo.branch.trim() : "未指定";
+    const role = repo.role === "upstream" ? "upstream" : "reference";
+    return `- [${role}] ${repo.name}: ${repo.repoPath} (branch: ${branch}) — ${repo.summary ?? ""}`;
+  });
+  return (
+    "\n\n## 跨仓只读参考上下文（Reference Repositories）\n" +
+    "以下仓库仅供只读查阅契约、接口或上游变更，严禁修改这些参考仓库里的任何文件；所有代码修改必须在当前 worktree 完成：\n" +
+    lines.join("\n")
+  );
 }
 
 function normalizeRelPath(input: string): string {
@@ -348,6 +394,7 @@ export function buildSandboxEnv(options: {
   worktreePath: string;
   branchName?: string | null;
   prompt?: string;
+  referenceRepos?: ReferenceRepoContext[];
   baseEnv?: NodeJS.ProcessEnv;
   explicitEnv?: Record<string, string>;
 }): NodeJS.ProcessEnv {
@@ -367,6 +414,9 @@ export function buildSandboxEnv(options: {
   }
   if (options.prompt !== undefined) {
     env.OPC_TASK_PROMPT = options.prompt;
+  }
+  if (options.referenceRepos && options.referenceRepos.length > 0) {
+    env.OPC_REFERENCE_REPOS_JSON = JSON.stringify(options.referenceRepos);
   }
 
   if (options.explicitEnv) {
@@ -649,6 +699,7 @@ function rowToRun(row: Record<string, unknown>): AgentRunRecord {
     autoCreatePr: Number(row.auto_create_pr ?? 0) === 1,
     verifyCommand: String(row.verify_command ?? ""),
     verification: safeJsonParse<AgentRunVerification | null>(row.verification_json, null),
+    referenceRepos: parseReferenceRepos(row.reference_repos_json),
     startedAt: row.started_at == null ? null : String(row.started_at),
     completedAt: row.completed_at == null ? null : String(row.completed_at),
     createdAt: String(row.created_at),
@@ -760,6 +811,7 @@ export class DarkFactoryStore {
         auto_create_pr INTEGER NOT NULL DEFAULT 0,
         verify_command TEXT NOT NULL DEFAULT '',
         verification_json TEXT,
+        reference_repos_json TEXT NOT NULL DEFAULT '[]',
         started_at TEXT,
         completed_at TEXT,
         created_at TEXT NOT NULL,
@@ -810,6 +862,11 @@ export class DarkFactoryStore {
     }
     if (!cols.has("herdr_space")) {
       this.db.exec("ALTER TABLE opc_agent_runs ADD COLUMN herdr_space TEXT");
+    }
+    if (!cols.has("reference_repos_json")) {
+      this.db.exec(
+        "ALTER TABLE opc_agent_runs ADD COLUMN reference_repos_json TEXT NOT NULL DEFAULT '[]'",
+      );
     }
 
     const auditCols = new Set(
@@ -1312,8 +1369,9 @@ export class DarkFactoryStore {
           token_used, cost_usd,
           retry_count, log_file_path, error_summary, error_message, pr_url, changed_files,
           protected_violations, circuit_breaker_reason, auto_create_pr, verify_command, verification_json,
+          reference_repos_json,
           started_at, completed_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'queued', NULL, ?, NULL, NULL, 0, 0, 0, NULL, NULL, NULL, NULL, '[]', '[]', NULL, ?, ?, NULL, NULL, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'queued', NULL, ?, NULL, NULL, 0, 0, 0, NULL, NULL, NULL, NULL, '[]', '[]', NULL, ?, ?, NULL, ?, NULL, NULL, ?, ?)
         ON CONFLICT(id) DO NOTHING`,
       )
       .run(
@@ -1328,6 +1386,7 @@ export class DarkFactoryStore {
         executionHost,
         input.autoCreatePr ? 1 : 0,
         resolvedVerifyCommand,
+        JSON.stringify(input.referenceRepos ?? []),
         ts,
         ts,
       );
@@ -1570,14 +1629,16 @@ export class DarkFactoryStore {
       taskDescription: string;
       worktreePath: string;
       branchName: string;
+      referenceRepos?: ReferenceRepoContext[];
     },
   ): { command: string; args: string[]; renderedPrompt: string } {
     const hasPromptTemplate = Boolean(agent.promptTemplate.trim());
-    const renderedPrompt = hasPromptTemplate
-      ? renderPromptTemplate(agent.promptTemplate, vars)
-      : vars.taskDescription
-        ? `${vars.taskTitle}\n\n${vars.taskDescription}`
-        : vars.taskTitle;
+    const renderedPrompt =
+      (hasPromptTemplate
+        ? renderPromptTemplate(agent.promptTemplate, vars)
+        : vars.taskDescription
+          ? `${vars.taskTitle}\n\n${vars.taskDescription}`
+          : vars.taskTitle) + formatReferenceRepoPrompt(vars.referenceRepos);
 
     const rawTokens = splitCommandArgs(agent.cliCommand);
     let usedPromptPlaceholder = false;
@@ -1796,6 +1857,7 @@ export class DarkFactoryStore {
         taskDescription: run.taskDescription,
         worktreePath: workspace.workdir,
         branchName: workspace.branchName ?? "",
+        referenceRepos: run.referenceRepos,
       });
 
       const explicitEnv =
@@ -1813,6 +1875,7 @@ export class DarkFactoryStore {
         worktreePath: workspace.workdir,
         branchName: workspace.branchName,
         prompt: spawnSpec.renderedPrompt,
+        referenceRepos: run.referenceRepos,
         explicitEnv,
       });
 
@@ -1936,6 +1999,9 @@ export class DarkFactoryStore {
       `OPC_BRANCH=${workspace.branchName ?? ""}`,
       "HFLOW_WORKER=1",
     ];
+    if (typeof env.OPC_REFERENCE_REPOS_JSON === "string" && env.OPC_REFERENCE_REPOS_JSON.length > 0) {
+      envPairs.push(`OPC_REFERENCE_REPOS_JSON=${env.OPC_REFERENCE_REPOS_JSON}`);
+    }
     if (agent.config && typeof agent.config.env === "object" && agent.config.env !== null) {
       for (const [k, v] of Object.entries(agent.config.env as Record<string, unknown>)) {
         if (typeof v === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
@@ -2321,23 +2387,31 @@ export class DarkFactoryStore {
     let systemMessage = `完工检测通过：新 commit ${postVerifyChanges.newCommitCount} 个，变更文件 ${postVerifyChanges.changedFiles.length} 个。`;
 
     if (run.autoCreatePr && workspace.branchName) {
-      const prAttempt = await this.tryPushAndCreatePr({
-        runId: run.id,
-        taskTitle: run.taskTitle,
-        taskDescription: run.taskDescription,
-        workdir: workspace.workdir,
-        branchName: workspace.branchName,
-        newCommitCount: postVerifyChanges.newCommitCount,
-        dirtyFiles: postVerifyChanges.dirtyFiles,
-        changedFiles: postVerifyChanges.changedFiles,
-      });
+      try {
+        const prAttempt = await this.tryPushAndCreatePr({
+          runId: run.id,
+          taskTitle: run.taskTitle,
+          taskDescription: run.taskDescription,
+          workdir: workspace.workdir,
+          branchName: workspace.branchName,
+          newCommitCount: postVerifyChanges.newCommitCount,
+          dirtyFiles: postVerifyChanges.dirtyFiles,
+          changedFiles: postVerifyChanges.changedFiles,
+        });
 
-      if (prAttempt.ok) {
-        prUrl = prAttempt.prUrl;
-        finalStatus = "pr_open";
-        systemMessage = `已自动推送分支并创建 PR：${prUrl}`;
-      } else {
-        systemMessage = `${systemMessage}（自动建 PR 跳过/失败：${prAttempt.reason}，可稍后手动建 PR）`;
+        if (prAttempt.ok) {
+          prUrl = prAttempt.prUrl;
+          finalStatus = "pr_open";
+          systemMessage = `已自动推送分支并创建 PR：${prUrl}`;
+        } else {
+          finalStatus = "completed";
+          systemMessage = `${systemMessage}（自动建 PR 跳过/失败：${prAttempt.reason}，可稍后手动建 PR）`;
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        prUrl = null;
+        finalStatus = "completed";
+        systemMessage = `${systemMessage}（自动建 PR 跳过/失败：${reason}，本地验证已通过，可稍后手动建 PR）`;
       }
     }
 
@@ -2742,6 +2816,7 @@ export class DarkFactoryStore {
       autoCreatePr: original.autoCreatePr,
       verifyCommand: original.verifyCommand || undefined,
       executionHost: original.executionHost,
+      referenceRepos: original.referenceRepos,
     });
   }
 

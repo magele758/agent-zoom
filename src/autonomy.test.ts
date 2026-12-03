@@ -221,3 +221,113 @@ test("想法只填验证问题，提交指定项目后按原来源排队，推�
     assert.deepEqual(launches,[]);
   } finally { restart.close(); }
 });
+
+function planCard(run: WorkflowDetail) {
+  const card = run.cards.find(item => item.kind === "plan" && item.status === "open");
+  assert.ok(card);
+  return card;
+}
+
+function snapshotOf(db: ReturnType<typeof fixture>["db"], runId: string) {
+  return db.prepare("SELECT snapshot FROM workflow_runs WHERE id=?").get(runId) as { snapshot: string };
+}
+
+test("未修订的 plan changes 在阈值内占槽，超过 24 小时后释放", t => {
+  const { items, flow, db } = fixture(t);
+  const stuck = items.add(example("stuck", 5));
+  const next = items.add(example("next", 1));
+  const selected = items.select("testproject")!;
+  assert.equal(selected.id, stuck.id);
+  const run = flow.get(selected.runId!);
+  const card = planCard(run);
+  flow.decide(run.id, { revision: card.revision, cardId: card.id, action: "changes", note: "请修订计划" }, "bot:rd-vp");
+  assert.equal(flow.get(run.id).attempts.length, 0);
+  assert.equal(items.advanceDispatch(next.id).status, "queue");
+  const stored = JSON.parse(snapshotOf(db, run.id).snapshot) as { events: Array<{ kind: string; at: string }> };
+  const at = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+  assert.ok(stored.events.some(event => event.kind === "decision_changes"));
+  for (const event of stored.events) if (event.kind === "decision_changes") event.at = at;
+  db.prepare("UPDATE workflow_runs SET snapshot=? WHERE id=?").run(JSON.stringify(stored), run.id);
+  const advanced = items.advanceDispatch(next.id);
+  assert.equal(advanced.status, "plan");
+  assert.ok(advanced.runId);
+  assert.notEqual(advanced.runId, run.id);
+});
+
+test("缺失的工作流运行会释放项目槽位", t => {
+  const { items, db } = fixture(t);
+  items.add(example("gone", 5));
+  const next = items.add(example("follow", 2));
+  const selected = items.select("testproject")!;
+  db.exec("PRAGMA foreign_keys = OFF");
+  db.prepare("DELETE FROM workflow_runs WHERE id=?").run(selected.runId);
+  db.exec("PRAGMA foreign_keys = ON");
+  const advanced = items.advanceDispatch(next.id);
+  assert.equal(advanced.status, "plan");
+  assert.ok(advanced.runId);
+  assert.notEqual(advanced.runId, selected.runId);
+});
+
+test("取消的运行释放槽位，失败事件不会", t => {
+  const { items, db } = fixture(t);
+  items.add(example("live", 5));
+  const waiting = items.add(example("wait", 1));
+  const selected = items.select("testproject")!;
+  const failed = JSON.parse(snapshotOf(db, selected.runId!).snapshot) as { events: Array<{ kind: string; at: string; revision: number; note: string }> };
+  failed.events.push({ at: new Date().toISOString(), kind: "failed", revision: 1, note: "检查失败" });
+  db.prepare("UPDATE workflow_runs SET snapshot=? WHERE id=?").run(JSON.stringify(failed), selected.runId);
+  assert.equal(items.advanceDispatch(waiting.id).status, "queue");
+  const cancelled = JSON.parse(snapshotOf(db, selected.runId!).snapshot) as { events: Array<{ kind: string; at: string; revision: number; note: string }> };
+  cancelled.events.push({ at: new Date().toISOString(), kind: "cancelled", revision: 1, note: "已取消" });
+  db.prepare("UPDATE workflow_runs SET snapshot=? WHERE id=?").run(JSON.stringify(cancelled), selected.runId);
+  const advanced = items.advanceDispatch(waiting.id);
+  assert.equal(advanced.status, "plan");
+  assert.ok(advanced.runId);
+  assert.notEqual(advanced.runId, selected.runId);
+});
+
+test("阈值为 0 时立即释放未修订的 changes", t => {
+  const { db, flow } = fixture(t);
+  const items = new OpportunityStore(db, flow, { staleUnrevisedChangesMs: 0 });
+  items.add(example("stuck", 5));
+  const next = items.add(example("next", 1));
+  const selected = items.select("testproject")!;
+  const run = flow.get(selected.runId!);
+  const card = planCard(run);
+  flow.decide(run.id, { revision: card.revision, cardId: card.id, action: "changes", note: "请修订计划" }, "bot:rd-vp");
+  const advanced = items.advanceDispatch(next.id);
+  assert.equal(advanced.status, "plan");
+  assert.notEqual(advanced.runId, selected.runId);
+});
+
+test("已有更新版本的计划继续占槽", t => {
+  const { db, flow } = fixture(t);
+  const items = new OpportunityStore(db, flow, { staleUnrevisedChangesMs: 0 });
+  const older = items.add(example("older", 5));
+  const follower = items.add(example("follower", 1));
+  const active = items.select("testproject");
+  assert.equal(active?.id, older.id);
+  const activeRun = flow.get(active!.runId!);
+  const activeCard = planCard(activeRun);
+  flow.decide(activeRun.id, { revision: activeCard.revision, cardId: activeCard.id, action: "changes", note: "请修订计划" }, "bot:rd-vp");
+  flow.revise(activeRun.id, { baseRevision: 1, reason: "已补充来源", plan: activeRun.revisions[0].plan });
+  assert.equal(flow.get(activeRun.id).summary.revision, 2);
+  assert.equal(items.advanceDispatch(follower.id).status, "queue");
+  assert.equal(items.select("testproject")?.runId, active.runId);
+});
+
+test("autoEnable 会打开已绑定项目并开工，关闭时写明原因", t => {
+  const { db, flow, items } = fixture(t);
+  const enabled = new OpportunityStore(db, flow, { autoEnable: true });
+  const item = enabled.add(example("auto", 4));
+  assert.equal(enabled.projectInfo("testproject").enabled, false);
+  enabled.tick();
+  assert.equal(enabled.projectInfo("testproject").enabled, true);
+  assert.equal(enabled.projectInfo("testproject").problem, null);
+  assert.equal(enabled.list().opportunities.find(row => row.id === item.id)?.state, "selected");
+
+  const waiting = items.add({ ...example("waiting", 3), project: "second" });
+  items.tick();
+  assert.match(items.projectInfo("second").problem ?? "", /enabled: 0/);
+  assert.equal(items.list("second").opportunities.find(row => row.id === waiting.id)?.state, "queued");
+});

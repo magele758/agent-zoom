@@ -1,3 +1,7 @@
+import type { ReferenceRepoContext } from "./unified-dispatch-types.ts";
+
+export type { ReferenceRepoContext };
+
 export type AgentType = "cli" | "api" | "mcp";
 
 export type AgentRegistryStatus = "idle" | "running" | "error" | "disabled";
@@ -109,6 +113,7 @@ export interface AgentRunRecord {
   autoCreatePr: boolean;
   verifyCommand?: string;
   verification?: AgentRunVerification | null;
+  referenceRepos?: ReferenceRepoContext[];
   startedAt: string | null;
   completedAt: string | null;
   createdAt: string;
@@ -125,6 +130,7 @@ export interface DispatchRunInput {
   autoCreatePr?: boolean;
   verifyCommand?: string;
   executionHost?: AgentExecutionHost;
+  referenceRepos?: ReferenceRepoContext[];
 }
 
 export interface RunLogEntry {
