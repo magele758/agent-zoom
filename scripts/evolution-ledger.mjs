@@ -1109,8 +1109,9 @@ export function runCli(argv, io = {}) {
       const ledgerFile = resolveCliLedgerFile(values.file);
       let rawInput;
       if (values["json-input"] !== undefined) {
-        const mixedFlag = RECORD_FIELD_FLAGS.find((name) => {
+        const mixedFlag = [...RECORD_FIELD_FLAGS, "keep-superseded-active"].find((name) => {
           const v = values[name];
+          if (name === "keep-superseded-active") return v === true;
           return Array.isArray(v) ? v.length > 0 : v !== undefined;
         });
         if (mixedFlag) {
