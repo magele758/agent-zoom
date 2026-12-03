@@ -379,6 +379,54 @@ try {
     await expect(page.getByRole('heading', { name: /配置资产交付与真上线契约/ })).toBeVisible();
   }
   checks.push('战略表格在 1295px 和 390px 局部横向滚动，命令完整，操作可用');
+
+  await page.goto(base + '/#dispatch-hub');
+  const intake = page.getByRole('region', { name: '添加任务到待办' });
+  const toolbar = page.getByRole('group', { name: '看板工具' });
+  const settings = intake.getByRole('button', { name: '设置' });
+  const filters = toolbar.getByRole('button', { name: /^筛选/ });
+  const mode = intake.getByRole('combobox', { name: '入队解析模式' });
+  const priority = toolbar.getByRole('combobox', { name: '按优先级筛选' });
+  const draft = intake.getByRole('textbox', { name: '输入待办任务需求' });
+  await expect(page.getByTestId('four-stage-board')).toBeVisible();
+  for (const width of [982, 390]) {
+    await page.setViewportSize({ width, height: 805 });
+    const pinned = page.locator('.ewb-pinned-top');
+    const before = await pinned.boundingBox();
+    assert.ok((await intake.boundingBox()).height < 60 && (await toolbar.boundingBox()).height < 40);
+    await expect(mode).toBeHidden();
+    await settings.click();
+    await mode.selectOption('local_cli');
+    await expect(intake.getByRole('combobox', { name: '本地无头 CLI' })).toBeVisible();
+    assert.equal((await pinned.boundingBox()).height, before.height);
+    await mode.press('Escape');
+    await expect(settings).toBeFocused();
+    await filters.click();
+    await priority.selectOption('p10');
+    await expect(filters).toHaveText(/筛选\s*1/);
+    assert.equal((await pinned.boundingBox()).height, before.height);
+    const panel = await toolbar.locator('.ewb-dropdown-panel').boundingBox();
+    assert.ok(panel.x >= 0 && panel.x + panel.width <= width);
+    await toolbar.getByRole('searchbox').click();
+    await expect(priority).toBeHidden();
+    await filters.click();
+    await expect(priority).toHaveValue('p10');
+    await toolbar.getByRole('button', { name: '重置筛选' }).click();
+    await expect(priority).toHaveValue('all');
+    await filters.click();
+  }
+  await draft.fill('紧凑录入回归');
+  await settings.click();
+  await mode.selectOption('direct');
+  await draft.click();
+  await toolbar.getByRole('button', { name: /收起对话/ }).click();
+  await toolbar.getByRole('button', { name: /展开对话/ }).click();
+  await expect(draft).toHaveValue('紧凑录入回归');
+  await draft.press('Control+Enter');
+  await expect(draft).toHaveValue('');
+  await expect(page.getByRole('region', { name: 'Todo · 待办池' }).getByText('紧凑录入回归', { exact: true })).toBeVisible();
+  checks.push('工作台桌面和手机单行录入与筛选、浮层尺寸、键盘收起、条件重置、保留草稿和快捷键入队');
+
   assert.deepEqual(failures, [], '浏览器运行时异常');
   for (const check of checks) console.log('PASS ' + check);
   console.log(`PASS 浏览器无运行时异常；截图 ${output}`);

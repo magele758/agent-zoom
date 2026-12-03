@@ -8,6 +8,7 @@ import {
   type PipelineExecutorOption,
 } from "../../src/execution-pipeline-types";
 import { request } from "./api";
+import { WorkbenchDropdown } from "./WorkbenchDropdown";
 
 export interface IntakeChatBarProps {
   projects: string[];
@@ -26,20 +27,20 @@ const MODES: ReadonlyArray<{ key: IntakeSubmitMode; label: string; button: strin
   {
     key: "agent_home",
     label: "Agent Home 分析入队",
-    button: "分析并加入 Todo",
-    subtitle: "交给 Agent Home 在后台完成任务拆解、项目识别与队形模式解析，完成后自动发送到下方 Todo 列表",
+    button: "添加待办",
+    subtitle: "Agent Home 会识别项目、拆解需求，再加入待办。",
   },
   {
     key: "local_cli",
     label: "本地 CLI 无头分析",
-    button: "CLI 拆解入 Todo",
-    subtitle: "借鉴 Orca 无头复用模式：只读调用本机订阅 CLI（不新开杂乱终端 Tab），解析后自动加入下方 Todo 列表",
+    button: "CLI 入队",
+    subtitle: "本机 CLI 会以只读模式分析需求，再加入待办。",
   },
   {
     key: "direct",
     label: "直接加入 Todo",
-    button: "直接加入 Todo",
-    subtitle: "不等待 AI 分析，立即添加到下方 Todo · 待办池列表",
+    button: "直接入队",
+    subtitle: "按输入的原文立即创建待办。",
   },
 ];
 
@@ -170,60 +171,15 @@ export function IntakeChatBar(props: IntakeChatBarProps) {
 
   return (
     <section className="ewb-intake" aria-label="添加任务到待办">
-      <header className="ewb-intake-head">
-        <div className="ewb-intake-title">
-          <h2>添加任务到待办</h2>
-          <small>{activeMode.subtitle}</small>
-        </div>
-        <div className="ewb-provider-switch">
-          <div className="ewb-provider-switch" role="group" aria-label="入队解析模式">
-            {MODES.map((item) => {
-              const available =
-                item.key === "agent_home"
-                  ? agentHomeAvailable
-                  : item.key === "local_cli"
-                    ? localCliAvailable
-                    : true;
-              const dotColor = available === false ? "var(--ewb-muted)" : "#1d6b3a";
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  aria-pressed={mode === item.key}
-                  style={{ borderRadius: 999 }}
-                  onClick={() => setMode(item.key)}
-                >
-                  <span aria-hidden="true" style={{ color: dotColor }}>
-                    {available === false ? "○" : "●"}
-                  </span>{" "}
-                  {item.label}
-                </button>
-              );
-            })}
-          </div>
-          {onOpenQuickForm && (
-            <button type="button" onClick={onOpenQuickForm}>
-              快捷填单
-            </button>
-          )}
-        </div>
-      </header>
-
-      {error && (
-        <p role="alert" className="ewb-fallback-note">
-          {error}
-        </p>
-      )}
-
       <form className="ewb-intake-composer" onSubmit={(event) => void onSubmit(event)}>
         <textarea
           aria-label="输入待办任务需求"
           aria-keyshortcuts="Meta+Enter Control+Enter"
           value={text}
           maxLength={4000}
-          rows={2}
-          placeholder="输入需求，自动分析并进入下方 Todo 列表…（⌘ / Ctrl + Enter 提交）"
-          style={{ flex: "1 1 auto", minWidth: 0 }}
+          rows={1}
+          placeholder="输入待办任务…"
+          title="⌘ / Ctrl + Enter 提交，Enter 换行"
           readOnly={submitting}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
@@ -238,44 +194,53 @@ export function IntakeChatBar(props: IntakeChatBarProps) {
             }
           }}
         />
-        {projects.length > 0 && (
-          <select
-            aria-label="指定项目（选填）"
-            style={{ width: "auto", maxWidth: "min(100%, 15rem)" }}
-            value={projectHint}
-            disabled={submitting}
-            onChange={(event) => setProjectHint(event.target.value)}
-          >
-            <option value="">项目提示（自动识别）</option>
-            {projects.map((project) => (
-              <option key={project} value={project}>
-                {project}
-              </option>
-            ))}
-          </select>
-        )}
-        {mode === "local_cli" && (
-          <select
-            className="ewb-cli-executor"
-            aria-label="本地无头 CLI"
-            value={cliExecutor}
-            disabled={submitting}
-            onChange={(event) => setCliExecutor(event.target.value)}
-          >
-            <option value="auto">
-              自动优选{defaultCodingAgent ? `（默认：${defaultCodingAgent.name}）` : ""}
-            </option>
-            {codingAgents.map((agent) => (
-              <option key={agent.id} value={agent.id}>
-                {agent.name}{defaultExecutorId === agent.id ? " · 默认" : ""}
-              </option>
-            ))}
-          </select>
-        )}
-        <button className="ewb-btn-primary" type="submit" disabled={submitting || !text.trim()}>
+        <button className="ewb-btn-primary" type="submit" disabled={submitting || !text.trim()} title={`${activeMode.label}（⌘ / Ctrl + Enter）`}>
           {submitting ? "提交中…" : activeMode.button}
         </button>
+        <WorkbenchDropdown label="设置">
+          <label>
+            入队方式
+            <select aria-label="入队解析模式" value={mode} disabled={submitting} onChange={(e) => setMode(e.target.value as IntakeSubmitMode)}>
+              {MODES.map((item) => {
+                const unavailable = (item.key === "agent_home" && agentHomeAvailable === false)
+                  || (item.key === "local_cli" && localCliAvailable === false);
+                return <option key={item.key} value={item.key}>{item.label}{unavailable ? "（暂不可用）" : ""}</option>;
+              })}
+            </select>
+            <small>{activeMode.subtitle}</small>
+          </label>
+          {projects.length > 0 && (
+            <label>
+              目标项目
+              <select aria-label="指定项目（选填）" value={projectHint} disabled={submitting} onChange={(e) => setProjectHint(e.target.value)}>
+                <option value="">自动识别</option>
+                {projects.map((project) => <option key={project} value={project}>{project}</option>)}
+              </select>
+            </label>
+          )}
+          {mode === "local_cli" && (
+            <label>
+              本地 CLI
+              <select aria-label="本地无头 CLI" value={cliExecutor} disabled={submitting} onChange={(e) => setCliExecutor(e.target.value)}>
+                <option value="auto">
+                  自动优选{defaultCodingAgent ? `（默认：${defaultCodingAgent.name}）` : ""}
+                </option>
+                {codingAgents.map((agent) => (
+                  <option key={agent.id} value={agent.id}>
+                    {agent.name}{defaultExecutorId === agent.id ? " · 默认" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {onOpenQuickForm && (
+            <div className="ewb-dropdown-footer">
+              <button type="button" onClick={onOpenQuickForm}>快捷填单</button>
+            </div>
+          )}
+        </WorkbenchDropdown>
       </form>
+      {error && <p role="alert" className="ewb-fallback-note">{error}</p>}
 
       {visibleJobs.length > 0 && (
         <div className="ewb-intake-strip-list" role="status" aria-live="polite">

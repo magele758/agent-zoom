@@ -51,6 +51,7 @@ import type { PlanningTask } from "../../src/task-planning-types";
 import type { AutopilotStatusResponse } from "../../src/unified-dispatch-types";
 import { request } from "./api";
 import { IntakeChatBar } from "./IntakeChatBar";
+import { WorkbenchDropdown } from "./WorkbenchDropdown";
 import { PipelineTaskDrawer, type RepoDeliveryPolicyItem, type WorkbenchCardItem } from "./PipelineTaskDrawer";
 import "./execution-workbench.css";
 
@@ -603,6 +604,10 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
   const herdrMachines = board?.herdrMachines ?? [];
   const onlineNodes = fleetNodes.filter((n) => n.online);
   const projects = board?.projects ?? [];
+  const activeFilterCount = [
+    Boolean(projectFilter), Boolean(originFilter), globalPriorityFilter !== "all",
+    globalTimeFilter !== "all", globalSort !== "default",
+  ].filter(Boolean).length;
   const concurrencyMachines = useMemo(
     () => collectConcurrencyMachines({
       fleetNodes,
@@ -2215,24 +2220,21 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
         </section>
       )}
 
-      {/* Always-Visible Conversational Single Entry (collapsible on demand) */}
-      {!intakeCollapsed && (
-        <div className="ewb-intake-wrap">
-          <IntakeChatBar
-            projects={projects}
-            fleetNodes={fleetNodes}
-            executors={executors}
-            defaultExecutorId={defaultExecutorId}
-            herdrMachines={herdrMachines}
-            onTaskAdmitted={() => loadBoard({ silent: true })}
-            onSelectTask={(taskId) => setSelectedTaskId(taskId)}
-            onOpenQuickForm={() => setQuickFormOpen((v) => !v)}
-          />
-        </div>
-      )}
+      <div id="ewb-intake-entry" className="ewb-intake-wrap" hidden={intakeCollapsed}>
+        <IntakeChatBar
+          projects={projects}
+          fleetNodes={fleetNodes}
+          executors={executors}
+          defaultExecutorId={defaultExecutorId}
+          herdrMachines={herdrMachines}
+          onTaskAdmitted={() => loadBoard({ silent: true })}
+          onSelectTask={(taskId) => setSelectedTaskId(taskId)}
+          onOpenQuickForm={quickFormOpen ? undefined : () => setQuickFormOpen(true)}
+        />
+      </div>
 
       {/* Collapsible Quick Structured Form */}
-      {quickFormOpen && (
+      {quickFormOpen && !intakeCollapsed && (
         <section className="ewb-popover" aria-label="快捷结构化填单">
           <div className="ewb-intake-head">
             <h3>快捷填单入队</h3>
@@ -2255,7 +2257,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
             </label>
             <label>
               任务标题
-              <input required value={qfTitle} placeholder="简明任务目标" onChange={(e) => setQfTitle(e.target.value)} />
+              <input autoFocus required value={qfTitle} placeholder="简明任务目标" onChange={(e) => setQfTitle(e.target.value)} />
             </label>
             <div className="ewb-field">
               <div className="ewb-field-head">
@@ -2385,70 +2387,58 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
       )}
 
       {/* Filter Bar */}
-      <div className="ewb-filters">
-        <div className="ewb-filter-chips" role="group" aria-label="按来源筛选">
-          {ORIGIN_FILTER_OPTIONS.map((opt) => (
-            <button
-              key={opt.key || "all"}
-              type="button"
-              aria-pressed={originFilter === opt.key}
-              onClick={() => setOriginFilter(opt.key)}
-            >
-              {opt.label}
+      <div className="ewb-filters" role="group" aria-label="看板工具">
+        <WorkbenchDropdown label={<>筛选{activeFilterCount > 0 && <span className="ewb-filter-count">{activeFilterCount}</span>}</>}>
+          <label className="ewb-filter-project">
+            项目
+            <select aria-label="按项目筛选" value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
+              <option value="">全部项目 ({projects.length})</option>
+              {projects.map((p) => <option key={p} value={p}>{p}</option>)}
+            </select>
+          </label>
+          <label>
+            来源
+            <select aria-label="按来源筛选" value={originFilter} onChange={(e) => setOriginFilter(e.target.value as "" | TaskOriginSource)}>
+              {ORIGIN_FILTER_OPTIONS.map((opt) => <option key={opt.key} value={opt.key}>{opt.label}</option>)}
+            </select>
+          </label>
+          <label>
+            优先级
+            <select aria-label="按优先级筛选" value={globalPriorityFilter} onChange={(e) => setGlobalPriorityFilter(e.target.value as PriorityFilterKey)}>
+              {PRIORITY_FILTER_OPTIONS.map((opt) => <option key={opt.key} value={opt.key}>{opt.label}</option>)}
+            </select>
+          </label>
+          <label>
+            更新时间
+            <select aria-label="按更新时间筛选" value={globalTimeFilter} onChange={(e) => setGlobalTimeFilter(e.target.value as TimeFilterKey)}>
+              {TIME_FILTER_OPTIONS.map((opt) => <option key={opt.key} value={opt.key}>{opt.label}</option>)}
+            </select>
+          </label>
+          <label>
+            排序
+            <select aria-label="全局排序" value={globalSort} onChange={(e) => setGlobalSort(e.target.value as SortKey)}>
+              {SORT_OPTIONS.map((opt) => <option key={opt.key} value={opt.key}>{opt.label}</option>)}
+            </select>
+          </label>
+          <div className="ewb-dropdown-footer">
+            <button type="button" disabled={activeFilterCount === 0} onClick={() => {
+              setProjectFilter("");
+              setOriginFilter("");
+              setGlobalPriorityFilter("all");
+              setGlobalTimeFilter("all");
+              setGlobalSort("default");
+            }}>
+              重置筛选
             </button>
-          ))}
-        </div>
-        <div className="ewb-pills ewb-filter-controls">
-          <select
-            aria-label="按项目筛选"
-            value={projectFilter}
-            onChange={(e) => setProjectFilter(e.target.value)}
-            style={{ width: "auto", minWidth: 128 }}
-          >
-            <option value="">全部项目 ({projects.length})</option>
-            {projects.map((p) => <option key={p} value={p}>{p}</option>)}
-          </select>
-          <select
-            aria-label="按优先级筛选"
-            value={globalPriorityFilter}
-            onChange={(e) => setGlobalPriorityFilter(e.target.value as PriorityFilterKey)}
-            style={{ width: "auto", minWidth: 112 }}
-          >
-            {PRIORITY_FILTER_OPTIONS.map((opt) => (
-              <option key={opt.key} value={opt.key}>{opt.label}</option>
-            ))}
-          </select>
-          <select
-            aria-label="按更新时间筛选"
-            value={globalTimeFilter}
-            onChange={(e) => setGlobalTimeFilter(e.target.value as TimeFilterKey)}
-            style={{ width: "auto", minWidth: 102 }}
-          >
-            {TIME_FILTER_OPTIONS.map((opt) => (
-              <option key={opt.key} value={opt.key}>{opt.label}</option>
-            ))}
-          </select>
-          <select
-            aria-label="全局排序"
-            value={globalSort}
-            onChange={(e) => setGlobalSort(e.target.value as SortKey)}
-            style={{ width: "auto", minWidth: 132 }}
-          >
-            {SORT_OPTIONS.map((opt) => (
-              <option key={opt.key} value={opt.key}>{opt.label}</option>
-            ))}
-          </select>
-          <input
-            aria-label="搜索任务"
-            value={search}
-            placeholder="全局搜索标题或项目…"
-            onChange={(e) => setSearch(e.target.value)}
-            style={{ width: 165 }}
-          />
+          </div>
+        </WorkbenchDropdown>
+        <input aria-label="搜索任务" type="search" value={search} placeholder="搜索标题或项目…" onChange={(e) => setSearch(e.target.value)} />
+        <div className="ewb-filter-actions">
           <button type="button" onClick={() => void loadBoard()}>刷新</button>
           <button
             type="button"
-            aria-pressed={intakeCollapsed}
+            aria-expanded={!intakeCollapsed}
+            aria-controls="ewb-intake-entry"
             onClick={() => setIntakeCollapsed((v) => !v)}
             title={intakeCollapsed ? "展开顶部对话派发框" : "临时折叠对话派发框以留出更多列表空间"}
           >
