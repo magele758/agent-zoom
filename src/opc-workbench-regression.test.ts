@@ -4,16 +4,23 @@
  * F4 Herdr Space Routing, Receipt Reconciliation & Automatic Tab Cleanup).
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setImmediate } from "node:timers/promises";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import { directVerifyCommand, extractTaskPipelineMetadata, resolveCloseoutRules, type DirectDispatchDeliveryInfo, type IntakeSessionView } from "./execution-pipeline-types.ts";
 import { closeoutReview } from "../web/src/closeout-review.ts";
 import { readRepoRecommendation, repoRecognitionMessage, repoRecommendationPatch } from "../web/src/repo-recognition.ts";
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./server/execution-pipeline.ts";
+import { createApp } from "./server/http.ts";
+import { HflowBridgeService, type HflowBridgeDeps } from "./server/hflow-bridge.ts";
+import { classifyPpengCapabilityEvidence } from "./server/ppeng-eval-gate.ts";
+import { ORCA_RESEARCH_BACKLOG_SPECS } from "./server/orca-research-backlog.ts";
 import {
   HerdrDirectDispatchService,
   detectTerminalScreenOutcome,
@@ -584,5 +591,357 @@ test("Regression F4-Trust: adapts Claude via official -p/--session-id/--resume a
     assert.equal(afterFollowup?.herdrTerminal, "t_cl_2");
   } finally {
     fx.cleanup();
+  }
+});
+
+test("Regression Wave3b: hflow waits for the ppeng gate before completing a zero-exit run", async (t) => {
+  const pass = classifyPpengCapabilityEvidence({
+    diffKnown: true, changedPaths: ["doc/guide.md"], wiringVerifyExitCode: 0,
+    fastEval: { exitCode: 0, daemonOk: true, totalCases: 1, passedCases: 1, failedCases: 0, skippedCases: 0 },
+  });
+  const fail = classifyPpengCapabilityEvidence({ diffKnown: true, changedPaths: ["packages/core/runtime.ts"] });
+  for (const scenario of ["pass", "reject", "default missing checkout", "dispose before exit", "dispose during gate"] as const) {
+    await t.test(scenario, async () => {
+      const fx = makeFixture();
+      const missing = scenario === "default missing checkout";
+      const repoPath = join(fx.dir, "ppeng-agent-core");
+      if (!missing) initGitRepo(repoPath, "https://github.com/magele758/ppeng-agent-core.git");
+      const baseSha = missing ? null : execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoPath, encoding: "utf8" }).trim();
+      const targetSha = "a".repeat(40);
+      let emit!: (line: string) => void;
+      let finish!: (code: number, stderr: string) => void;
+      let resolveGate!: (result: typeof pass) => void;
+      const gate = new Promise<typeof pass>((resolve) => { resolveGate = resolve; });
+      const evaluated: Array<Parameters<NonNullable<HflowBridgeDeps["evaluatePpengGate"]>>[0]> = [];
+      const finished: boolean[] = [];
+      const service = new HflowBridgeService({
+        taskPlanning: fx.board,
+        specDir: join(fx.dir, "specs"),
+        resolveRepoPath: () => repoPath,
+        evaluatePpengGate: missing ? undefined : (options) => {
+          evaluated.push(options);
+          return gate;
+        },
+        spawnHflow: () => ({
+          onLine: (onLine) => { emit = onLine; },
+          onExit: (onExit) => { finish = onExit; },
+          kill: () => {},
+        }),
+        onExecutionFinished: ({ ok }) => { finished.push(ok); },
+      });
+      try {
+        const task = fx.board.createTask({ project: "ppeng-agent-bot", title: "受保护的 hflow 交付" });
+        await service.launchExecution(task.id);
+        emit(JSON.stringify({ event: "verify_result", passed: true }));
+        emit(JSON.stringify({ event: "closeout_completed", status: "merged", commit_sha: targetSha }));
+        if (scenario === "dispose before exit") {
+          service.dispose();
+          finish(0, "");
+        } else {
+          finish(0, "");
+          assert.equal(fx.board.getTask(task.id).status, "in_progress");
+        }
+        if (scenario === "dispose during gate") service.dispose();
+        resolveGate(scenario === "reject" ? fail : pass);
+        await setImmediate();
+
+        const after = fx.board.getTask(task.id);
+        const execution = extractTaskPipelineMetadata(after.metadata).execution;
+        const accepted = scenario === "pass";
+        assert.equal(after.status, accepted ? "done" : "failed");
+        assert.equal(execution?.qa.verifyPassed, accepted);
+        if (!accepted) {
+          assert.equal(execution?.qa.lastVerdict, "reject");
+          assert.match(execution?.lastError ?? "", /能力评估门禁未通过/);
+        }
+        if (scenario === "dispose before exit" || scenario === "dispose during gate") {
+          assert.deepEqual(finished, []);
+        } else {
+          assert.deepEqual(finished, [accepted]);
+        }
+        if (missing || scenario === "dispose before exit") {
+          assert.deepEqual(evaluated, []);
+        } else {
+          assert.equal(evaluated.length, 1);
+          assert.equal(evaluated[0]?.repoPath, repoPath);
+          assert.equal(evaluated[0]?.baseSha, baseSha);
+          assert.equal(evaluated[0]?.targetSha, targetSha);
+        }
+      } finally {
+        service.dispose();
+        fx.cleanup();
+      }
+    });
+  }
+});
+
+test("Regression Wave2b: queue-feeder 配置/扫描接口与 Orca 待办种子经 createApp 端到端接线", async () => {
+  const fx = makeFixture();
+  const created = createApp(fx.store);
+  try {
+    const { app, queueLoadFeeder } = created;
+    const session = await app.request("/api/session", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "磊" }),
+    });
+    const cookie = session.headers.get("set-cookie")?.split(";")[0] ?? "";
+    const call = (path: string, init: { method?: string; body?: unknown; raw?: string; auth?: boolean } = {}) =>
+      app.request(path, {
+        method: init.method ?? "GET",
+        headers: { ...(init.auth === false ? {} : { cookie }), "content-type": "application/json" },
+        ...(init.raw !== undefined ? { body: init.raw } : init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+      });
+    const base = "/api/opc/pipeline/queue-feeder";
+
+    assert.equal((await call(base, { auth: false })).status, 401);
+    assert.equal((await call(`${base}/tick`, { method: "POST", body: {}, auth: false })).status, 401);
+    assert.equal((await call("/api/opc/pipeline/research/orca-backlog/seed", { method: "POST", auth: false })).status, 401);
+
+    const initial = await (await call(base)).json() as {
+      config: { enabled: boolean; scheduleMode: string; optInMode: string };
+      machines: Array<{ machine: string }>;
+      lastTick: unknown;
+    };
+    assert.equal(initial.config.enabled, false);
+    assert.equal(initial.config.scheduleMode, "night_window");
+    assert.equal(initial.config.optInMode, "verified_only");
+    assert.ok(initial.machines.some((m) => m.machine === "local"));
+    assert.equal(initial.lastTick, null);
+
+    const patched = await call(base, { method: "PATCH", body: { enabled: true, scheduleMode: "all_day" } });
+    assert.equal(patched.status, 200);
+    const patchedBody = await patched.json() as { enabled: boolean; scheduleMode: string };
+    assert.equal(patchedBody.enabled, true);
+    assert.equal(patchedBody.scheduleMode, "all_day");
+    assert.equal((await call(base, { method: "PATCH", body: { intervalSec: 1 } })).status, 400);
+    assert.equal((await call(base, { method: "PATCH", raw: "{oops" })).status, 400);
+
+    // Orca 种子：首次落盘 3 项，二次幂等
+    const seed1 = await (await call("/api/opc/pipeline/research/orca-backlog/seed", { method: "POST" })).json() as {
+      ok: boolean; createdCount: number; existingCount: number; tasks: unknown[];
+    };
+    assert.equal(seed1.ok, true);
+    assert.equal(seed1.createdCount, ORCA_RESEARCH_BACKLOG_SPECS.length);
+    assert.equal(seed1.existingCount, 0);
+    const seed2 = await (await call("/api/opc/pipeline/research/orca-backlog/seed", { method: "POST" })).json() as {
+      createdCount: number; existingCount: number; tasks: unknown[];
+    };
+    assert.equal(seed2.createdCount, 0);
+    assert.equal(seed2.existingCount, ORCA_RESEARCH_BACKLOG_SPECS.length);
+    assert.equal(seed2.tasks.length, ORCA_RESEARCH_BACKLOG_SPECS.length);
+
+    // 手动扫描：dry-run 不落库、不入队；Orca 任务 autoQueue=false 必须被跳过
+    const dry = await (await call(`${base}/tick`, { method: "POST", body: { dryRun: true } })).json() as {
+      trigger: string; dryRun: boolean; enqueued: unknown[]; proposed: unknown[]; scannedCount: number;
+      skipped: Array<{ reason: string }>;
+    };
+    assert.equal(dry.trigger, "manual");
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.enqueued.length, 0);
+    assert.equal(dry.proposed.length, 0);
+    assert.equal(dry.scannedCount, ORCA_RESEARCH_BACKLOG_SPECS.length);
+    assert.equal(dry.skipped.filter((item) => item.reason === "opt_out").length, ORCA_RESEARCH_BACKLOG_SPECS.length);
+    assert.equal(((await (await call(base)).json()) as { lastTick: unknown }).lastTick, null);
+
+    const rawSignal = fx.board.createTask({
+      project: "opc-os", title: "Investigate incoming page-render event", sourceRef: "signal://regression/raw-feed",
+    });
+    const needsScope = fx.board.createTask({
+      project: "opc-os", title: "Define the archive migration scope",
+      metadata: { pipeline: { autoQueue: true }, triage: { status: "needs_scope" } },
+    });
+    const pausedPath = join(fx.dir, "paused-repo");
+    initGitRepo(pausedPath);
+    created.company.kernel.registry.upsertAsset({
+      productId: "prod_opc_os", name: "Paused repository", localRepoPath: pausedPath, paused: true,
+    });
+    const pausedTask = fx.board.createTask({
+      project: "paused-worktree-alias", title: "Repair the display sorting",
+      metadata: { pipeline: { autoQueue: true, herdrFlow: { cwd: pausedPath } } },
+    });
+    const allReady = await call(base, { method: "PATCH", body: { optInMode: "all_ready" } });
+    assert.equal(allReady.status, 200);
+    const preview = await (await call(`${base}/tick`, { method: "POST", body: { dryRun: true } })).json() as {
+      skipped: Array<{ taskId: string; reason: string }>;
+      proposed: unknown[];
+    };
+    for (const task of [rawSignal, needsScope, pausedTask]) {
+      assert.equal(preview.skipped.find((item) => item.taskId === task.id)?.reason, "not_verified");
+    }
+    assert.equal(preview.proposed.length, 0);
+
+    const live = await (await call(`${base}/tick`, { method: "POST", body: {} })).json() as { dryRun: boolean };
+    assert.equal(live.dryRun, true, "缺省 dryRun 必须为 true");
+    assert.equal((await call(`${base}/tick`, { method: "POST", body: { dryRun: "no" } })).status, 400);
+
+    const run = await (await call(`${base}/tick`, { method: "POST", body: { dryRun: false } })).json() as {
+      dryRun: boolean; enqueued: unknown[];
+    };
+    assert.equal(run.dryRun, false);
+    assert.equal(run.enqueued.length, 0);
+    assert.equal(((await (await call(base)).json()) as { lastTick: { dryRun: boolean } | null }).lastTick?.dryRun, false);
+
+    // 看板响应携带 queueFeeder 状态
+    const board = await (await call("/api/opc/pipeline/board")).json() as {
+      queueFeeder?: { config: { enabled: boolean; scheduleMode: string } } | null;
+    };
+    assert.equal(board.queueFeeder?.config.enabled, true);
+    assert.equal(board.queueFeeder?.config.scheduleMode, "all_day");
+
+    queueLoadFeeder.start();
+    queueLoadFeeder.stop();
+  } finally {
+    await created.close();
+    fx.cleanup();
+  }
+});
+
+test("Regression Wave4b: hflow 子进程的 ppeng 收尾策略固定为手动且禁止推送", async () => {
+  const fx = makeFixture();
+  const ppengRepo = join(fx.dir, "renamed-checkout");
+  const otherRepo = join(fx.dir, "everyday-tool");
+  type ChildSpec = ReturnType<HflowBridgeService["buildExecutionSpec"]>;
+  const specs: ChildSpec[] = [];
+  const service = new HflowBridgeService({
+    taskPlanning: fx.board,
+    specDir: join(fx.dir, "specs"),
+    resolveRepoPath: (project) => project === "workspace-label" ? ppengRepo : otherRepo,
+    getRepoPolicy: (project) => ({
+      protectedRepo: project === "workspace-label",
+      autoPush: true,
+      defaultHost: "local",
+    }),
+    spawnHflow: (_bin, args) => {
+      const specPath = args[args.indexOf("--spec-file") + 1]!;
+      specs.push(JSON.parse(readFileSync(specPath, "utf8")) as ChildSpec);
+      return { onLine: () => {}, onExit: () => {}, kill: () => {} };
+    },
+  });
+  try {
+    initGitRepo(ppengRepo, "https://github.com/magele758/ppeng-agent-core.git");
+    initGitRepo(otherRepo, "https://github.com/magele758/everyday-tool.git");
+    for (const project of ["ppeng-agent-bot", "workspace-label", "everyday-tool"]) {
+      const task = fx.board.createTask({ project, title: "执行验证与收尾" });
+      await service.launchExecution(task.id, project === "workspace-label" ? { autoCreatePr: true } : undefined);
+    }
+    assert.deepEqual(specs.map(({ closeoutPolicy }) => [closeoutPolicy.mode, closeoutPolicy.autoPush]), [
+      ["manual", false],
+      ["manual", false],
+      ["auto_merge", true],
+    ]);
+  } finally {
+    service.dispose();
+    fx.cleanup();
+  }
+});
+
+test("Regression Wave4b: hflow 计划或待合提交保留收尾状态", async () => {
+  const fx = makeFixture();
+  const repoPath = join(fx.dir, "ppeng-agent-core");
+  type Finished = Parameters<NonNullable<HflowBridgeDeps["onExecutionFinished"]>>[0];
+  const receipts: Finished[] = [];
+  let emit!: (line: string) => void;
+  let finish!: (code: number, stderr: string) => void;
+  let evaluated = 0;
+  const service = new HflowBridgeService({
+    taskPlanning: fx.board,
+    specDir: join(fx.dir, "specs"),
+    resolveRepoPath: () => repoPath,
+    evaluatePpengGate: async () => {
+      evaluated += 1;
+      return classifyPpengCapabilityEvidence({ diffKnown: true, changedPaths: [] });
+    },
+    spawnHflow: () => ({
+      onLine: (onLine) => { emit = onLine; },
+      onExit: (onExit) => { finish = onExit; },
+      kill: () => {},
+    }),
+    onExecutionFinished: (receipt) => { receipts.push(receipt); },
+  });
+  try {
+    initGitRepo(repoPath, "https://github.com/magele758/ppeng-agent-core.git");
+    const cases = [
+      { status: "plan_ready" },
+      { status: "committed", commit_sha: "a".repeat(40) },
+      { status: "merged" },
+    ];
+    for (const [index, closeout] of cases.entries()) {
+      const task = fx.board.createTask({ project: "ppeng-agent-core", title: `交付计划 ${index + 1}` });
+      const runId = `run-manual-${index + 1}`;
+      await service.launchExecution(task.id);
+      emit(JSON.stringify({ event: "verify_result", passed: true, run_id: runId }));
+      emit(JSON.stringify({ event: "closeout_completed", policy: "manual", ...closeout }));
+      finish(0, "");
+      await setImmediate();
+
+      const after = fx.board.getTask(task.id);
+      const execution = extractTaskPipelineMetadata(after.metadata).execution;
+      assert.equal(after.status, "in_progress");
+      assert.equal(execution?.runId, runId);
+      assert.equal(execution?.subphase, "closing");
+      assert.equal(execution?.closeout?.status, "pending");
+      assert.equal(execution?.closeout?.commitSha, closeout.commit_sha ?? null);
+    }
+    assert.equal(evaluated, 0);
+    assert.equal(receipts.length, cases.length);
+    assert.ok(receipts.every(({ ok, awaitingCloseout }) => ok && awaitingCloseout));
+  } finally {
+    service.dispose();
+    fx.cleanup();
+  }
+});
+
+test("Regression Wave4b: Orca 待办仅在非演示服务显式启用时随进程启动播种", async (t) => {
+  const scenarios = [
+    { name: "默认关闭", demo: "0", flag: undefined, expected: 0 },
+    { name: "仅接受字面值 1", demo: "0", flag: "true", expected: 0 },
+    { name: "显式启用", demo: "0", flag: "1", expected: ORCA_RESEARCH_BACKLOG_SPECS.length },
+    { name: "演示模式跳过", demo: "1", flag: "1", expected: 0 },
+  ];
+  for (const { name, demo, flag, expected } of scenarios) {
+    await t.test(name, { timeout: 10_000 }, async (caseTest) => {
+      const dir = mkdtempSync(join(tmpdir(), "opc-orca-seed-startup-"));
+      const dataPath = join(dir, "opc.db");
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        DATA_PATH: dataPath, PORT: "0", DEMO_MODE: demo, KUNLUN_PREVIEW: "0",
+        OPC_ACTIVITY_INDEX: "0", OPC_DISABLE_WORKFLOW: "1", OPC_PG_URL: "",
+        XDG_CONFIG_HOME: dir,
+      };
+      delete env.OPC_DISCOVERY_CONFIG;
+      if (flag === undefined) delete env.OPC_SEED_ORCA_BACKLOG;
+      else env.OPC_SEED_ORCA_BACKLOG = flag;
+
+      const entry = fileURLToPath(new URL("./server/index.ts", import.meta.url));
+      const server = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), entry], {
+        cwd: dir, env, stdio: ["ignore", "pipe", "pipe"],
+      });
+      const closed = new Promise<void>((resolve) => server.once("close", () => resolve()));
+      caseTest.after(async () => {
+        server.kill();
+        await closed;
+        rmSync(dir, { recursive: true, force: true });
+      });
+      await new Promise<void>((resolve, reject) => {
+        let stdout = "";
+        let stderr = "";
+        server.once("error", reject);
+        server.once("close", (code) => reject(new Error(`OPC 启动提前退出 (${code})\n${stdout}\n${stderr}`)));
+        server.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+        server.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+          stdout += chunk;
+          if (stdout.includes("工位服务 http://")) resolve();
+        });
+      });
+
+      const db = new DatabaseSync(dataPath, { readOnly: true });
+      try {
+        const seeds = db.prepare("SELECT source_ref FROM opc_planning_tasks WHERE source_ref LIKE 'research:orca-memory-identity:%'").all();
+        assert.equal(seeds.length, expected);
+      } finally {
+        db.close();
+      }
+    });
   }
 });

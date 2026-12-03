@@ -47,6 +47,13 @@ import type {
   MobileNotifySendResult,
   MobileNotifyStatusResponse,
 } from "../../src/mobile-notify-types";
+import type {
+  FeederScheduleMode,
+  MachineLoadSnapshot,
+  QueueLoadFeederPatch,
+  QueueLoadFeederStatusView,
+  QueueLoadFeederTickResult,
+} from "../../src/queue-load-feeder-types";
 import type { PlanningTask } from "../../src/task-planning-types";
 import type { AutopilotStatusResponse } from "../../src/unified-dispatch-types";
 import { request } from "./api";
@@ -79,6 +86,7 @@ interface FourStageBoardResponse {
   herdrMachines?: string[];
   concurrency?: PipelineConcurrencySnapshot;
   gtmStatus: GtmStatusSnapshot | null;
+  queueFeeder?: QueueLoadFeederStatusView | null;
   autopilot: {
     enabled: boolean;
     summary: {
@@ -388,6 +396,10 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
   const [fleetOpen, setFleetOpen] = useState(false);
   const [policyOpen, setPolicyOpen] = useState(false);
   const [notifyOpen, setNotifyOpen] = useState(false);
+  const [feederOpen, setFeederOpen] = useState(false);
+  const [feederStatus, setFeederStatus] = useState<QueueLoadFeederStatusView | null>(null);
+  const [feederBusy, setFeederBusy] = useState<"patch" | "dry" | "tick" | null>(null);
+  const [feederResult, setFeederResult] = useState<QueueLoadFeederTickResult | null>(null);
   const [quickFormOpen, setQuickFormOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
@@ -534,6 +546,18 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
     if (board?.concurrency) setConcurrencySnap(board.concurrency);
   }, [board?.concurrency]);
 
+  const loadFeeder = useCallback(async () => {
+    try {
+      setFeederStatus(await request<QueueLoadFeederStatusView>("/api/opc/pipeline/queue-feeder"));
+    } catch {
+      // 看板字段 queueFeeder 仍可兜底展示；面板操作时再提示具体错误。
+    }
+  }, []);
+
+  useEffect(() => {
+    if (board?.queueFeeder) setFeederStatus(board.queueFeeder);
+  }, [board?.queueFeeder]);
+
   useEffect(() => {
     if (concurrencyDirtyRef.current) return;
     const settings = concurrencySnap?.settings;
@@ -610,6 +634,10 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
     Boolean(projectFilter), Boolean(originFilter), globalPriorityFilter !== "all",
     globalTimeFilter !== "all", globalSort !== "default",
   ].filter(Boolean).length;
+  const feederConfig = feederStatus?.config ?? null;
+  const feederLocal: MachineLoadSnapshot | null = feederStatus?.machines.find((m) => m.machine === "local") ?? null;
+  const feederSlots = feederStatus?.machines.reduce((sum, m) => sum + m.availableInsertSlots, 0) ?? 0;
+  const feederLastTick = feederStatus?.lastTick ?? null;
   const concurrencyMachines = useMemo(
     () => collectConcurrencyMachines({
       fleetNodes,
@@ -884,6 +912,51 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
       setError(err instanceof Error ? err.message : "取消排队失败");
     } finally {
       setStoppingId(null);
+    }
+  }
+
+  async function onPatchFeeder(patch: QueueLoadFeederPatch, doneNotice: string) {
+    if (feederBusy) return;
+    setFeederBusy("patch");
+    setError("");
+    setNotice("");
+    try {
+      await request("/api/opc/pipeline/queue-feeder", { method: "PATCH", body: JSON.stringify(patch) });
+      setNotice(doneNotice);
+      await loadFeeder();
+      void loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "更新定时补队列配置失败");
+    } finally {
+      setFeederBusy(null);
+    }
+  }
+
+  async function onFeederTick(dryRun: boolean) {
+    if (feederBusy) return;
+    setFeederBusy(dryRun ? "dry" : "tick");
+    setError("");
+    setNotice("");
+    try {
+      const result = await request<QueueLoadFeederTickResult>("/api/opc/pipeline/queue-feeder/tick", {
+        method: "POST",
+        body: JSON.stringify({ dryRun }),
+      });
+      setFeederResult(result);
+      setNotice(
+        dryRun
+          ? `扫描预览：可补入 ${result.proposed.length} 项（候选 ${result.eligibleCount} / 待办 ${result.scannedCount}）`
+          : `已补入队列 ${result.enqueued.length} 项（候选 ${result.eligibleCount} / 待办 ${result.scannedCount}）`,
+      );
+      if (!dryRun) {
+        await loadFeeder();
+        await loadBoard({ silent: true });
+        void loadConcurrency();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : dryRun ? "扫描预览失败" : "立即补队列失败");
+    } finally {
+      setFeederBusy(null);
     }
   }
 
@@ -1668,6 +1741,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
               });
               setPolicyOpen(false);
               setNotifyOpen(false);
+              setFeederOpen(false);
             }}
           >
             机器池 {onlineNodes.length}/{fleetNodes.length || 1} 在线
@@ -1691,7 +1765,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
             type="button"
             className="ewb-pill-btn"
             aria-pressed={policyOpen}
-            onClick={() => { setPolicyOpen((v) => !v); setFleetOpen(false); setNotifyOpen(false); }}
+            onClick={() => { setPolicyOpen((v) => !v); setFleetOpen(false); setNotifyOpen(false); setFeederOpen(false); }}
           >
             交付与合并策略 · {shortCloseoutSummary(deliverySettings)}
           </button>
@@ -1708,10 +1782,30 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
               });
               setFleetOpen(false);
               setPolicyOpen(false);
+              setFeederOpen(false);
             }}
           >
             <span className={`ewb-status-dot${notifyLive ? " is-on" : ""}`} aria-hidden="true" />
             手机通知
+          </button>
+          <button
+            type="button"
+            className="ewb-pill-btn"
+            aria-pressed={feederOpen}
+            aria-label={feederConfig?.enabled ? "定时负载补队列，已开启" : "定时负载补队列，已关闭"}
+            onClick={() => {
+              setFeederOpen((v) => {
+                const next = !v;
+                if (next) void loadFeeder();
+                return next;
+              });
+              setFleetOpen(false);
+              setPolicyOpen(false);
+              setNotifyOpen(false);
+            }}
+          >
+            <span className={`ewb-status-dot${feederConfig?.enabled ? " is-on" : ""}`} aria-hidden="true" />
+            定时补队列{feederConfig?.enabled ? (feederConfig.scheduleMode === "all_day" ? " · 全天" : " · 夜间") : ""}
           </button>
         </div>
       </header>
@@ -1885,6 +1979,134 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
               </button>
             </div>
           </section>
+        </section>
+      )}
+
+      {feederOpen && (
+        <section className="ewb-popover ewb-feeder-panel" aria-label="定时负载补队列">
+          <div className="ewb-intake-head">
+            <div>
+              <h3>定时负载补队列</h3>
+              <p className="ewb-policy-sub">
+                按间隔扫描 Todo，在时段内且机器 CPU / 内存余量与队列槽位允许时，自动把合格任务送入执行队列。
+              </p>
+            </div>
+            <button
+              type="button"
+              className={`ewb-switch${feederConfig?.enabled ? " is-on" : ""}`}
+              role="switch"
+              aria-checked={Boolean(feederConfig?.enabled)}
+              aria-label={feederConfig?.enabled ? "关闭定时补队列" : "开启定时补队列"}
+              disabled={feederBusy !== null || !feederConfig}
+              onClick={() => void onPatchFeeder(
+                { enabled: !feederConfig?.enabled },
+                feederConfig?.enabled ? "已关闭定时补队列" : "已开启定时补队列",
+              )}
+            >
+              <span className="ewb-switch-knob" />
+            </button>
+          </div>
+          {!feederConfig ? (
+            <p className="ewb-empty">正在读取定时补队列状态…</p>
+          ) : (
+            <>
+              <div className="ewb-feeder-modes" role="group" aria-label="时段模式">
+                {([
+                  ["night_window", `夜间 ${feederConfig.windowStart}–${feederConfig.windowEnd}`],
+                  ["all_day", "全天"],
+                ] as [FeederScheduleMode, string][]).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={feederConfig.scheduleMode === mode ? "ewb-btn-primary" : ""}
+                    aria-pressed={feederConfig.scheduleMode === mode}
+                    disabled={feederBusy !== null || feederConfig.scheduleMode === mode}
+                    onClick={() => void onPatchFeeder({ scheduleMode: mode }, `时段模式已切换为「${label}」`)}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <span className={`ewb-badge ${feederStatus?.inScheduleWindow ? "is-ok" : "is-warn"}`}>
+                  {feederStatus?.inScheduleWindow ? "当前在补队列时段内" : "当前不在时段内"}
+                </span>
+              </div>
+              <div className="ewb-feeder-metrics">
+                <div>
+                  <span>本机 CPU 负载比</span>
+                  <strong>
+                    {feederLocal?.cpuLoadRatio != null ? `${(feederLocal.cpuLoadRatio * 100).toFixed(0)}%` : "—"}
+                    <em> / 上限 {(feederConfig.maxCpuLoadRatio * 100).toFixed(0)}%</em>
+                  </strong>
+                </div>
+                <div>
+                  <span>可用内存余量</span>
+                  <strong>
+                    {feederLocal?.memHeadroomMb != null ? `${(feederLocal.memHeadroomMb / 1024).toFixed(1)} GB` : "—"}
+                    <em> / 下限 {(feederConfig.minMemoryHeadroomMb / 1024).toFixed(1)} GB</em>
+                  </strong>
+                </div>
+                <div>
+                  <span>可插入槽位</span>
+                  <strong>{feederSlots}<em> / 每轮最多 {feederConfig.maxEnqueuePerTick}</em></strong>
+                </div>
+                <div>
+                  <span>扫描间隔</span>
+                  <strong>{feederConfig.intervalSec}s</strong>
+                </div>
+              </div>
+              {feederStatus && feederStatus.machines.some((m) => m.blockReasons.length > 0) ? (
+                <p className="ewb-policy-sub">
+                  {feederStatus.machines
+                    .filter((m) => m.blockReasons.length > 0)
+                    .map((m) => `${m.machine}：${m.blockReasons.join("、")}`)
+                    .join("；")}
+                </p>
+              ) : null}
+              <div className="ewb-pills">
+                <button type="button" disabled={feederBusy !== null} onClick={() => void onFeederTick(true)}>
+                  {feederBusy === "dry" ? "扫描中…" : "扫描预览(Dry-run)"}
+                </button>
+                <button
+                  type="button"
+                  className="ewb-btn-primary"
+                  disabled={feederBusy !== null || !feederConfig.enabled}
+                  title={feederConfig.enabled ? "按当前负载立即补一轮队列" : "请先开启定时补队列"}
+                  onClick={() => void onFeederTick(false)}
+                >
+                  {feederBusy === "tick" ? "补队列中…" : "立即补队列"}
+                </button>
+              </div>
+              {(() => {
+                const shown = feederResult ?? feederLastTick;
+                if (!shown) return <p className="ewb-policy-sub">尚无扫描记录。</p>;
+                const items = shown.dryRun ? shown.proposed.map((p) => ({ id: p.taskId, title: p.title, machine: p.targetMachine }))
+                  : shown.enqueued.map((e) => ({ id: e.taskId, title: e.title, machine: e.machine }));
+                return (
+                  <div className="ewb-feeder-last" aria-live="polite">
+                    <p className="ewb-policy-sub">
+                      {shown.dryRun ? "预览" : shown.trigger === "scheduled" ? "最近定时扫描" : "最近手动补队列"}
+                      {" · "}{new Date(shown.finishedAt).toLocaleString()}
+                      {" · "}待办 {shown.scannedCount} / 候选 {shown.eligibleCount} / {shown.dryRun ? "可补入" : "已补入"} {items.length}
+                      {" · "}跳过 {shown.skipped.length}
+                    </p>
+                    {items.length > 0 ? (
+                      <ul>
+                        {items.map((item) => <li key={item.id}>{item.title} → {item.machine}</li>)}
+                      </ul>
+                    ) : null}
+                    {shown.skipped.length > 0 ? (
+                      <p className="ewb-policy-sub">
+                        跳过原因：{Object.entries(shown.skipped.reduce<Record<string, number>>((acc, item) => {
+                          acc[item.reason] = (acc[item.reason] ?? 0) + 1;
+                          return acc;
+                        }, {})).map(([reason, count]) => `${reason}×${count}`).join("、")}
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              })()}
+            </>
+          )}
         </section>
       )}
 

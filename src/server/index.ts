@@ -8,6 +8,7 @@ import { isPgDatabase } from "./pg-db.ts";
 import { poke } from "./wait.ts";
 import { repositoryInterval } from "./company-activity-index.ts";
 import { configureWorkflow } from "./workflow/http.ts";
+import { ensureOrcaResearchBacklogTasks } from "./orca-research-backlog.ts";
 
 const port = Number(process.env.PORT ?? 8791);
 const dataPath = process.env.DATA_PATH ?? "data/chatroom.db";
@@ -34,6 +35,7 @@ const {
   repoEvolution,
   unifiedDispatch,
   herdrDirectDispatch,
+  queueLoadFeeder,
   designStage,
   gtmDiscovery,
   close: closeApp,
@@ -73,6 +75,7 @@ const shutdown = async (signal: string) => {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`收到 ${signal}，正在优雅关闭 OPC OS 服务...`);
+  queueLoadFeeder.stop();
   try {
     company.kernel.stopAll();
   } catch (error) {
@@ -261,6 +264,19 @@ const runScheduledQueueDrain = () => {
 };
 setInterval(runScheduledQueueDrain, 5000).unref();
 setTimeout(runScheduledQueueDrain, 4000).unref();
+
+// 定时负载补队列：开关/时段/阈值由 /api/opc/pipeline/queue-feeder 配置（默认关闭，OPC_QUEUE_FEEDER_ENABLED=1 可设初始开启）
+queueLoadFeeder.start();
+
+// Orca 研究待办启动播种只在非演示模式下显式启用（按 sourceRef 去重）。
+if (!demoEnabled && process.env.OPC_SEED_ORCA_BACKLOG === "1") {
+  try {
+    const { created } = ensureOrcaResearchBacklogTasks(taskPlanning);
+    if (created.length) console.log(`已种子化 Orca 研究待办 ${created.length} 项`);
+  } catch (error) {
+    console.error("Orca 研究待办种子化失败", error);
+  }
+}
 
 if (activityIndexEnabled) {
   const refresh = () => void activityIndex.sync().catch(() => console.error("仓库索引暂未刷新"));

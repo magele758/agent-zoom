@@ -1,4 +1,4 @@
-import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Hono, type Context } from "hono";
@@ -28,11 +28,17 @@ import { DesignStageService, registerDesignStageRoutes } from "./design-stage.ts
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./execution-pipeline.ts";
 import { GtmDiscoveryService, registerGtmDiscoveryRoutes } from "./gtm-discovery.ts";
 import { HerdrDirectDispatchService, registerHerdrDirectDispatchRoutes } from "./herdr-direct-dispatch.ts";
+import { buildMachineLoadSnapshots, probeLocalMachineLoad } from "./machine-load-probe.ts";
+import { ensureOrcaResearchBacklogTasks } from "./orca-research-backlog.ts";
+import { QueueLoadAutoFeederService, registerQueueLoadFeederRoutes } from "./queue-load-feeder.ts";
+import type { FleetNodeSummary } from "../execution-pipeline-types.ts";
+import type { QueueLoadFeederStatusView } from "../queue-load-feeder-types.ts";
 import { MobileNotifyService, registerMobileNotifyRoutes } from "./mobile-notify.ts";
 import { DEFAULT_MACHINE_CONCURRENCY_LIMIT } from "../execution-pipeline-types.ts";
 import type { MobileNotifyEventKind } from "../mobile-notify-types.ts";
 import { TaskRepoMatcher, type TaskRepoProfile } from "./task-repo-matcher.ts";
 import { HflowBridgeService, registerHflowBridgeRoutes } from "./hflow-bridge.ts";
+import { evaluatePpengCapabilityGate } from "./ppeng-eval-gate.ts";
 import { IntakeAgentService, registerIntakeRoutes } from "./intake-agent.ts";
 import { IntakeHerdrCliService, registerIntakeHerdrCliRoutes } from "./intake-herdr-cli.ts";
 import { StageHomeClient } from "./stage-home-client.ts";
@@ -391,6 +397,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
   const hflowBridge = new HflowBridgeService({
     taskPlanning,
     resolveRepoPath: resolveRepoPathForDispatch,
+    evaluatePpengGate: evaluatePpengCapabilityGate,
     getRepoPolicy: (project) => {
       const policy = executionPipelineRef?.getRepoPolicy(project);
       return {
@@ -399,27 +406,29 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
         defaultHost: policy?.defaultHost ?? "auto",
       };
     },
-    onExecutionFinished: async ({ taskId, ok, execution }) => {
+    onExecutionFinished: async ({ taskId, ok, execution, awaitingCloseout }) => {
       try {
         const task = taskPlanning.getTask(taskId);
         const notifyEvent: MobileNotifyEventKind = !ok
           ? "task_failed"
           : execution.closeout?.status === "pr_open"
             ? "task_pr_open"
-            : execution.closeout?.status === "pending" || execution.subphase === "awaiting_pr"
+            : awaitingCloseout || execution.closeout?.status === "pending" || execution.subphase === "awaiting_pr"
               ? "task_awaiting_closeout"
               : execution.closeout?.status === "merged"
                 ? "task_merged"
                 : "task_completed";
         emitTaskMobileNotify(task, notifyEvent, {
-          summary: execution.closeout?.summary ?? execution.qa?.lastSummary ?? (ok ? "hflow 执行完成" : "hflow 执行失败"),
+          summary: ok
+            ? execution.closeout?.summary ?? execution.qa?.lastSummary ?? "hflow 执行完成"
+            : execution.lastError ?? execution.qa?.lastSummary ?? execution.closeout?.summary ?? "hflow 执行失败",
           commitSha: execution.closeout?.commitSha ?? null,
           prUrl: execution.closeout?.prUrl ?? task.prUrl ?? null,
           branch: execution.closeout?.workBranch ?? null,
           verifyPassed: execution.qa?.verifyPassed ?? null,
           auditVerdict: execution.qa?.lastVerdict ?? null,
         });
-        if (!ok || execution.closeout?.status === "pr_open") return;
+        if (!ok || awaitingCloseout || execution.closeout?.status === "pr_open") return;
         if (task.sourceRef?.startsWith("gtm:")) {
           gtmDiscoveryRef?.recordCompletionReceipt({
             taskId,
@@ -489,11 +498,16 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     sourceRef: task.sourceRef,
     explicitCwd,
   });
+  taskPlanning.setCompletionRepoResolver((task) => {
+    const match = resolveTaskRepo(task);
+    return (match.source === "fallback" ? null : match.repoPath) ?? resolveRepoPathForDispatch(task.project);
+  });
 
   const herdrDirectDispatch = new HerdrDirectDispatchService({
     taskPlanning,
     resolveRepoPath: resolveRepoPathForDispatch,
     resolveTaskRepo,
+    evaluatePpengGate: evaluatePpengCapabilityGate,
     getRepoPolicy: (project) => {
       const policy = executionPipelineRef?.getRepoPolicy(project);
       return {
@@ -556,9 +570,25 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
   });
 
   let intakeAgentRef: IntakeAgentService | null = null;
+  let queueLoadFeederRef: QueueLoadAutoFeederService | null = null;
+  let feederStatusCache: { at: number; version: string; value: Promise<QueueLoadFeederStatusView> } | null = null;
   const executionPipeline = new ExecutionPipelineService({
     db: store.db,
     taskPlanning,
+    evaluatePpengGate: evaluatePpengCapabilityGate,
+    getQueueFeederStatus: () => {
+      const feeder = queueLoadFeederRef;
+      if (!feeder) return null;
+      // 看板高频轮询：扫描预览带 git/fleet 探测，按配置版本 + 5s TTL 复用。
+      const version = feeder.getConfig().updatedAt;
+      if (feederStatusCache && feederStatusCache.version === version && Date.now() - feederStatusCache.at < 5000) {
+        return feederStatusCache.value;
+      }
+      const value = feeder.getStatus();
+      feederStatusCache = { at: Date.now(), version, value };
+      value.catch(() => { if (feederStatusCache?.value === value) feederStatusCache = null; });
+      return value;
+    },
     isAutopilotEnabled: () => unifiedDispatch.getAutopilotConfig().enabled,
     getAutopilotSummary: () => ({
       config: unifiedDispatch.getAutopilotConfig(),
@@ -630,6 +660,54 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     },
   });
   executionPipelineRef = executionPipeline;
+
+  const queueLoadFeeder: QueueLoadAutoFeederService = new QueueLoadAutoFeederService({
+    db: store.db,
+    listTasks: () => taskPlanning.listTasks({ includeSubtasks: true }),
+    resolveTaskRepo,
+    getLaunchReservationRepo: (taskId) => herdrDirectDispatch.getLaunchReservationRepo(taskId),
+    isTaskRepoPaused: (task, repoPath) => {
+      const normalizeRef = (ref: string) => ref.trim().toLowerCase().replace(/\.git$/, "");
+      const refs = [task.project, task.classification?.canonicalProject, task.classification?.repository]
+        .filter((ref): ref is string => Boolean(ref?.trim())).map(normalizeRef);
+      return company.kernel.registry.listAssets().some((asset) => {
+        if (!asset.paused) return false;
+        if (asset.id === task.assetId || [asset.slug, asset.name, asset.repoFullName].some(ref => refs.includes(normalizeRef(ref)))) {
+          return true;
+        }
+        if (!repoPath || !asset.localRepoPath) return false;
+        try { return repoPath === realpathSync(asset.localRepoPath); } catch { return false; }
+      });
+    },
+    getMachineSnapshots: async (config) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const fleetNodes = await Promise.race<FleetNodeSummary[]>([
+        hflowBridge.probeFleetNodes(false).catch(() => []),
+        new Promise<FleetNodeSummary[]>((resolve) => {
+          timer = setTimeout(() => resolve([]), 1500);
+          timer.unref?.();
+        }),
+      ]).finally(() => clearTimeout(timer));
+      const local = probeLocalMachineLoad();
+      return (current: typeof config) => buildMachineLoadSnapshots({
+        config: current,
+        local,
+        fleetNodes,
+        concurrency: executionPipeline.getConcurrencySnapshot([
+          ...current.allowedMachines,
+          ...fleetNodes.map((node) => node.hostAlias),
+        ], herdrDirectDispatch.listLaunchReservations()),
+      });
+    },
+    dispatchTask: async (taskId, options) => {
+      return herdrDirectDispatch.dispatchTask(taskId, {
+        herdrFlow: options.herdrFlow,
+        queueOnly: true,
+        shouldAbort: () => !queueLoadFeeder.isRunning() || options.shouldAbort(),
+      });
+    },
+  });
+  queueLoadFeederRef = queueLoadFeeder;
 
   const intakeAgent = new IntakeAgentService({
     db: store.db,
@@ -773,6 +851,17 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
   });
 
   registerExecutionPipelineRoutes(app, executionPipeline, homeUser, submitToken);
+  // `/api/opc/pipeline/*` 已由上方 registerExecutionPipelineRoutes 的统一鉴权（submit token 或登录用户）覆盖，此处不再重复挂载 guard。
+  registerQueueLoadFeederRoutes(app, queueLoadFeeder);
+  app.post("/api/opc/pipeline/research/orca-backlog/seed", (c) => {
+    const { created, existing } = ensureOrcaResearchBacklogTasks(taskPlanning);
+    return c.json({
+      ok: true,
+      createdCount: created.length,
+      existingCount: existing.length,
+      tasks: [...created, ...existing],
+    });
+  });
   registerHerdrDirectDispatchRoutes(app, herdrDirectDispatch, homeUser);
   registerMobileNotifyRoutes(app, mobileNotify, homeUser, submitToken);
   registerDesignStageRoutes(app, designStage, homeUser);
@@ -794,6 +883,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
   const close = async () => {
     if (closed) return;
     closed = true;
+    queueLoadFeeder.stop();
     hflowBridgeRef?.dispose();
     unifiedDispatch.dispose();
     repoEvolution?.dispose();
@@ -1322,6 +1412,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     repoEvolution,
     unifiedDispatch,
     executionPipeline,
+    queueLoadFeeder,
     herdrDirectDispatch,
     mobileNotify,
     designStage,
