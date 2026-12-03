@@ -13,7 +13,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -231,12 +231,15 @@ function assertAllowedKeys(obj, allowed, label, extraAllowed = []) {
   }
 }
 
-export function validateEntry(raw, { requireTimestamps = false } = {}) {
+export function validateEntry(raw, { requireTimestamps = false, requireId = false } = {}) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("条目必须为 JSON 对象");
   }
   assertAllowedKeys(raw, ALLOWED_ENTRY_KEYS, "条目", requireTimestamps ? [] : ["keepSupersededActive"]);
   const now = new Date().toISOString();
+  if (requireId && (raw.id === undefined || raw.id === null || (typeof raw.id === "string" && !raw.id.trim()))) {
+    throw new Error("持久化账本条目缺少必填字段：id");
+  }
   const id = raw.id !== undefined ? requiredText(raw.id, 80, "id") : `evl_${randomBytes(6).toString("hex")}`;
   if (!ENTRY_ID_RE.test(id)) throw new Error(`无效条目 ID：${id}`);
 
@@ -409,7 +412,7 @@ export function parseLedgerJsonl(raw) {
     } catch (error) {
       throw new Error(`账本第 ${i + 1} 行 JSON 解析失败：${error.message}`);
     }
-    const entry = validateEntry(parsed, { requireTimestamps: true });
+    const entry = validateEntry(parsed, { requireTimestamps: true, requireId: true });
     if (seen.has(entry.id)) throw new Error(`账本第 ${i + 1} 行存在重复条目 ID：${entry.id}`);
     seen.add(entry.id);
     entries.push(entry);
@@ -433,11 +436,11 @@ export function fileContentHash(filePath) {
 }
 
 export function readLedgerSnapshot(filePath) {
-  if (!existsSync(filePath)) return { hash: null, entries: [] };
+  if (!existsSync(filePath)) return { exists: false, hash: null, rawBytes: null, entries: [] };
   const raw = readFileSync(filePath);
   const hash = createHash("sha256").update(raw).digest("hex");
   const entries = parseLedgerJsonl(raw.toString("utf8"));
-  return { hash, entries };
+  return { exists: true, hash, rawBytes: raw, entries };
 }
 
 export function writeTempLedgerFile(filePath, entries) {
@@ -1313,8 +1316,19 @@ export function runCli(argv, io = {}) {
           strict: { type: "boolean", default: false },
         },
       });
+      const canonicalizePath = (targetPath) => {
+        let cur = resolve(targetPath);
+        const tail = [];
+        while (!existsSync(cur)) {
+          const parent = dirname(cur);
+          if (parent === cur) return resolve(targetPath);
+          tail.unshift(relative(parent, cur));
+          cur = parent;
+        }
+        return tail.length ? resolve(realpathSync(cur), ...tail) : realpathSync(cur);
+      };
       const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
-      const ledgerRelPath = relative(repoRoot, ledgerFile).replaceAll("\\", "/");
+      const ledgerRelPath = relative(canonicalizePath(repoRoot), canonicalizePath(ledgerFile)).replaceAll("\\", "/");
       const explicitPaths = [...parseListOption(values.paths), ...parsePathOption(values.path)];
       const modeCount = Number(Boolean(values.staged)) + Number(Boolean(values.base)) + Number(explicitPaths.length > 0);
       if (modeCount > 1) throw new Error("--staged、--base、--paths/--path 不能同时混用");

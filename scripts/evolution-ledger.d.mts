@@ -18,12 +18,20 @@ export declare function compareTimestamps(a: string, b: string): number;
 export declare function normalizeHarnessPath(raw: string): string;
 export declare function isGovernedHarnessPath(rawPath: string, options?: { includeTests?: boolean }): boolean;
 export declare function pathsOverlap(a: string, b: string): boolean;
-export declare function validateEntry(raw: unknown, options?: { requireTimestamps?: boolean }): EvolutionLedgerEntry;
+export declare function validateEntry(
+  raw: unknown,
+  options?: { requireTimestamps?: boolean; requireId?: boolean },
+): EvolutionLedgerEntry;
 export declare function parseLedgerJsonl(raw: string): EvolutionLedgerEntry[];
 export declare function serializeLedgerJsonl(entries: readonly EvolutionLedgerEntry[]): string;
 export declare function loadLedgerFile(filePath: string): EvolutionLedgerEntry[];
 export declare function fileContentHash(filePath: string): string | null;
-export declare function readLedgerSnapshot(filePath: string): { hash: string | null; entries: EvolutionLedgerEntry[] };
+export declare function readLedgerSnapshot(filePath: string): {
+  exists: boolean;
+  hash: string | null;
+  rawBytes: Buffer | null;
+  entries: EvolutionLedgerEntry[];
+};
 export declare function writeTempLedgerFile(filePath: string, entries: readonly EvolutionLedgerEntry[]): string;
 export declare function saveLedgerFile(filePath: string, entries: readonly EvolutionLedgerEntry[]): void;
 export declare function withLedgerFileLock<T>(filePath: string, fn: () => T): T;

@@ -8,8 +8,10 @@ import { openDatabase } from "./server/db.ts";
 import { ApiError } from "./server/logic.ts";
 import { translateSqliteToPgStatements } from "./server/pg-dialect.ts";
 import {
+  DEFAULT_EVOLUTION_LEDGER_FILE_PATH,
   DEFAULT_LEDGER_RELATIVE_PATH,
   EVOLUTION_LEDGER_DDL,
+  EVOLUTION_LEDGER_REPO_ROOT,
   EvolutionLedgerStore,
   analyzeEvolutionConflicts,
   checkGovernedDiffCoverage,
@@ -474,7 +476,14 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
   });
   assert.throws(() => parseLedgerJsonl(corruptActiveLine), fails(422, "evolution_ledger_corrupt"));
 
-  // Compensating DB restore ensures rename failure after COMMIT never leaves DB and JSONL diverged
+  // Persisted JSONL record omitting id (even with timestamps) is rejected instead of minting a random id
+  const { id: _omittedId, ...withoutId } = cleanDisk[0];
+  assert.throws(() => parseLedgerJsonl(JSON.stringify(withoutId)), fails(422, "evolution_ledger_corrupt"));
+
+  // Default server ledger path is always rooted to the repository root, independent of process.cwd()
+  assert.equal(DEFAULT_EVOLUTION_LEDGER_FILE_PATH, resolve(EVOLUTION_LEDGER_REPO_ROOT, DEFAULT_LEDGER_RELATIVE_PATH));
+
+  // Single-transaction rollback ensures rename failure leaves both DB and JSONL untouched without a post-COMMIT race
   const rollbackDb = openDatabase(":memory:");
   t.after(() => rollbackDb.close());
   const rollbackFile = join(dir, "rollback-ledger.jsonl");
@@ -490,9 +499,11 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
     { ...baseEntry, observedOutcome: "file-v2", updatedAt: "2026-12-03T05:00:00.000Z" },
     { ...baseEntry, id: "evl_rb_new", observedOutcome: "file-new", updatedAt: "2026-12-03T05:00:00.000Z" },
   ]);
+  const diskBeforeFail = readFileSync(rollbackFile, "utf8");
   assert.throws(() => failingRenameStore.syncFile({ direction: "both" }), /simulated rename failure/);
   assert.equal(failingRenameStore.allEntries().length, 1);
   assert.equal(failingRenameStore.get("evl_rb_1").entry.observedOutcome, "db-v1");
+  assert.equal(readFileSync(rollbackFile, "utf8"), diskBeforeFail);
 });
 
 test("strict ISO timestamps, backdated revalidations, non-live supersession, and active-only diff coverage", (t) => {

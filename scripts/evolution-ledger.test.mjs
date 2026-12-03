@@ -341,4 +341,11 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   const badKeyQuery = invoke(["query", "--file", ledgerPath], dir);
   assert.equal(badKeyQuery.code, 1);
   assert.match(badKeyQuery.stderr, /未定义字段/);
+
+  // Persisted JSONL line without id is rejected instead of minting a random ID per read
+  const { id: _omittedId, ...withoutId } = lines[0];
+  writeFileSync(ledgerPath, JSON.stringify(withoutId) + "\n", "utf8");
+  const missingIdQuery = invoke(["query", "--file", ledgerPath], dir);
+  assert.equal(missingIdQuery.code, 1);
+  assert.match(missingIdQuery.stderr, /缺少必填字段：id/);
 });

@@ -6,7 +6,7 @@
 
 ## 1. 受治理路径范围
 
-凡修改以下任一受治理 Skill / Harness / 规则文件（不含测试文件 `*.test.*` / `*.spec.*` 及本账本自身），均须同步在演化原因账本中登记或更新对应 SIM 条目：
+凡修改以下任一受治理 Skill / Harness / 规则文件（不含代码测试文件 `*.test.<ext>`、`*.spec.<ext>` 与 `__tests__/*.<ext>`，其中 `<ext>` 为 `ts`/`tsx`/`mts`/`cts`/`js`/`jsx`/`mjs`/`cjs`/`py`/`sh`/`go`/`rs`，也不含 `docs/harness/evolution-ledger.jsonl` 与 `docs/harness/EVOLUTION_LEDGER.md` 自身；非代码 `.md`/`.yaml` 等规则文件不豁免），均须同步在演化原因账本中登记或更新对应 SIM 条目：
 
 - `scripts/**`
 - `skills/**`、`.cursor/skills/**`、`.claude/skills/**`、`.agents/skills/**`
@@ -75,8 +75,11 @@ npm run evolution-ledger -- validate <entry_id> \
 ### ④ 提交前 / CI 门禁校验（失败返回 exit code 2）
 
 ```bash
-# 检查暂存区所有受治理 Skill/Harness 文件变更是否已同步登记账本条目
+# 本地提交前（Pre-commit）：检查暂存区所有受治理 Skill/Harness 文件变更是否已同步登记账本条目
 npm run evolution-ledger -- check-diff --staged --strict
+
+# CI / PR 流水线：基于合并基线（如 origin/main 或具体的 PR merge-base SHA）检查整个分支变更
+npm run evolution-ledger -- check-diff --base origin/main --strict
 
 # 检查并行规则冲突及指定目标模型的跨模型漂移
 npm run evolution-ledger -- conflicts --strict --target-model "gemini-4-neon"

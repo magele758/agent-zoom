@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { renameSync, rmSync } from "node:fs";
+import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import {
@@ -143,7 +144,7 @@ export function loadLedgerFile(filePath: string): EvolutionLedgerEntry[] {
   }
 }
 
-function readLedgerSnapshot(filePath: string): { hash: string | null; entries: EvolutionLedgerEntry[] } {
+function readLedgerSnapshot(filePath: string): ReturnType<typeof readLedgerSnapshotRaw> {
   try {
     return readLedgerSnapshotRaw(filePath);
   } catch (error) {
@@ -289,13 +290,16 @@ export const EVOLUTION_LEDGER_DDL = `
   CREATE INDEX IF NOT EXISTS idx_evolution_ledger_cluster ON opc_evolution_ledger(problem_cluster);
 `;
 
+export const EVOLUTION_LEDGER_REPO_ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+export const DEFAULT_EVOLUTION_LEDGER_FILE_PATH = resolve(EVOLUTION_LEDGER_REPO_ROOT, DEFAULT_LEDGER_RELATIVE_PATH);
+
 export class EvolutionLedgerStore {
   private readonly ledgerFilePath: string;
   private readonly now: () => string;
   private readonly renameFile: (oldPath: string, newPath: string) => void;
 
   constructor(private readonly db: DatabaseSync, options: EvolutionLedgerStoreOptions = {}) {
-    this.ledgerFilePath = resolve(options.ledgerFilePath ?? DEFAULT_LEDGER_RELATIVE_PATH);
+    this.ledgerFilePath = resolve(options.ledgerFilePath ?? DEFAULT_EVOLUTION_LEDGER_FILE_PATH);
     this.now = options.now ?? (() => new Date().toISOString());
     this.renameFile = options.renameFile ?? renameSync;
     db.exec(EVOLUTION_LEDGER_DDL);
@@ -309,7 +313,7 @@ export class EvolutionLedgerStore {
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
   }
@@ -630,13 +634,12 @@ export class EvolutionLedgerStore {
 
     withLedgerFileLock(this.ledgerFilePath, () => {
       let stagedTmpPath: string | null = null;
-      const insertedIds: string[] = [];
-      const overwrittenEntries: EvolutionLedgerEntry[] = [];
+      let filePublished = false;
+      const initialSnapshot = readLedgerSnapshot(this.ledgerFilePath);
+      const initialHash = initialSnapshot.hash;
+      const fileEntries = initialSnapshot.entries;
       try {
         this.atomic(() => {
-          const snapshot = readLedgerSnapshot(this.ledgerFilePath);
-          const initialHash = snapshot.hash;
-          const fileEntries = snapshot.entries;
           const existingMap = new Map(this.allEntries().map((e) => [e.id, e]));
 
           if (direction === "export") {
@@ -704,7 +707,6 @@ export class EvolutionLedgerStore {
               const existing = existingMap.get(item.id);
               if (existing) {
                 if (compareTimestamps(item.updatedAt, existing.updatedAt) > 0) {
-                  overwrittenEntries.push(existing);
                   this.db
                     .prepare(
                       `UPDATE opc_evolution_ledger SET
@@ -738,7 +740,6 @@ export class EvolutionLedgerStore {
                 }
                 continue;
               }
-              insertedIds.push(item.id);
               this.db
                 .prepare(
                   `INSERT INTO opc_evolution_ledger (
@@ -773,6 +774,11 @@ export class EvolutionLedgerStore {
           const all = this.allEntries();
           totalInStore = all.length;
           if (direction === "export" || direction === "both") {
+            const ordered = [...all].sort(
+              (a, b) => compareTimestamps(a.createdAt, b.createdAt) || a.id.localeCompare(b.id),
+            );
+            stagedTmpPath = writeTempLedgerFile(this.ledgerFilePath, ordered);
+            // Recheck destination hash immediately before rename to narrow un-locked external editor race.
             if (fileContentHash(this.ledgerFilePath) !== initialHash) {
               throw new ApiError(
                 409,
@@ -780,59 +786,36 @@ export class EvolutionLedgerStore {
                 "同步写入前检测到账本 JSONL 文件在外部被并发修改，已回滚本次同步以防覆盖。",
               );
             }
-            const ordered = [...all].sort(
-              (a, b) => compareTimestamps(a.createdAt, b.createdAt) || a.id.localeCompare(b.id),
-            );
-            // Stage full temp file BEFORE commit so write errors roll back DB cleanly without exposing uncommitted state.
-            stagedTmpPath = writeTempLedgerFile(this.ledgerFilePath, ordered);
+            // Publish JSONL inside the single BEGIN IMMEDIATE transaction so any rename failure
+            // rolls back SQLite atomically without a post-COMMIT concurrent-write window.
+            this.renameFile(stagedTmpPath, this.ledgerFilePath);
+            stagedTmpPath = null;
+            filePublished = true;
             exported = ordered.length;
           }
         });
-
-        // Under exclusive lockfile, atomically publish pre-staged temp file immediately after DB COMMIT.
-        // If rename fails for any OS reason, run a compensating DB restore so DB and JSONL never diverge.
-        if (stagedTmpPath) {
+      } catch (error) {
+        if (filePublished && initialSnapshot) {
           try {
-            this.renameFile(stagedTmpPath, this.ledgerFilePath);
-            stagedTmpPath = null;
-          } catch (renameError) {
-            if (insertedIds.length > 0 || overwrittenEntries.length > 0) {
-              this.atomic(() => {
-                const delStmt = this.db.prepare("DELETE FROM opc_evolution_ledger WHERE id=?");
-                for (const id of insertedIds) delStmt.run(id);
-                const restoreStmt = this.db.prepare(
-                  `UPDATE opc_evolution_ledger SET
-                    target_kind=?, target_paths_json=?, rule_key=?, problem_cluster=?, problem_description=?,
-                    rationale=?, predicted_outcome=?, observed_outcome=?, failure_case_json=?, eval_context_json=?,
-                    status=?, supersedes_json=?, model_validations_json=?, author=?, created_at=?, updated_at=?
-                  WHERE id=?`,
-                );
-                for (const prev of overwrittenEntries) {
-                  restoreStmt.run(
-                    prev.targetKind,
-                    JSON.stringify(prev.targetPaths),
-                    prev.ruleKey,
-                    prev.problemCluster,
-                    prev.problemDescription,
-                    prev.rationale,
-                    prev.predictedOutcome,
-                    prev.observedOutcome,
-                    JSON.stringify(prev.failureCase),
-                    JSON.stringify(prev.evalContext),
-                    prev.status,
-                    JSON.stringify(prev.supersedes),
-                    JSON.stringify(prev.modelValidations),
-                    prev.author,
-                    prev.createdAt,
-                    prev.updatedAt,
-                    prev.id,
-                  );
-                }
-              });
+            if (initialSnapshot.exists && initialSnapshot.rawBytes !== null) {
+              const restoreTmp = `${this.ledgerFilePath}.restore.${process.pid}.${randomBytes(4).toString("hex")}`;
+              try {
+                writeFileSync(restoreTmp, initialSnapshot.rawBytes);
+                this.renameFile(restoreTmp, this.ledgerFilePath);
+              } catch (restoreErr) {
+                rmSync(restoreTmp, { force: true });
+                throw restoreErr;
+              }
+            } else {
+              rmSync(this.ledgerFilePath, { force: true });
             }
-            throw renameError;
+          } catch (restoreError) {
+            throw new Error(
+              `同步提交失败且恢复原账本文件失败：${error instanceof Error ? error.message : String(error)}（恢复错误：${restoreError instanceof Error ? restoreError.message : String(restoreError)}）`,
+            );
           }
         }
+        throw error;
       } finally {
         if (stagedTmpPath) rmSync(stagedTmpPath, { force: true });
       }
