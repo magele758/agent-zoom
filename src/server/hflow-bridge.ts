@@ -26,9 +26,11 @@ import {
   type TaskRiskTier,
 } from "../execution-pipeline-types.ts";
 import type { PlanningTask, PlanningTaskStatus } from "../task-planning-types.ts";
+import type { PpengTargetContext } from "../ppeng-eval-gate-types.ts";
 import type { LoadBalanceStrategy, ReferenceRepoContext } from "../unified-dispatch-types.ts";
 import { ApiError } from "./logic.ts";
 import { parseSshHostAliases, readHubMachines } from "./ops-fleet.ts";
+import { checkPpengCapabilityGate, isPpengAgentCoreTarget, isPpengDegradedVerdict, ppengTaskTarget, readPpengGateBaseSha, type PpengGateEvaluator } from "./ppeng-eval-gate.ts";
 import type { TaskPlanningStore } from "./task-planning.ts";
 
 const DEFAULT_MAX_FIX_ROUNDS = 10;
@@ -93,6 +95,7 @@ export interface HflowBridgeDeps {
   specDir?: string;
   vizDir?: string;
   resolveRepoPath?: (project: string) => string | null;
+  evaluatePpengGate?: PpengGateEvaluator;
   getRepoPolicy?: (project: string) => { protectedRepo: boolean; autoPush: boolean; defaultHost: string };
   spawnHflow?: (bin: string, args: string[], cwd: string) => HflowProcessHandle;
   execHflow?: (bin: string, args: string[], timeoutMs?: number) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
@@ -100,6 +103,7 @@ export interface HflowBridgeDeps {
     taskId: string;
     ok: boolean;
     execution: HflowExecutionSnapshot;
+    awaitingCloseout?: boolean;
   }) => Promise<void> | void;
 }
 
@@ -114,6 +118,10 @@ export interface HflowLaunchOptions {
   referenceRepos?: ReferenceRepoContext[];
   autoCreatePr?: boolean;
 }
+
+type HflowExecutionSpec = Omit<ExecutionSpec, "closeoutPolicy"> & {
+  closeoutPolicy: Omit<ExecutionSpec["closeoutPolicy"], "mode"> & { mode: CloseoutPolicyMode | "manual" };
+};
 
 export interface HflowTailView {
   taskId: string;
@@ -134,9 +142,10 @@ export interface HflowSyncNodesResult {
 }
 
 interface ActiveRun {
-  generation: number;
   handle: HflowProcessHandle;
-  suppressExit: boolean;
+  repoPath: string;
+  ppengTarget: PpengTargetContext | null;
+  baseSha: string | null;
   finalized: boolean;
 }
 
@@ -287,13 +296,12 @@ export class HflowBridgeService {
   private readonly lastOpts = new Map<string, HflowLaunchOptions>();
   private fleetCache: { at: number; nodes: FleetNodeSummary[] } | null = null;
   private fleetInflight: Promise<FleetNodeSummary[]> | null = null;
-  private generation = 0;
   private specSeq = 0;
   private disposed = false;
 
   constructor(private readonly deps: HflowBridgeDeps) {}
 
-  buildExecutionSpec(task: PlanningTask, opts?: HflowLaunchOptions): ExecutionSpec {
+  buildExecutionSpec(task: PlanningTask, opts?: HflowLaunchOptions): HflowExecutionSpec {
     this.assertLaunchOptions(opts);
     const repoPath = this.deps.resolveRepoPath?.(task.project)?.trim() || "";
     if (!repoPath) {
@@ -305,7 +313,10 @@ export class HflowBridgeService {
     const formation = opts?.formation ?? pipe.formation;
     const targetHost =
       nonempty(opts?.targetHost) ?? storedTargetHost(task.metadata) ?? nonempty(policy.defaultHost) ?? "auto";
-    const mode: CloseoutPolicyMode = policy.protectedRepo || opts?.autoCreatePr ? "open_pr" : "auto_merge";
+    const requiresCapabilityGate = isPpengAgentCoreTarget(ppengTaskTarget(task, repoPath));
+    const mode = requiresCapabilityGate
+      ? "manual"
+      : policy.protectedRepo || opts?.autoCreatePr ? "open_pr" : "auto_merge";
     const strategy = opts?.strategy ?? "balanced";
     return {
       version: "2.0",
@@ -329,7 +340,7 @@ export class HflowBridgeService {
       },
       closeoutPolicy: {
         mode,
-        autoPush: policy.autoPush,
+        autoPush: !requiresCapabilityGate && policy.autoPush,
         protectedRepo: policy.protectedRepo,
         cleanupAll: true,
       },
@@ -365,6 +376,9 @@ export class HflowBridgeService {
     this.schedulePersist(taskId, true);
     this.stopRun(taskId);
 
+    const target = ppengTaskTarget(task, spec.repoPath);
+    const ppengTarget = isPpengAgentCoreTarget(target) ? target : null;
+    const baseSha = ppengTarget ? readPpengGateBaseSha(spec.repoPath) : null;
     const bin = this.hflowBinary();
     const args = ["run", "--spec-file", specPath, "--json-events"];
     let handle: HflowProcessHandle;
@@ -376,14 +390,15 @@ export class HflowBridgeService {
     }
 
     const run: ActiveRun = {
-      generation: ++this.generation,
       handle,
-      suppressExit: false,
+      repoPath: spec.repoPath,
+      ppengTarget,
+      baseSha,
       finalized: false,
     };
     this.runs.set(taskId, run);
     handle.onLine((line) => {
-      if (run.finalized || run.suppressExit || this.disposed) return;
+      if (run.finalized || this.runs.get(taskId) !== run || this.disposed) return;
       try {
         this.ingestLine(taskId, line);
       } catch {
@@ -391,11 +406,13 @@ export class HflowBridgeService {
       }
     });
     handle.onExit((code, stderr) => {
-      if (run.suppressExit || run.finalized) return;
-      if (this.runs.get(taskId) !== run) return;
+      if (run.finalized || this.runs.get(taskId) !== run || this.disposed) return;
       run.finalized = true;
-      this.runs.delete(taskId);
-      this.settle(taskId, code, stderr);
+      void this.settle(taskId, run, code, stderr).catch((error) => {
+        if (this.runs.get(taskId) !== run || this.disposed) return;
+        this.rejectCapabilityCompletion(taskId, execution, messageOf(error));
+        this.finishRun(taskId, false, execution);
+      });
     });
 
     return { taskId, specPath, execution: cloneJson(this.live.get(taskId) ?? execution) };
@@ -451,7 +468,7 @@ export class HflowBridgeService {
     const worker = workerName?.trim() || null;
     const batchId = execution?.batchId ?? null;
     const logTail = [...(execution?.logTail ?? [])];
-    const active = this.runs.has(taskId);
+    const active = this.runs.get(taskId)?.finalized === false;
     if (!batchId) {
       return { taskId, worker, batchId: null, active, logTail, output: "", exitCode: null };
     }
@@ -570,13 +587,7 @@ export class HflowBridgeService {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     for (const [taskId, run] of this.runs) {
-      run.suppressExit = true;
-      run.finalized = true;
-      try {
-        run.handle.kill();
-      } catch {
-        // Already exited.
-      }
+      this.stopRun(taskId);
       const execution = this.live.get(taskId);
       if (!execution) continue;
       if (execution.closeout?.status === "pr_open" || execution.subphase === "awaiting_pr") {
@@ -584,6 +595,9 @@ export class HflowBridgeService {
         this.desiredStatus.set(taskId, "pr_open");
         const prUrl = cleanPr(execution.closeout?.prUrl);
         if (prUrl) this.desiredPrUrl.set(taskId, prUrl);
+      } else if ((execution.closeout?.status === "merged" || run.finalized) &&
+          this.completionTarget(taskId, run, execution)) {
+        this.rejectCapabilityCompletion(taskId, execution, "能力评估门禁未通过：执行桥已关闭，交付评估尚未完成");
       } else if (execution.closeout?.status === "merged") {
         execution.subphase = "closing";
         this.desiredStatus.set(taskId, "done");
@@ -788,24 +802,81 @@ export class HflowBridgeService {
     if (next.host) execution.activeNodes = uniqueStrings([...execution.activeNodes, next.host], 32);
   }
 
-  private settle(taskId: string, exitCode: number | null, stderr: string): void {
+  private completionTarget(taskId: string, run: ActiveRun, execution: HflowExecutionSnapshot): PpengTargetContext | null {
+    if (run.ppengTarget) return run.ppengTarget;
+    let task: PlanningTask;
+    try {
+      task = this.deps.taskPlanning.getTask(taskId);
+    } catch {
+      return null;
+    }
+    const target = ppengTaskTarget(task, run.repoPath, execution.closeout?.prUrl);
+    return isPpengAgentCoreTarget(target) ? target : null;
+  }
+
+  private rejectCapabilityCompletion(taskId: string, execution: HflowExecutionSnapshot, reason: string): void {
+    execution.subphase = "blocked";
+    execution.lastError = reason;
+    execution.qa.verifyPassed = false;
+    execution.qa.lastVerdict = "reject";
+    execution.qa.lastSummary = reason;
+    execution.updatedAt = execution.qa.updatedAt = nowIso();
+    this.terminalFailure.add(taskId);
+    this.desiredStatus.set(taskId, "failed");
+  }
+
+  private async settle(taskId: string, run: ActiveRun, exitCode: number | null, stderr: string): Promise<void> {
     const execution = this.live.get(taskId);
-    if (!execution) return;
+    if (!execution) {
+      this.runs.delete(taskId);
+      return;
+    }
     this.clearTimer(taskId);
     const closeoutStatus = execution.closeout?.status ?? null;
     const blocked = this.terminalFailure.has(taskId) || execution.subphase === "blocked" || closeoutStatus === "failed";
     const prOpen = !blocked && (closeoutStatus === "pr_open" || execution.subphase === "awaiting_pr");
-    const succeeded = !blocked && exitCode === 0 && !prOpen && (closeoutStatus === "merged" || !prOpen);
+    const succeeded = !blocked && exitCode === 0 && !prOpen;
     const prUrl = cleanPr(execution.closeout?.prUrl);
     execution.updatedAt = nowIso();
 
     if (succeeded) {
+      const target = this.completionTarget(taskId, run, execution);
+      if (target) {
+        if (run.ppengTarget && (closeoutStatus !== "merged" || !execution.closeout?.commitSha)) {
+          if (execution.qa.verifyPassed === false || isPpengDegradedVerdict(execution.qa.lastVerdict)) {
+            this.rejectCapabilityCompletion(taskId, execution, "能力评估门禁未通过：执行回执明确失败");
+            this.finishRun(taskId, false, execution);
+            return;
+          }
+          execution.subphase = "closing";
+          execution.lastError = null;
+          if (execution.closeout) execution.closeout.status = "pending";
+          this.desiredStatus.delete(taskId);
+          this.finishRun(taskId, true, execution, true);
+          return;
+        }
+        const reason = await checkPpengCapabilityGate({
+          ...target,
+          baseSha: run.baseSha,
+          targetSha: execution.closeout?.commitSha ?? null,
+          explicitCallbackVerdict:
+            execution.qa.verifyPassed === false || execution.qa.lastVerdict === "reject"
+              ? "capability_eval_degraded"
+              : execution.qa.lastVerdict,
+        }, this.deps.evaluatePpengGate);
+        if (this.disposed || this.runs.get(taskId) !== run) return;
+        if (reason) {
+          this.rejectCapabilityCompletion(taskId, execution, reason);
+          this.finishRun(taskId, false, execution);
+          return;
+        }
+      }
       execution.subphase = "closing";
       execution.lastError = null;
+      execution.updatedAt = nowIso();
       this.desiredStatus.set(taskId, "done");
       if (prUrl) this.desiredPrUrl.set(taskId, prUrl);
-      this.flush(taskId);
-      this.emitFinished(taskId, true, execution);
+      this.finishRun(taskId, true, execution);
       return;
     }
     if (prOpen && exitCode === 0) {
@@ -813,8 +884,7 @@ export class HflowBridgeService {
       execution.lastError = null;
       this.desiredStatus.set(taskId, "pr_open");
       if (prUrl) this.desiredPrUrl.set(taskId, prUrl);
-      this.flush(taskId);
-      this.emitFinished(taskId, true, execution);
+      this.finishRun(taskId, true, execution);
       return;
     }
     execution.subphase = "blocked";
@@ -822,8 +892,13 @@ export class HflowBridgeService {
     execution.lastError = execution.lastError?.trim() || stderrText || `hflow 退出码 ${String(exitCode)}`;
     if (stderrText) this.pushLog(execution, stderrText);
     this.desiredStatus.set(taskId, "failed");
+    this.finishRun(taskId, false, execution);
+  }
+
+  private finishRun(taskId: string, ok: boolean, execution: HflowExecutionSnapshot, awaitingCloseout?: boolean): void {
+    this.runs.delete(taskId);
     this.flush(taskId);
-    this.emitFinished(taskId, false, execution);
+    this.emitFinished(taskId, ok, execution, awaitingCloseout);
   }
 
   private failStart(taskId: string, execution: HflowExecutionSnapshot, error: unknown): void {
@@ -955,12 +1030,12 @@ export class HflowBridgeService {
     }
   }
 
-  private emitFinished(taskId: string, ok: boolean, execution: HflowExecutionSnapshot): void {
+  private emitFinished(taskId: string, ok: boolean, execution: HflowExecutionSnapshot, awaitingCloseout?: boolean): void {
     const hook = this.deps.onExecutionFinished;
     if (!hook) return;
     const snapshot = cloneJson(execution);
     void Promise.resolve()
-      .then(() => hook({ taskId, ok, execution: snapshot }))
+      .then(() => hook({ taskId, ok, execution: snapshot, awaitingCloseout }))
       .catch(() => {
         // The task row is already persisted; hook errors stay isolated.
       });
@@ -969,9 +1044,8 @@ export class HflowBridgeService {
   private stopRun(taskId: string): void {
     const run = this.runs.get(taskId);
     if (!run) return;
-    run.suppressExit = true;
-    run.finalized = true;
     this.runs.delete(taskId);
+    if (run.finalized) return;
     try {
       run.handle.kill();
     } catch {
@@ -1011,7 +1085,7 @@ export class HflowBridgeService {
     return execHflowCommand(bin, args, timeoutMs, cwd);
   }
 
-  private writeSpec(taskId: string, spec: ExecutionSpec): string {
+  private writeSpec(taskId: string, spec: HflowExecutionSpec): string {
     const dir = this.specDirectory();
     mkdirSync(dir, { recursive: true });
     const safeId = taskId.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 80) || "task";
@@ -1216,7 +1290,7 @@ async function readLatestRepoVizSnapshot(dir: string, repoPath: string): Promise
 }
 
 function initialExecution(
-  spec: ExecutionSpec,
+  spec: HflowExecutionSpec,
   escalations: string[],
   logSeed: string[],
   now: string,
@@ -1237,7 +1311,7 @@ function initialExecution(
       maxRounds: spec.qaPolicy.maxFixRounds,
       escalations: [...escalations],
     },
-    closeout: initialCloseout(spec.closeoutPolicy.mode, now),
+    closeout: spec.closeoutPolicy.mode === "manual" ? null : initialCloseout(spec.closeoutPolicy.mode, now),
     logTail: logSeed.slice(-LOG_TAIL_LIMIT),
     lastError: null,
     startedAt: now,

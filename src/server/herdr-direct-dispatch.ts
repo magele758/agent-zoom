@@ -53,6 +53,16 @@ import {
   type CodingAgentSpec,
 } from "./coding-agent-adapters.ts";
 import { ApiError } from "./logic.ts";
+import {
+  buildPpengCapabilityPromptBlock,
+  checkPpengCapabilityGate,
+  isPpengAgentCoreTarget,
+  isPpengDegradedVerdict,
+  ppengTaskTarget,
+  readPpengGateCloseoutTarget,
+  type EvaluatePpengGateOptions,
+  type PpengGateEvaluator,
+} from "./ppeng-eval-gate.ts";
 import { StageHomeClient } from "./stage-home-client.ts";
 import type { TaskPlanningStore } from "./task-planning.ts";
 
@@ -102,6 +112,7 @@ export interface DirectDispatchDeps {
   getConcurrencyLimit?: (machine: string) => number;
   homeClient?: StageHomeClient | null;
   execFn?: DirectExecFn;
+  evaluatePpengGate?: PpengGateEvaluator;
   whichFn?: (command: string) => string | null;
   hcBin?: string;
   hflowBin?: string;
@@ -127,8 +138,13 @@ export interface DirectCallbackPayload {
   runId?: string | null;
   verifyPassed?: boolean | null;
   auditVerdict?: string | null;
+  capabilityEvalVerdict?: string | null;
+  evalVerdict?: string | null;
   exitCode?: number | null;
 }
+
+type CapabilityDispatchRecord = DirectHerdrDispatchRecord & { capabilityEvalVerdict?: string };
+const CAPABILITY_EVAL_DEGRADED = "capability_eval_degraded";
 
 export interface DirectCallbackResult {
   ok: true;
@@ -147,6 +163,8 @@ export interface DirectDispatchOptions {
   bypassQueue?: boolean;
   newWorkspace?: boolean;
   expectedWorkspace?: string;
+  queueOnly?: boolean;
+  shouldAbort?: () => boolean;
 }
 
 interface DirectDispatchResult {
@@ -541,8 +559,20 @@ export function verifyCallbackToken(supplied: string, storedHash: string | null 
   return timingSafeEqual(computed, expected);
 }
 
+function capabilityFailureDelivery(delivery: DirectDispatchDeliveryInfo | null | undefined, reason: string): DirectDispatchDeliveryInfo {
+  return {
+    ...delivery,
+    state: "verify_failed",
+    phase: CAPABILITY_EVAL_DEGRADED,
+    verifyPassed: false,
+    summary: reason,
+    checkedAt: nowIso(),
+  };
+}
+
 export function buildHerdrTaskPrompt(
-  task: Pick<PlanningTask, "id" | "project" | "title" | "description" | "verifyCommand">,
+  task: Pick<PlanningTask, "id" | "project" | "title" | "description" | "verifyCommand" | "classification" | "externalSession"> &
+    Partial<Pick<PlanningTask, "prUrl">>,
   repoPath: string,
   herdrFlow: HerdrFlowDispatchParams,
   designDocPath?: string | null,
@@ -613,10 +643,17 @@ export function buildHerdrTaskPrompt(
     );
   }
 
+  const isPpengTarget = isPpengAgentCoreTarget(ppengTaskTarget(task, repoPath));
+  if (isPpengTarget) {
+    lines.push("", buildPpengCapabilityPromptBlock());
+  }
+
   lines.push("");
   lines.push("## 收尾与合并授权（OPC OS 策略中心已配置）");
   if (policy.closeoutMode === "manual") {
     lines.push("- 当前策略为 **人工确认（`plan_only`）**：门禁通过后仅执行 `hflow closeout --run \"$R\"` 生成收尾计划，不要自动提交、合并或推送，等待人工确认。");
+  } else if (isPpengTarget && policy.closeoutMode !== "open_pr" && !policy.protectedRepo) {
+    lines.push("- 当前仓库受 **ppeng-agent-core 服务端能力不降级硬门禁** 保护：请在独立特性分支提交清洁代码（或仅执行 `hflow closeout --run \"$R\"` 出计划），**严禁自行执行 `git merge`、`git push` 或 `hflow closeout --apply` 合入主分支**；完成后回调 `event: \"awaiting_closeout\"`，由 OPC OS 服务端复核能力评估不降级后再执行合并。");
   } else if (policy.closeoutMode === "open_pr" || policy.protectedRepo) {
     lines.push("- 当前仓库为 **受保护仓（提 PR）**：门禁全部通过后，已获用户预先授权在独立分支规范 `git commit`、推送分支并创建 Pull Request（`gh pr create`），如使用 `herdr-flow` v3 请在 spec 中配置 `\"closeoutPolicy\": { \"mode\": \"open_pr\", \"protectedRepo\": true }`（或加 `--protected`）并执行 `hflow closeout --run \"$R\" --protected --apply`，清理临时 worktree/子终端后汇报 PR 链接；不要直接合并主分支。");
   } else {
@@ -694,7 +731,8 @@ function mapBotTaskStatus(status: string): DirectHerdrDispatchRecord["status"] {
   return "running";
 }
 
-const SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SHA_RE = /^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/i;
+const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const VERIFY_TIMEOUT_MS = 120_000;
 const CLOSEOUT_TIMEOUT_MS = 90_000;
 const PR_CHECK_INTERVAL_MS = 60_000;
@@ -731,7 +769,7 @@ export class HerdrDirectDispatchService {
   private readonly sendingFollowups = new Set<string>();
   private readonly closingTabs = new Map<string, Promise<{ ok: true } & CloseHerdrTabResult>>();
   private readonly dispatchingTasks = new Map<string, Promise<DirectDispatchResult>>();
-  private readonly launchingMachines = new Map<string, string>();
+  private readonly launchReservations = new Map<string, { machine: string; repoPath: string }>();
   private drainingQueue: Promise<DispatchQueueResult> | null = null;
   private drainRequested = false;
 
@@ -835,7 +873,100 @@ export class HerdrDirectDispatchService {
     return normalizeDeliveryPolicyInput(herdrFlow, legacy);
   }
 
-  private async inspectGitState(repoPath: string): Promise<GitSnapshot> {
+  private async capabilityGateError(
+    task: PlanningTask,
+    direct: CapabilityDispatchRecord | null,
+    opts?: Pick<EvaluatePpengGateOptions, "repoPath" | "targetSha" | "closeoutRunId" | "explicitCallbackVerdict"> & { prUrl?: string | null },
+  ): Promise<ApiError | null> {
+    const repoPath = opts?.repoPath ?? (direct?.repoPath || this.resolveTaskRepoPath(task));
+    const prUrl = opts?.prUrl ?? direct?.delivery?.prUrl ??
+      extractTaskPipelineMetadata(task.metadata, task.sourceRef).execution?.closeout?.prUrl;
+    const target = ppengTaskTarget(task, repoPath, prUrl);
+    if (!isPpengAgentCoreTarget(target)) return null;
+
+    const explicitCallbackVerdict = [
+      opts?.explicitCallbackVerdict,
+      direct?.capabilityEvalVerdict,
+      direct?.delivery?.auditVerdict,
+    ].find(isPpengDegradedVerdict);
+    const reason = await checkPpengCapabilityGate({
+      ...target,
+      baseSha: direct?.baseSha ?? direct?.delivery?.baseSha,
+      targetSha: opts?.targetSha,
+      closeoutRunId: opts?.closeoutRunId,
+      explicitCallbackVerdict,
+    }, this.deps.evaluatePpengGate);
+
+    return reason === null ? null : new ApiError(422, CAPABILITY_EVAL_DEGRADED, reason);
+  }
+
+  private refreshDeliverySnapshot<T extends CapabilityDispatchRecord | null>(
+    task: PlanningTask,
+    dispatch: T,
+  ): { task: ReturnType<TaskPlanningStore["getTask"]>; direct: T; failure: ApiError | null } {
+    const current = this.deps.taskPlanning.getTask(task.id);
+    const pipe = extractTaskPipelineMetadata(current.metadata, current.sourceRef);
+    const currentDirect = pipe.directDispatch as CapabilityDispatchRecord | null;
+    if (dispatch ? !this.isSameDispatch(dispatch, currentDirect) ||
+        currentDirect.repoPath !== dispatch.repoPath || currentDirect.baseSha !== dispatch.baseSha ||
+        currentDirect.baseBranch !== dispatch.baseBranch || currentDirect.botTaskId !== dispatch.botTaskId ||
+        (currentDirect.status === "stopped" && dispatch.status !== "stopped") : currentDirect) {
+      throw new ApiError(409, "dispatch_inactive", "执行已停止或被替换");
+    }
+
+    const previous = dispatch?.delivery;
+    const delivery = currentDirect?.delivery;
+    const verdict = currentDirect?.capabilityEvalVerdict;
+    const previousQa = extractTaskPipelineMetadata(task.metadata, task.sourceRef).execution?.qa;
+    const qa = pipe.execution?.qa;
+    const degradation = (isPpengDegradedVerdict(verdict) && verdict !== dispatch?.capabilityEvalVerdict) ||
+      (isPpengDegradedVerdict(delivery?.auditVerdict) && delivery?.auditVerdict !== previous?.auditVerdict) ||
+      (isPpengDegradedVerdict(qa?.lastVerdict) && qa?.lastVerdict !== previousQa?.lastVerdict) ||
+      (delivery?.phase === CAPABILITY_EVAL_DEGRADED && previous?.phase !== CAPABILITY_EVAL_DEGRADED);
+    const verifyFailed = (delivery?.state === "verify_failed" || delivery?.verifyPassed === false) &&
+      (delivery.state !== previous?.state || delivery.verifyPassed !== previous?.verifyPassed || delivery.checkedAt !== previous?.checkedAt);
+    const qaFailed = qa?.verifyPassed === false && (previousQa?.verifyPassed !== false || qa.updatedAt !== previousQa.updatedAt);
+    let failure: ApiError | null = null;
+    if (degradation || verifyFailed || qaFailed) {
+      const code = degradation || delivery?.phase === CAPABILITY_EVAL_DEGRADED ? CAPABILITY_EVAL_DEGRADED : "verify_failed";
+      failure = new ApiError(422, code, delivery?.summary ?? qa?.lastSummary ?? "等待验收期间收到新的失败回执");
+    } else if (current.project !== task.project || current.prUrl !== task.prUrl ||
+      (isArchivedTaskStatus(current.status) && current.status !== task.status) ||
+      delivery?.prUrl !== previous?.prUrl || delivery?.pendingRunId !== previous?.pendingRunId ||
+      delivery?.headSha !== previous?.headSha || delivery?.commitSha !== previous?.commitSha) {
+      throw new ApiError(409, "delivery_changed", "等待验收期间交付目标已变更，请重试");
+    }
+    return { task: current, direct: currentDirect as T, failure };
+  }
+
+  private persistCapabilityGateFailure(
+    task: PlanningTask,
+    direct: CapabilityDispatchRecord | null,
+    error: ApiError,
+  ): void {
+    if (direct) {
+      const delivery = capabilityFailureDelivery(direct.delivery, error.message);
+      this.persistDirectDispatch(task, { ...direct, status: "failed", delivery, updatedAt: delivery.checkedAt });
+    } else {
+      const previous = extractTaskPipelineMetadata(task.metadata, task.sourceRef).execution?.closeout;
+      this.persistDirectDispatch(task, null, undefined, {
+        policy: previous?.policy ?? (task.prUrl ? "open_pr" : "auto_merge"),
+        status: "failed",
+        commitSha: previous?.commitSha ?? null,
+        targetBranch: previous?.targetBranch ?? null,
+        workBranch: previous?.workBranch ?? null,
+        prUrl: task.prUrl ?? previous?.prUrl ?? null,
+        cleanedWorktrees: previous?.cleanedWorktrees ?? false,
+        cleanedBranches: previous?.cleanedBranches ?? false,
+        cleanedTempDirs: previous?.cleanedTempDirs ?? false,
+        cleanedTerminals: previous?.cleanedTerminals ?? false,
+        summary: error.message,
+        completedAt: null,
+      });
+    }
+  }
+
+  private async inspectGitState(repoPath: string, requireWorktreeState = false): Promise<GitSnapshot> {
     if (!repoPath || !isAbsolute(repoPath) || !existsSync(repoPath)) {
       return { isRepo: false, headSha: null, branch: null, commitSubject: null, dirtyFiles: [] };
     }
@@ -843,7 +974,7 @@ export class HerdrDirectDispatchService {
     try {
       const { stdout: headOut } = await this.exec()("git", ["-C", repoPath, "rev-parse", "HEAD"], { timeout: 3000, env });
       const headSha = headOut.trim();
-      if (!SHA_RE.test(headSha)) {
+      if (!(requireWorktreeState ? FULL_SHA_RE : SHA_RE).test(headSha)) {
         return { isRepo: false, headSha: null, branch: null, commitSubject: null, dirtyFiles: [] };
       }
       let branch: string | null = null;
@@ -871,17 +1002,17 @@ export class HerdrDirectDispatchService {
       try {
         const { stdout: statusOut } = await this.exec()(
           "git",
-          ["-C", repoPath, "status", "--porcelain=v1"],
+          ["-C", repoPath, "status", "--porcelain=v1", ...(requireWorktreeState ? ["--untracked-files=all", "--ignore-submodules=none"] : [])],
           { timeout: 3000, env },
         );
         dirtyFiles = statusOut
           .split(/\r?\n/)
           .map((line) => line.trimEnd())
-          .filter((line) => line.length >= 4 && /^[ MADRCU?!]{2}\s/.test(line))
+          .filter((line) => line.length >= 4 && /^[ MTADRCU?!]{2}\s/.test(line))
           .map((line) => line.slice(3).trim())
           .filter(Boolean);
       } catch {
-        // ignore
+        if (requireWorktreeState) return { isRepo: false, headSha: null, branch, commitSubject, dirtyFiles: [] };
       }
       return { isRepo: true, headSha, branch, commitSubject, dirtyFiles };
     } catch {
@@ -1168,13 +1299,15 @@ export class HerdrDirectDispatchService {
     if (inflight) return inflight;
     const dispatch = this.dispatchTaskOnce(taskId, opts).finally(() => {
       this.dispatchingTasks.delete(taskId);
-      this.launchingMachines.delete(taskId);
+      this.launchReservations.delete(taskId);
     });
     this.dispatchingTasks.set(taskId, dispatch);
-    if (!opts?.bypassQueue) {
+    if (opts?.queueOnly || !opts?.bypassQueue) {
       void dispatch.then((result) => {
         if (result.queued || result.dispatch.status !== "running") this.scheduleQueueDrain();
-      }, () => this.scheduleQueueDrain());
+      }, () => {
+        if (!opts?.queueOnly) this.scheduleQueueDrain();
+      });
     }
     return dispatch;
   }
@@ -1184,7 +1317,7 @@ export class HerdrDirectDispatchService {
     const pipeMeta = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
     if (opts?.expectedWorkspace) this.requireWorkspace(taskId, opts.expectedWorkspace);
     const queued = pipeMeta.directDispatch?.status === "queued" ? pipeMeta.directDispatch : null;
-    const fromQueue = opts?.bypassQueue ? queued : null;
+    const fromQueue = opts?.bypassQueue && !opts.queueOnly ? queued : null;
     const newWorkspace = fromQueue?.newWorkspace ?? opts?.newWorkspace ?? false;
 
     const mergedFlow = fromQueue?.herdrFlowParams ?? sanitizeHerdrFlowParams({
@@ -1233,6 +1366,9 @@ export class HerdrDirectDispatchService {
       throw new ApiError(400, "invalid_repo_path", `工作目录不存在：${cwd}`);
     }
 
+    if (opts?.shouldAbort?.()) {
+      throw new ApiError(409, "dispatch_cancelled", "任务入队已取消");
+    }
     const designDocPath = pipeMeta.design?.designDocPath ?? null;
     const deliveryPolicy = this.resolveEffectivePolicy(task.project, mergedFlow, Boolean(pipeMeta.protectedRepo));
     const latest = this.deps.taskPlanning.getTask(taskId);
@@ -1247,14 +1383,14 @@ export class HerdrDirectDispatchService {
     }
 
     const now = nowIso();
-    if (!opts?.bypassQueue) {
+    if (opts?.queueOnly || !opts?.bypassQueue) {
       const limit = this.machineLimit(machine);
       const queue = this.queuedDispatches().filter((item) => item.machine.toLowerCase() === machine.toLowerCase());
       const activeCount = this.activeDispatchCount(machine, taskId);
       const replacesActive = previous && (previous.status === "running" || previous.status === "dispatched") &&
         normalizeDispatchMachine(previous.queueHost ?? previous.herdrFlowParams?.host).toLowerCase() === machine.toLowerCase();
-      if (activeCount >= limit || (!replacesActive && queue.length > 0)) {
-        if (previous?.herdrTerminal || previous?.herdrTabId) await closePrevious();
+      if (opts?.queueOnly || activeCount >= limit || (!replacesActive && queue.length > 0)) {
+        if (!opts?.queueOnly && (previous?.herdrTerminal || previous?.herdrTabId)) await closePrevious();
         const sameQueue = queued?.queueHost?.toLowerCase() === machine.toLowerCase();
         const dispatch: DirectHerdrDispatchRecord = {
           channel: isBot ? "agent_home_bot" : "herdr_coding_agent",
@@ -1280,7 +1416,7 @@ export class HerdrDirectDispatchService {
       }
     }
     // Reserve synchronously before Git inspection, terminal creation, or Bot I/O.
-    this.launchingMachines.set(taskId, machine);
+    this.launchReservations.set(taskId, { machine, repoPath: cwd });
     const callbackToken = randomBytes(24).toString("hex");
     const callbackTokenHash = hashCallbackToken(callbackToken);
     const callbackUrl = this.callbackUrlForTask(task.id);
@@ -1387,14 +1523,22 @@ export class HerdrDirectDispatchService {
     return this.deps.getConcurrencyLimit?.(machine) ?? DEFAULT_MACHINE_CONCURRENCY_LIMIT;
   }
 
+  *listLaunchReservations(): Iterable<readonly [taskId: string, machine: string]> {
+    for (const [taskId, { machine }] of this.launchReservations) yield [taskId, machine];
+  }
+
+  getLaunchReservationRepo(taskId: string): string | undefined {
+    return this.launchReservations.get(taskId)?.repoPath;
+  }
+
   private activeDispatchCount(machine: string, excludeTaskId: string): number {
     const alias = machine.toLowerCase();
     const active = new Set<string>();
     for (const item of listScheduledDirectDispatches(this.deps.taskPlanning)) {
       if (item.dispatch.status !== "queued" && item.machine.toLowerCase() === alias) active.add(item.task.id);
     }
-    for (const [taskId, launchingMachine] of this.launchingMachines) {
-      if (launchingMachine.toLowerCase() === alias) active.add(taskId);
+    for (const [taskId, reservation] of this.launchReservations) {
+      if (reservation.machine.toLowerCase() === alias) active.add(taskId);
     }
     active.delete(excludeTaskId);
     return active.size;
@@ -1693,9 +1837,9 @@ export class HerdrDirectDispatchService {
     taskId: string,
     opts?: { allowAutoFinish?: boolean; allowAutoFallbackApply?: boolean },
   ): Promise<LiveDirectStatusView> {
-    const task = this.deps.taskPlanning.getTask(taskId);
+    let task = this.deps.taskPlanning.getTask(taskId);
     const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
-    const direct = pipe.directDispatch;
+    let direct = pipe.directDispatch;
     if (!direct) {
       throw new ApiError(404, "no_direct_dispatch", "该任务尚未通过 Herdr / Bot 直发。");
     }
@@ -1781,7 +1925,7 @@ export class HerdrDirectDispatchService {
       Boolean(pipe.protectedRepo),
     );
     const gitSnap = direct.repoPath ? await this.inspectGitState(direct.repoPath) : null;
-    const pendingRunId = extractPendingCloseoutRunId(screen);
+    const pendingRunId = extractPendingCloseoutRunId(screen) ?? direct.delivery?.pendingRunId ?? null;
     const detectedPrUrl = extractPrUrlFromText(screen) ?? task.prUrl ?? direct.delivery?.prUrl ?? null;
     const baseSha = direct.baseSha ?? direct.delivery?.baseSha ?? null;
     const headSha = gitSnap?.headSha ?? null;
@@ -1796,6 +1940,8 @@ export class HerdrDirectDispatchService {
     const terminalIdle = isTerminalIdleOrDone(rawState, status, screen);
     const screenOutcome = terminalIdle ? detectTerminalScreenOutcome(screen) : { kind: "unknown" as const, summary: null };
     const isProtected = effectivePolicy.protectedRepo || effectivePolicy.closeoutMode === "open_pr";
+    const pendingPpengCloseout = Boolean(pendingRunId && task.status !== "done" &&
+      isPpengAgentCoreTarget(ppengTaskTarget(task, direct.repoPath, detectedPrUrl)));
     const onUnmergedFeatureBranch = Boolean(
       !isProtected &&
         headAdvanced &&
@@ -1814,7 +1960,9 @@ export class HerdrDirectDispatchService {
       prUrl: detectedPrUrl,
       pendingRunId,
       dirtyFiles,
+      phase: direct.delivery?.phase ?? null,
       verifyPassed: direct.delivery?.verifyPassed ?? null,
+      auditVerdict: direct.delivery?.auditVerdict ?? null,
       verifyOutput: direct.delivery?.verifyOutput ?? null,
       summary: direct.delivery?.summary ?? null,
       checkedAt: now,
@@ -1850,7 +1998,7 @@ export class HerdrDirectDispatchService {
       if (task.status !== "done" && task.status !== "pr_open") {
         nextTaskStatus = "pr_open";
       }
-    } else if (headAdvanced && newDirtyFiles.length === 0 && !onUnmergedFeatureBranch) {
+    } else if (headAdvanced && newDirtyFiles.length === 0 && !onUnmergedFeatureBranch && !pendingPpengCloseout) {
       delivery = {
         ...delivery,
         state: "merged",
@@ -1886,7 +2034,7 @@ export class HerdrDirectDispatchService {
           at: now,
         };
       }
-    } else if (direct.channel === "agent_home_bot" && status === "done" && newDirtyFiles.length === 0) {
+    } else if (direct.channel === "agent_home_bot" && status === "done" && newDirtyFiles.length === 0 && !pendingPpengCloseout) {
       delivery = {
         ...delivery,
         state: "merged",
@@ -1993,6 +2141,56 @@ export class HerdrDirectDispatchService {
       }
     }
 
+    if (delivery.state === "merged" && (task.status !== "done" || direct.delivery?.state !== "merged")) {
+      const error = await this.capabilityGateError(task, direct, { targetSha: headSha ?? undefined, prUrl: detectedPrUrl });
+      const fresh = this.refreshDeliverySnapshot(task, direct);
+      task = fresh.task;
+      direct = fresh.direct;
+      if (fresh.failure) {
+        return {
+          taskId, channel: direct.channel, status: "failed", rawState,
+          executorName: direct.executorName, repoPath: direct.repoPath,
+          herdrTerminal: direct.herdrTerminal ?? null, herdrSpaceName: direct.herdrSpaceName ?? null,
+          botTaskId: direct.botTaskId ?? null, screen: direct.lastScreen || screen || "（终端暂无输出）",
+          delivery: direct.delivery ?? null, deliveryPolicy: direct.deliveryPolicy ?? effectivePolicy,
+          autoFinished: false, updatedAt: direct.updatedAt,
+        };
+      }
+      delivery = {
+        ...delivery,
+        phase: direct.delivery?.phase ?? null,
+        verifyPassed: direct.delivery?.verifyPassed ?? null,
+        auditVerdict: direct.delivery?.auditVerdict ?? null,
+        verifyOutput: direct.delivery?.verifyOutput ?? null,
+      };
+      if (error) {
+        delivery = capabilityFailureDelivery(delivery, error.message);
+        status = "failed";
+        nextTaskStatus = undefined;
+        closeoutRecord = undefined;
+        reconcilerEvent = null;
+        autoFinished = false;
+        shouldCleanupTab = false;
+      } else if (delivery.phase === CAPABILITY_EVAL_DEGRADED) {
+        delivery = { ...delivery, phase: null, verifyPassed: null };
+      }
+      if (task.status === "done") {
+        nextTaskStatus = undefined;
+        autoFinished = false;
+        reconcilerEvent = null;
+      }
+    } else if (direct.delivery?.phase === CAPABILITY_EVAL_DEGRADED) {
+      // Keep the failure visible when an unchanged terminal still advertises its closeout plan.
+      const fallbackKey = `${task.id}:${pendingRunId || headSha || "branch"}`;
+      if (!opts?.allowAutoFallbackApply || delivery.state !== "awaiting_closeout" || this.attemptedFallbackRuns.has(fallbackKey)) {
+        delivery = capabilityFailureDelivery(delivery, direct.delivery.summary ?? CAPABILITY_EVAL_DEGRADED);
+        status = "failed";
+        nextTaskStatus = undefined;
+        closeoutRecord = undefined;
+        reconcilerEvent = null;
+      }
+    }
+
     const updatedRecord: DirectHerdrDispatchRecord = {
       ...direct,
       status,
@@ -2055,6 +2253,7 @@ export class HerdrDirectDispatchService {
           // Verification failed or closeout failed; failure state is persisted in applyCloseout
           const latest = extractTaskPipelineMetadata(this.deps.taskPlanning.getTask(task.id).metadata, task.sourceRef).directDispatch;
           if (latest?.delivery) delivery = latest.delivery;
+          if (latest?.delivery?.phase === CAPABILITY_EVAL_DEGRADED) status = "failed";
         }
       }
     }
@@ -2084,17 +2283,18 @@ export class HerdrDirectDispatchService {
     }
     this.applyingTasks.add(taskId);
     try {
-      const task = this.deps.taskPlanning.getTask(taskId);
+      let task = this.deps.taskPlanning.getTask(taskId);
       const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
-      const direct = pipe.directDispatch;
-      if (!direct) {
+      if (!pipe.directDispatch) {
         throw new ApiError(404, "no_direct_dispatch", "该任务尚未通过 Herdr / Bot 直发。");
       }
+      let direct: CapabilityDispatchRecord = pipe.directDispatch;
       if (direct.status === "queued") throw new ApiError(409, "dispatch_queued", "任务仍在等待执行槽位。");
       const repoPath = direct.repoPath || this.resolveTaskRepoPath(task);
-      if (!repoPath || !isAbsolute(repoPath) || !existsSync(repoPath)) {
-        throw new ApiError(400, "invalid_repo_path", `目标工作目录不存在：${repoPath || "未配置"}`);
-      }
+      const pendingRunId = direct.delivery?.pendingRunId ?? extractPendingCloseoutRunId(direct.lastScreen ?? "");
+      const ppeng = isPpengAgentCoreTarget(ppengTaskTarget(task, repoPath, direct.delivery?.prUrl ?? pipe.execution?.closeout?.prUrl));
+      const validRepoPath = Boolean(repoPath && isAbsolute(repoPath) && existsSync(repoPath));
+      const pendingTarget = ppeng && pendingRunId && validRepoPath ? readPpengGateCloseoutTarget(repoPath, pendingRunId) : null;
 
       const policy = this.resolveEffectivePolicy(
         task.project,
@@ -2103,6 +2303,62 @@ export class HerdrDirectDispatchService {
       );
       const env = this.enrichedEnv();
       const enrichedPath = env.PATH ?? "";
+      const isProtected = policy.protectedRepo || policy.closeoutMode === "open_pr";
+      const shouldPush = opts?.push ?? (policy.autoPush || policy.closeoutMode === "auto_merge_push");
+      const targetBranch = direct.baseBranch?.trim() || "main";
+      const scope = (task.project || "opc").replace(/[^a-zA-Z0-9._/-]+/g, "-").slice(0, 40) || "opc";
+      const subject = `feat(${scope}): ${task.title.replace(/\s+/g, " ").trim().slice(0, 72)}`;
+      const workBranchForTask = `opc/${task.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(-12)}`;
+      const runGit = (args: string[], timeout: number) => this.exec()("git", ["-C", repoPath, ...args], { timeout, env });
+      const commitEdits = async () => {
+        await runGit(["add", "-A"], 15_000);
+        await runGit(["commit", "-m", subject], 20_000);
+      };
+      const refresh = () => {
+        const fresh = this.refreshDeliverySnapshot(task, direct);
+        if (fresh.failure) throw fresh.failure;
+        task = fresh.task;
+        direct = fresh.direct;
+      };
+      const rejectChangedTarget = (): never => {
+        refresh();
+        const error = ppeng
+          ? new ApiError(422, CAPABILITY_EVAL_DEGRADED, "能力评估门禁未通过：验收期间交付提交或工作树发生变化")
+          : new ApiError(409, "closeout_target_changed", "验收期间交付提交或工作树发生变化，请重试");
+        if (ppeng) this.persistCapabilityGateFailure(task, direct, error);
+        throw error;
+      };
+      let gitBefore = validRepoPath && (!pendingRunId || pendingTarget) ? await this.inspectGitState(repoPath, true) : null;
+      let evaluatedSha = pendingTarget?.sha ?? gitBefore?.headSha ?? undefined;
+      const evaluate = async () => {
+        const gateError = await this.capabilityGateError(task, direct, { repoPath, targetSha: evaluatedSha, closeoutRunId: pendingRunId });
+        refresh();
+        if (gateError) {
+          this.persistCapabilityGateFailure(task, direct, gateError);
+          throw gateError;
+        }
+      };
+      if (ppeng && !pendingRunId && gitBefore?.dirtyFiles.length &&
+        ![direct.capabilityEvalVerdict, direct.delivery?.auditVerdict].some(isPpengDegradedVerdict)) {
+        // Prepare a candidate away from the target branch, then evaluate its committed tree.
+        refresh();
+        if (!gitBefore.branch || gitBefore.branch === targetBranch || gitBefore.branch === "main" || gitBefore.branch === "master") {
+          await runGit(["checkout", "-b", workBranchForTask], 10_000);
+        }
+        await commitEdits();
+        gitBefore = await this.inspectGitState(repoPath, true);
+        if (!gitBefore.isRepo || gitBefore.dirtyFiles.length > 0) rejectChangedTarget();
+        evaluatedSha = gitBefore.headSha ?? undefined;
+      }
+      await evaluate();
+      if (!validRepoPath) throw new ApiError(400, "invalid_repo_path", `目标工作目录不存在：${repoPath || "未配置"}`);
+      if ((!pendingRunId || pendingTarget) && !gitBefore?.isRepo) {
+        throw new ApiError(400, "not_git_repo", `目录不是 Git 仓库，无法执行合并：${repoPath}`);
+      }
+      if (ppeng && pendingRunId && !pendingTarget) rejectChangedTarget();
+
+      const pendingGitBefore = pendingTarget ? await this.inspectGitState(pendingTarget.cwd, true) : null;
+      if (pendingTarget && (pendingGitBefore?.headSha !== evaluatedSha || pendingGitBefore?.dirtyFiles.length)) rejectChangedTarget();
       const verifyCmd = directVerifyCommand(direct.herdrFlowParams?.verify, task.verifyCommand, policy.defaultVerifyCommand);
       let verified = false;
       let verifyOutput: string | null = null;
@@ -2116,7 +2372,7 @@ export class HerdrDirectDispatchService {
             : `export PATH="$PATH:$1"; eval "$2"`;
         try {
           const { stdout, stderr } = await this.exec()(shellBin, ["-lc", cmdScript, "--", enrichedPath, verifyCmd], {
-            cwd: repoPath,
+            cwd: pendingTarget?.cwd ?? repoPath,
             timeout: VERIFY_TIMEOUT_MS,
             maxBuffer: 2 * 1024 * 1024,
             env,
@@ -2124,6 +2380,7 @@ export class HerdrDirectDispatchService {
           verified = true;
           verifyOutput = `${stdout}\n${stderr}`.trim().slice(-2000) || "验收命令退出码 0";
         } catch (err) {
+          refresh();
           const errObj = err as { stdout?: string; stderr?: string; message?: string };
           const output = `${errObj.stdout ?? ""}\n${errObj.stderr ?? ""}\n${errObj.message ?? ""}`.trim().slice(-2000);
           const failedDelivery: DirectDispatchDeliveryInfo = {
@@ -2139,10 +2396,22 @@ export class HerdrDirectDispatchService {
         }
       }
 
+      if (gitBefore) {
+        const afterVerify = await this.inspectGitState(repoPath, true);
+        if (!afterVerify.isRepo || afterVerify.headSha !== gitBefore.headSha || afterVerify.branch !== gitBefore.branch ||
+          afterVerify.dirtyFiles.join("\0") !== gitBefore.dirtyFiles.join("\0")) rejectChangedTarget();
+      }
+      if (pendingTarget && pendingRunId) {
+        const afterVerify = await this.inspectGitState(pendingTarget.cwd, true);
+        const currentTarget = readPpengGateCloseoutTarget(repoPath, pendingRunId);
+        if (afterVerify.headSha !== evaluatedSha || afterVerify.dirtyFiles.length > 0 ||
+          !currentTarget || currentTarget.sha !== evaluatedSha || currentTarget.cwd !== pendingTarget.cwd || currentTarget.base !== pendingTarget.base) {
+          rejectChangedTarget();
+        }
+      }
+      refresh();
+
       // Step 2: Execute closeout (hflow --apply if pendingRunId exists, else safe git commit / PR)
-      const isProtected = policy.protectedRepo || policy.closeoutMode === "open_pr";
-      const shouldPush = opts?.push ?? (policy.autoPush || policy.closeoutMode === "auto_merge_push");
-      const pendingRunId = direct.delivery?.pendingRunId ?? extractPendingCloseoutRunId(direct.lastScreen ?? "");
       let usedRunId: string | null = null;
       let prUrl: string | null = direct.delivery?.prUrl ?? task.prUrl ?? null;
 
@@ -2166,63 +2435,57 @@ export class HerdrDirectDispatchService {
           throw new ApiError(502, "hflow_closeout_failed", `hflow closeout --apply 失败：${detail}`);
         }
       } else {
-        const gitBefore = await this.inspectGitState(repoPath);
-        if (!gitBefore.isRepo) {
+        if (!gitBefore?.isRepo || !evaluatedSha) {
           throw new ApiError(400, "not_git_repo", `目录不是 Git 仓库，无法执行合并：${repoPath}`);
         }
-        const targetBranch = direct.baseBranch?.trim() || "main";
         const currentBranch = gitBefore.branch?.trim() || "";
-        const scope = (task.project || "opc").replace(/[^a-zA-Z0-9._/-]+/g, "-").slice(0, 40) || "opc";
-        const subject = `feat(${scope}): ${task.title.replace(/\s+/g, " ").trim().slice(0, 72)}`;
+        const workBranch = isProtected && (!currentBranch || currentBranch === targetBranch || currentBranch === "main" || currentBranch === "master")
+          ? workBranchForTask : currentBranch;
+        let mergeSha = evaluatedSha;
+        if (gitBefore.dirtyFiles.length > 0) {
+          // Only ungated repositories retain the legacy verification of uncommitted changes.
+          if (ppeng) rejectChangedTarget();
+          if (isProtected && workBranch !== currentBranch) await runGit(["checkout", "-b", workBranch], 10_000);
+          await commitEdits();
+          const prepared = await this.inspectGitState(repoPath, true);
+          if (!prepared.headSha || prepared.dirtyFiles.length > 0) rejectChangedTarget();
+          mergeSha = prepared.headSha ?? evaluatedSha;
+        }
 
         if (isProtected) {
-          const workBranch =
-            !currentBranch || currentBranch === "main" || currentBranch === "master"
-              ? `opc/${task.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(-12)}`
-              : currentBranch;
-          if (gitBefore.dirtyFiles.length > 0) {
-            if (workBranch !== currentBranch) {
-              await this.exec()("git", ["-C", repoPath, "checkout", "-b", workBranch], { timeout: 10_000, env });
-            }
-            await this.exec()("git", ["-C", repoPath, "add", "-A"], { timeout: 15_000, env });
-            await this.exec()("git", ["-C", repoPath, "commit", "-m", subject], { timeout: 20_000, env });
-          }
-          if (gitBefore.dirtyFiles.length > 0 || (currentBranch && currentBranch !== targetBranch && !prUrl)) {
-            await this.exec()("git", ["-C", repoPath, "push", "-u", "origin", workBranch], { timeout: 45_000, env });
+          if (gitBefore.dirtyFiles.length > 0 || (currentBranch !== targetBranch && !prUrl)) {
+            await runGit(["push", "origin", `${mergeSha}:refs/heads/${workBranch}`], 45_000);
             const { stdout: prOut } = await this.exec()(
               "gh",
-              ["pr", "create", "--title", subject, "--body", `OPC OS 自动交付任务 ${task.id}`],
+              ["pr", "create", "--head", workBranch, "--base", targetBranch, "--title", subject, "--body", `OPC OS 自动交付任务 ${task.id}`],
               { cwd: repoPath, timeout: 30_000, env },
             );
             prUrl = extractPrUrlFromText(prOut) ?? prUrl;
           }
         } else {
-          if (gitBefore.dirtyFiles.length > 0) {
-            await this.exec()("git", ["-C", repoPath, "add", "-A"], { timeout: 15_000, env });
-            await this.exec()("git", ["-C", repoPath, "commit", "-m", subject], { timeout: 20_000, env });
-          }
-          // If the agent worked on a feature branch (e.g. docs/tsk_*), merge it back into targetBranch and clean up the branch.
-          if (currentBranch && targetBranch && currentBranch !== targetBranch && currentBranch !== "HEAD") {
-            await this.exec()("git", ["-C", repoPath, "checkout", targetBranch], { timeout: 15_000, env });
+          if (currentBranch !== targetBranch) {
+            await runGit(["checkout", targetBranch], 15_000);
+            // A feature branch can advance after verification, so land the evaluated object directly.
             try {
-              await this.exec()("git", ["-C", repoPath, "merge", "--no-edit", currentBranch], { timeout: 20_000, env });
+              await runGit(["merge", "--no-edit", mergeSha], 20_000);
             } catch (mergeErr) {
-              await this.exec()("git", ["-C", repoPath, "merge", "--abort"], { timeout: 10_000, env }).catch(() => {});
-              await this.exec()("git", ["-C", repoPath, "checkout", currentBranch], { timeout: 10_000, env }).catch(() => {});
+              await runGit(["merge", "--abort"], 10_000).catch(() => {});
+              await runGit(currentBranch ? ["checkout", currentBranch] : ["checkout", "--detach", mergeSha], 10_000).catch(() => {});
               const errObj = mergeErr as { stderr?: string; stdout?: string; message?: string };
               const detail = `${errObj.stderr ?? ""}\n${errObj.stdout ?? ""}\n${errObj.message ?? ""}`.trim().slice(0, 400);
               throw new ApiError(409, "merge_conflict", `特性分支 ${currentBranch} 合入 ${targetBranch} 冲突，已中止并保留现场：${detail}`);
             }
-            await this.exec()("git", ["-C", repoPath, "branch", "-d", currentBranch], { timeout: 10_000, env }).catch(() => {});
+            if (currentBranch) await runGit(["branch", "-d", currentBranch], 10_000).catch(() => {});
           }
           if (shouldPush) {
-            await this.exec()("git", ["-C", repoPath, "push"], { timeout: 45_000, env });
+            await runGit(["push"], 45_000);
           }
         }
       }
 
       // Step 3: Re-read Git state and sync Finish / PR state
       const gitAfter = await this.inspectGitState(repoPath);
+      refresh();
       const now = nowIso();
       const landedAsPr = Boolean(isProtected && prUrl);
       const delivery: DirectDispatchDeliveryInfo = {
@@ -2297,13 +2560,13 @@ export class HerdrDirectDispatchService {
     suppliedToken: string,
     rawBody: Record<string, unknown>,
   ): Promise<DirectCallbackResult> {
-    const task = this.deps.taskPlanning.getTask(taskId);
+    let task = this.deps.taskPlanning.getTask(taskId);
     const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
-    const direct = pipe.directDispatch;
-    if (!direct || !direct.callbackTokenHash) {
+    const stored = pipe.directDispatch as CapabilityDispatchRecord | null;
+    if (!stored || !stored.callbackTokenHash) {
       throw new ApiError(401, "callback_unauthorized", "该任务未启用反钩子回调或回调凭证不存在");
     }
-    if (!verifyCallbackToken(suppliedToken, direct.callbackTokenHash)) {
+    if (!verifyCallbackToken(suppliedToken, stored.callbackTokenHash)) {
       throw new ApiError(401, "callback_unauthorized", "反钩子回调凭证无效");
     }
 
@@ -2312,6 +2575,10 @@ export class HerdrDirectDispatchService {
       throw new ApiError(400, "invalid_callback_event", `不支持的反钩子事件类型：${rawEvent || "空"}`);
     }
     const event = rawEvent as DirectCallbackEvent;
+    const degradedVerdict = [rawBody.capabilityEvalVerdict, rawBody.evalVerdict, rawBody.auditVerdict].find(isPpengDegradedVerdict);
+    const withCallbackVerdict = (snapshot: CapabilityDispatchRecord): CapabilityDispatchRecord =>
+      typeof degradedVerdict === "string" ? { ...snapshot, capabilityEvalVerdict: degradedVerdict.trim().slice(0, 60) } : snapshot;
+    let direct = withCallbackVerdict(stored);
     const sourceRaw = typeof rawBody.source === "string" ? rawBody.source.trim() : "";
     const source: DirectCallbackEventRecord["source"] =
       sourceRaw === "shell_trap" || sourceRaw === "bot_hook" || sourceRaw === "reconciler" || sourceRaw === "agent_hook"
@@ -2365,9 +2632,17 @@ export class HerdrDirectDispatchService {
         allowAutoFallbackApply: payloadExitCode === 0 || payloadExitCode === null,
       });
       const freshTask = this.deps.taskPlanning.getTask(task.id);
-      const latestDirect = extractTaskPipelineMetadata(freshTask.metadata, freshTask.sourceRef).directDispatch;
+      const latestPipe = extractTaskPipelineMetadata(freshTask.metadata, freshTask.sourceRef);
+      const latestDirect = latestPipe.directDispatch as CapabilityDispatchRecord | null;
       const sameDispatch = this.isSameDispatch(direct, latestDirect);
-      if (payloadExitCode !== null && payloadExitCode !== 0 && freshTask.status !== "done" && live.delivery?.state !== "merged") {
+      const latestDelivery = latestDirect?.delivery;
+      const latestQa = latestPipe.execution?.qa;
+      const failedReceipt = latestDelivery?.state === "verify_failed" || latestDelivery?.verifyPassed === false ||
+        latestDelivery?.phase === CAPABILITY_EVAL_DEGRADED || isPpengDegradedVerdict(latestDelivery?.auditVerdict) ||
+        isPpengDegradedVerdict(latestDirect?.capabilityEvalVerdict) || latestQa?.verifyPassed === false ||
+        isPpengDegradedVerdict(latestQa?.lastVerdict);
+      if (payloadExitCode !== null && payloadExitCode !== 0 && freshTask.status !== "done" &&
+          live.delivery?.state !== "merged" && !failedReceipt) {
         if (!sameDispatch) throw new ApiError(409, "dispatch_inactive", "执行已停止或被替换");
         const failDelivery: DirectDispatchDeliveryInfo = {
           ...(latestDirect.delivery ?? { state: "verify_failed", checkedAt: now }),
@@ -2379,7 +2654,8 @@ export class HerdrDirectDispatchService {
         return { ok: true, taskId: task.id, event, stage: "working", status: "failed", delivery: failDelivery, autoFinished: false };
       }
       // The shell reports the child exit before the Herdr terminal itself exits.
-      if (sameDispatch && (latestDirect.status === "running" || latestDirect.status === "dispatched")) {
+      if (sameDispatch && !failedReceipt && live.status !== "failed" &&
+          (latestDirect.status === "running" || latestDirect.status === "dispatched")) {
         this.persistDirectDispatch(freshTask, { ...latestDirect, status: "done", updatedAt: now });
       }
       return {
@@ -2388,7 +2664,7 @@ export class HerdrDirectDispatchService {
         event,
         stage: freshTask.status === "done" ? "finish" : "working",
         status: freshTask.status,
-        delivery: live.delivery ?? { state: "in_progress", checkedAt: now },
+        delivery: latestDelivery ?? live.delivery ?? { state: "in_progress", checkedAt: now },
         autoFinished: Boolean(live.autoFinished),
       };
     }
@@ -2401,34 +2677,32 @@ export class HerdrDirectDispatchService {
     const gitSnap = direct.repoPath ? await this.inspectGitState(direct.repoPath) : null;
     const isProtected = effectivePolicy.protectedRepo || effectivePolicy.closeoutMode === "open_pr";
     const dirtyFiles = gitSnap?.dirtyFiles ?? [];
-    const verifiedSha = payloadSha ?? (gitSnap?.headSha && gitSnap.headSha !== direct.baseSha ? gitSnap.headSha : direct.delivery?.commitSha ?? null);
-    const branch = payloadBranch ?? gitSnap?.branch ?? direct.baseBranch ?? null;
     const currentTask = this.deps.taskPlanning.getTask(taskId);
     const currentDispatch = extractTaskPipelineMetadata(currentTask.metadata, currentTask.sourceRef).directDispatch;
     if (!this.isSameDispatch(direct, currentDispatch)) throw new ApiError(409, "dispatch_inactive", "执行会话已关闭或被替换。");
-
-
+    task = currentTask;
     let nextDirectStatus: DirectHerdrDispatchRecord["status"] = direct.status;
     let nextTaskStatus: PlanningTask["status"] | undefined;
     let closeoutRecord: CloseoutState | undefined;
     let autoFinished = false;
 
-    let delivery: DirectDispatchDeliveryInfo = {
+    const callbackDelivery = (): DirectDispatchDeliveryInfo => ({
       ...(direct.delivery ?? { state: "in_progress", checkedAt: now }),
       phase: payloadPhase ?? event,
       baseSha: direct.baseSha ?? direct.delivery?.baseSha ?? null,
       headSha: gitSnap?.headSha ?? direct.delivery?.headSha ?? null,
-      branch,
-      commitSha: verifiedSha,
+      branch: payloadBranch ?? gitSnap?.branch ?? direct.baseBranch ?? null,
+      commitSha: payloadSha ?? (gitSnap?.headSha && gitSnap.headSha !== direct.baseSha ? gitSnap.headSha : direct.delivery?.commitSha ?? null),
       commitSubject: gitSnap?.commitSubject ?? direct.delivery?.commitSubject ?? null,
       prUrl: payloadPrUrl ?? direct.delivery?.prUrl ?? task.prUrl ?? null,
       pendingRunId: payloadRunId ?? direct.delivery?.pendingRunId ?? null,
       dirtyFiles,
-      verifyPassed: payloadVerifyPassed ?? direct.delivery?.verifyPassed ?? null,
+      verifyPassed: (event === "pr_open" && payloadVerifyPassed === true ? null : payloadVerifyPassed) ?? direct.delivery?.verifyPassed ?? null,
       auditVerdict: payloadAuditVerdict ?? direct.delivery?.auditVerdict ?? null,
       summary: payloadSummary ?? direct.delivery?.summary ?? null,
       checkedAt: now,
-    };
+    });
+    let delivery = callbackDelivery();
 
     if (event === "merged" || event === "completed") {
       const callbackOnUnmergedBranch = Boolean(
@@ -2438,7 +2712,7 @@ export class HerdrDirectDispatchService {
           gitSnap.branch &&
           gitSnap.branch !== direct.baseBranch,
       );
-      if (gitSnap?.isRepo && dirtyFiles.length > 0 && (!verifiedSha || verifiedSha === direct.baseSha)) {
+      if (gitSnap?.isRepo && dirtyFiles.length > 0 && (!delivery.commitSha || delivery.commitSha === direct.baseSha)) {
         // Guard against premature merged/completed callback while uncommitted edits remain
         delivery = {
           ...delivery,
@@ -2456,33 +2730,68 @@ export class HerdrDirectDispatchService {
             : `当前仍在特性分支 ${gitSnap?.branch}，尚未合入 ${direct.baseBranch}，已转入待合并`,
         };
       } else {
-        delivery = {
-          ...delivery,
-          state: "merged",
-          pendingRunId: null,
-          verifyPassed: payloadVerifyPassed ?? true,
-          summary:
-            payloadSummary ??
-            (verifiedSha ? `反钩子确认已合并落盘 ${verifiedSha.slice(0, 7)}` : "反钩子确认已完成交付"),
-        };
-        nextDirectStatus = "done";
-        closeoutRecord = {
-          policy: isProtected && delivery.prUrl ? "open_pr" : "auto_merge",
-          status: "cleaned",
-          commitSha: verifiedSha,
-          targetBranch: branch ?? "main",
-          workBranch: branch,
-          prUrl: delivery.prUrl ?? null,
-          cleanedWorktrees: true,
-          cleanedBranches: true,
-          cleanedTempDirs: true,
-          cleanedTerminals: false,
-          summary: delivery.summary ?? null,
-          completedAt: now,
-        };
-        if (task.status !== "done") {
-          nextTaskStatus = "done";
-          autoFinished = true;
+        const pendingRunId = delivery.pendingRunId;
+        // The dispatch checkout may still be on the baseline while hflow has a separate delivery worktree.
+        const targetSha = pendingRunId ? undefined
+          : payloadSha && gitSnap?.headSha?.startsWith(payloadSha.toLowerCase()) ? gitSnap.headSha
+          : payloadSha ?? gitSnap?.headSha ?? direct.delivery?.commitSha ?? undefined;
+        const deliveryRepo = direct.repoPath || this.resolveTaskRepoPath(task);
+        const pendingPpengRun = pendingRunId && isPpengAgentCoreTarget(ppengTaskTarget(task, deliveryRepo, delivery.prUrl));
+        const pendingTarget = pendingPpengRun && deliveryRepo ? readPpengGateCloseoutTarget(deliveryRepo, pendingRunId) : null;
+        const pendingCommitLanded = pendingTarget && gitSnap?.headSha && gitSnap.branch === (direct.baseBranch || "main") &&
+          await this.exec()("git", ["-C", deliveryRepo, "merge-base", "--is-ancestor", pendingTarget.sha, gitSnap.headSha], {
+            timeout: 3000, env: this.enrichedEnv(),
+          }).then(() => true, () => false);
+        const error = await this.capabilityGateError(task, { ...direct, delivery }, {
+          targetSha: pendingTarget?.sha ?? targetSha, closeoutRunId: pendingRunId, prUrl: delivery.prUrl,
+        });
+        const fresh = this.refreshDeliverySnapshot(task, stored);
+        if (fresh.failure) throw fresh.failure;
+        task = fresh.task;
+        direct = withCallbackVerdict(fresh.direct);
+        nextDirectStatus = direct.status;
+        delivery = callbackDelivery();
+        if (error) {
+          this.persistCapabilityGateFailure(task, {
+            ...direct,
+            delivery,
+            callbackEvents: this.appendCallbackEvent(direct.callbackEvents, {
+              ...eventRecord, event: "verify_failed", summary: error.message,
+            }),
+          }, error);
+          throw error;
+        }
+        if (pendingPpengRun && !pendingCommitLanded) {
+          delivery = { ...delivery, state: "awaiting_closeout", summary: `收尾计划 ${pendingRunId} 尚未合入目标分支` };
+        } else {
+          const commitSha = pendingCommitLanded ? gitSnap?.headSha ?? null : delivery.commitSha ?? null;
+          delivery = {
+            ...delivery,
+            state: "merged",
+            pendingRunId: null,
+            commitSha,
+            verifyPassed: payloadVerifyPassed ?? true,
+            summary: payloadSummary ?? (commitSha ? `反钩子确认已合并落盘 ${commitSha.slice(0, 7)}` : "反钩子确认已完成交付"),
+          };
+          nextDirectStatus = "done";
+          closeoutRecord = {
+            policy: isProtected && delivery.prUrl ? "open_pr" : "auto_merge",
+            status: "cleaned",
+            commitSha,
+            targetBranch: delivery.branch ?? "main",
+            workBranch: delivery.branch ?? null,
+            prUrl: delivery.prUrl ?? null,
+            cleanedWorktrees: true,
+            cleanedBranches: true,
+            cleanedTempDirs: true,
+            cleanedTerminals: false,
+            summary: delivery.summary ?? null,
+            completedAt: now,
+          };
+          if (task.status !== "done") {
+            nextTaskStatus = "done";
+            autoFinished = true;
+          }
         }
       }
     } else if (event === "pr_open") {
@@ -2494,9 +2803,9 @@ export class HerdrDirectDispatchService {
       closeoutRecord = {
         policy: "open_pr",
         status: "pr_open",
-        commitSha: verifiedSha,
+        commitSha: delivery.commitSha ?? null,
         targetBranch: direct.baseBranch ?? "main",
-        workBranch: branch,
+        workBranch: delivery.branch ?? null,
         prUrl: delivery.prUrl ?? null,
         cleanedWorktrees: true,
         cleanedBranches: false,
@@ -2541,7 +2850,7 @@ export class HerdrDirectDispatchService {
       callbackEvents: this.appendCallbackEvent(direct.callbackEvents, eventRecord),
       updatedAt: now,
     };
-    this.persistDirectDispatch(currentTask, updatedRecord, nextTaskStatus, closeoutRecord, delivery.prUrl);
+    this.persistDirectDispatch(task, updatedRecord, nextTaskStatus, closeoutRecord, delivery.prUrl);
 
     if (autoFinished || ((event === "merged" || event === "completed") && delivery.state === "merged")) {
       if (effectivePolicy.autoCleanupHerdrTab && !updatedRecord.herdrTabCleaned) {
@@ -2579,7 +2888,7 @@ export class HerdrDirectDispatchService {
   }
 
   private async reconcileOpenPrTask(task: PlanningTask): Promise<boolean> {
-    const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+    let pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
     const prUrl = task.prUrl ?? pipe.directDispatch?.delivery?.prUrl ?? pipe.execution?.closeout?.prUrl ?? null;
     if (!prUrl || !/https?:\/\/github\.com\//i.test(prUrl)) return false;
 
@@ -2602,7 +2911,18 @@ export class HerdrDirectDispatchService {
       if (parsed.state !== "MERGED") return false;
 
       const now = nowIso();
-      const mergeSha = parsed.mergeCommit?.oid ?? pipe.directDispatch?.delivery?.commitSha ?? null;
+      const beforeDispatch = pipe.directDispatch ?? null;
+      const gateError = await this.capabilityGateError(task, beforeDispatch, { targetSha: parsed.mergeCommit?.oid ?? null, prUrl });
+      const fresh = this.refreshDeliverySnapshot(task, beforeDispatch);
+      if (fresh.failure || fresh.task.status !== "pr_open") return false;
+      task = fresh.task;
+      pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+      const direct = fresh.direct;
+      if (gateError) {
+        this.persistCapabilityGateFailure(task, direct, gateError);
+        return false;
+      }
+      const mergeSha = parsed.mergeCommit?.oid ?? direct?.delivery?.commitSha ?? null;
       const closeout: CloseoutState = {
         policy: "open_pr",
         status: "cleaned",
@@ -2617,13 +2937,13 @@ export class HerdrDirectDispatchService {
         summary: `GitHub PR 已合入${mergeSha ? `（${mergeSha.slice(0, 7)}）` : ""}`,
         completedAt: parsed.mergedAt ?? now,
       };
-      const direct = pipe.directDispatch;
       if (direct) {
         const nextDelivery: DirectDispatchDeliveryInfo = {
           ...(direct.delivery ?? { state: "merged", checkedAt: now }),
           state: "merged",
           commitSha: mergeSha,
           prUrl,
+          ...(direct.delivery?.phase === CAPABILITY_EVAL_DEGRADED ? { phase: null, verifyPassed: null } : {}),
           summary: closeout.summary,
           checkedAt: now,
         };
@@ -2682,8 +3002,8 @@ export class HerdrDirectDispatchService {
           metadata: { ...meta, execution: nextExec, pipeline },
         });
       }
-      const fresh = this.deps.taskPlanning.getTask(task.id);
-      await this.deps.onTaskFinished?.(task.id, fresh);
+      const finished = this.deps.taskPlanning.getTask(task.id);
+      await this.deps.onTaskFinished?.(task.id, finished);
       return true;
     } catch {
       return false;
@@ -2900,13 +3220,33 @@ export class HerdrDirectDispatchService {
     const dispatching = this.dispatchingTasks.get(taskId);
     const current = this.deps.taskPlanning.getTask(taskId);
     const currentDispatch = extractTaskPipelineMetadata(current.metadata, current.sourceRef).directDispatch;
-    if (dispatching && (currentDispatch?.status !== "queued" || this.launchingMachines.has(taskId))) {
+    if (dispatching && (currentDispatch?.status !== "queued" || this.launchReservations.has(taskId))) {
       await dispatching.catch(() => {});
     }
-    const task = this.deps.taskPlanning.getTask(taskId);
+    const before = this.deps.taskPlanning.getTask(taskId);
+    const beforePipe = extractTaskPipelineMetadata(before.metadata, before.sourceRef);
+    const beforeDispatch = beforePipe.directDispatch ?? null;
+    const pendingRunId = beforeDispatch?.delivery?.pendingRunId ?? extractPendingCloseoutRunId(beforeDispatch?.lastScreen ?? "");
+    const recordedFailure =
+      beforeDispatch?.delivery?.state === "verify_failed" ||
+      beforeDispatch?.delivery?.verifyPassed === false ||
+      beforePipe.execution?.qa?.verifyPassed === false ||
+      beforePipe.execution?.qa?.lastVerdict === "reject";
+    const gateError = await this.capabilityGateError(before, beforeDispatch, {
+      closeoutRunId: pendingRunId,
+      targetSha: pendingRunId
+        ? undefined
+        : beforePipe.execution?.closeout?.commitSha ?? beforeDispatch?.delivery?.commitSha ?? beforeDispatch?.delivery?.headSha ?? undefined,
+      explicitCallbackVerdict: recordedFailure ? CAPABILITY_EVAL_DEGRADED : beforePipe.execution?.qa?.lastVerdict,
+    });
+    const { task, direct, failure } = this.refreshDeliverySnapshot(before, beforeDispatch);
+    if (failure) throw failure;
+    if (gateError) {
+      this.persistCapabilityGateFailure(task, direct, gateError);
+      throw gateError;
+    }
     const meta = asRecord(task.metadata) ?? {};
     const pipeline = { ...(asRecord(meta.pipeline) ?? {}) };
-    const direct = extractTaskPipelineMetadata(task.metadata, task.sourceRef).directDispatch;
     const now = nowIso();
     const nextDirect = direct
       ? {
@@ -2938,7 +3278,7 @@ export class HerdrDirectDispatchService {
   async stopTask(taskId: string): Promise<{ stopped: boolean }> {
     const current = this.deps.taskPlanning.getTask(taskId);
     const currentDispatch = extractTaskPipelineMetadata(current.metadata, current.sourceRef).directDispatch;
-    if (currentDispatch?.status === "queued" && !this.launchingMachines.has(taskId)) {
+    if (currentDispatch?.status === "queued" && !this.launchReservations.has(taskId)) {
       this.persistDirectDispatch(current, { ...currentDispatch, status: "stopped", updatedAt: nowIso() }, "failed");
       this.scheduleQueueDrain();
       return { stopped: true };
@@ -2963,38 +3303,41 @@ export class HerdrDirectDispatchService {
 
   private persistDirectDispatch(
     task: PlanningTask,
-    record: DirectHerdrDispatchRecord,
+    record: DirectHerdrDispatchRecord | null,
     nextStatus?: PlanningTask["status"],
     closeout?: CloseoutState,
     prUrl?: string | null,
   ): void {
     const meta = asRecord(task.metadata) ?? {};
-    const pipeline: Record<string, unknown> = { ...(asRecord(meta.pipeline) ?? {}), directDispatch: record };
-    pipeline.previousWorkspaces = workspaceHistory(task, record);
+    const pipeline: Record<string, unknown> = { ...(asRecord(meta.pipeline) ?? {}), ...(record ? { directDispatch: record } : {}) };
+    if (record) pipeline.previousWorkspaces = workspaceHistory(task, record);
     let nextExecution: HflowExecutionSnapshot | undefined;
-    if (closeout) {
+    const verifyPassed = record?.delivery?.verifyPassed ?? (closeout?.status === "failed" ? false : null);
+    if (closeout || verifyPassed !== null) {
       const existingExec = (asRecord(meta.execution) ?? asRecord(pipeline.execution)) as Partial<HflowExecutionSnapshot> | null;
       const now = nowIso();
       nextExecution = {
+        ...existingExec,
         batchId: existingExec?.batchId ?? null,
-        mode: existingExec?.mode ?? record.herdrFlowParams?.mode ?? "auto",
-        subphase: closeout.status === "pr_open" ? "awaiting_pr" : "closing",
+        mode: existingExec?.mode ?? record?.herdrFlowParams?.mode ?? "auto",
+        subphase: closeout ? (closeout.status === "pr_open" ? "awaiting_pr" : "closing") : existingExec?.subphase ?? "qa_auditing",
         activeNodes: existingExec?.activeNodes ?? [],
         workers: existingExec?.workers ?? [],
-        qa: existingExec?.qa ?? {
+        qa: {
           riskTier: "medium",
           skipAudit: false,
           round: 0,
           maxRounds: 3,
           escalations: [],
           lastVerdict: null,
-          lastSummary: closeout.summary ?? null,
-          verifyPassed: record.delivery?.verifyPassed ?? true,
           auditAgent: null,
+          ...existingExec?.qa,
+          lastSummary: record?.delivery?.summary ?? closeout?.summary ?? existingExec?.qa?.lastSummary ?? null,
+          verifyPassed: verifyPassed ?? existingExec?.qa?.verifyPassed ?? null,
           updatedAt: now,
         },
-        closeout,
-        startedAt: existingExec?.startedAt ?? record.dispatchedAt,
+        closeout: closeout ?? existingExec?.closeout ?? null,
+        startedAt: existingExec?.startedAt ?? record?.dispatchedAt ?? null,
         updatedAt: now,
       };
       pipeline.execution = nextExecution;
@@ -3004,11 +3347,12 @@ export class HerdrDirectDispatchService {
       ...(prUrl ? { prUrl } : {}),
       metadata: {
         ...meta,
-        directDispatch: record,
+        ...(record ? { directDispatch: record } : {}),
         ...(nextExecution ? { execution: nextExecution } : {}),
         pipeline,
       },
     });
+    if (!record) return;
     const previous = extractTaskPipelineMetadata(task.metadata, task.sourceRef).directDispatch;
     if ((previous?.status === "dispatched" || previous?.status === "running") &&
       record.status !== "dispatched" && record.status !== "running") {

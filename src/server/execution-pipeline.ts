@@ -51,6 +51,7 @@ import {
   type TaskRiskTier,
   type FleetNodeSummary,
 } from "../execution-pipeline-types.ts";
+import type { QueueLoadFeederStatusView } from "../queue-load-feeder-types.ts";
 import type { PlanningTask } from "../task-planning-types.ts";
 import type { WorkspaceLookup } from "./herdr-workspaces.ts";
 import type { ReferenceRepoContext } from "../unified-dispatch-types.ts";
@@ -62,6 +63,13 @@ import {
 } from "./herdr-direct-dispatch.ts";
 import { isUmbrellaProjectName } from "./task-repo-matcher.ts";
 import { ApiError } from "./logic.ts";
+import {
+  checkPpengCapabilityGate,
+  isPpengDegradedVerdict,
+  ppengTaskTarget,
+  type EvaluatePpengGateOptions,
+  type PpengGateEvaluator,
+} from "./ppeng-eval-gate.ts";
 import { submitAuth } from "./workflow/http.ts";
 import type { TaskPlanningStore } from "./task-planning.ts";
 
@@ -245,10 +253,12 @@ export interface ExecutionPipelineDeps {
   isAutopilotEnabled?: () => boolean;
   getAutopilotSummary?: () => unknown;
   getFleetNodes?: () => Promise<FleetNodeSummary[]>;
+  getQueueFeederStatus?: () => Promise<QueueLoadFeederStatusView | null> | QueueLoadFeederStatusView | null;
   getExecutors?: () => Promise<ExecutorScanResult>;
   getHerdrWorkspaces?: () => Promise<WorkspaceLookup>;
   resolveRepoPath?: (project: string) => string | null;
   resolveTaskRepo?: (task: PlanningTask, explicitCwd?: string | null) => TaskRepoResolution | null;
+  evaluatePpengGate?: PpengGateEvaluator;
   listAvailableRepos?: () => AvailableRepoOption[];
   reviseTaskWithBot?: (input: {
     task: PlanningTask;
@@ -409,6 +419,7 @@ export interface FourStageBoard {
     enabled: boolean;
     summary: unknown;
   };
+  queueFeeder?: QueueLoadFeederStatusView | null;
 }
 
 interface PolicyRow {
@@ -866,7 +877,10 @@ export class ExecutionPipelineService {
     return custom?.[1] ?? settings.defaultMaxConcurrent;
   }
 
-  getConcurrencySnapshot(extraMachines: string[] = []): PipelineConcurrencySnapshot {
+  getConcurrencySnapshot(
+    extraMachines: string[] = [],
+    launchReservations?: Iterable<readonly [taskId: string, machine: string]>,
+  ): PipelineConcurrencySnapshot {
     const settings = this.getConcurrencySettings();
     const overrides = new Map(Object.entries(settings.perMachineLimits).map(([host, limit]) => [host.toLowerCase(), limit]));
     const machines = new Map<string, { machine: string; activeCount: number; queuedCount: number }>();
@@ -880,7 +894,9 @@ export class ExecutionPipelineService {
     for (const host of ["local", ...extraMachines, ...Object.keys(settings.perMachineLimits)]) ensureMachine(host);
     let totalActive = 0;
     let totalQueued = 0;
-    for (const { dispatch, machine } of listScheduledDirectDispatches(this.deps.taskPlanning)) {
+    const scheduledHosts = new Map<string, string>();
+    for (const { task, dispatch, machine } of listScheduledDirectDispatches(this.deps.taskPlanning)) {
+      if (launchReservations) scheduledHosts.set(task.id, machine.toLowerCase());
       const info = ensureMachine(machine);
       if (dispatch.status === "queued") {
         info.queuedCount += 1;
@@ -889,6 +905,11 @@ export class ExecutionPipelineService {
         info.activeCount += 1;
         totalActive += 1;
       }
+    }
+    for (const [taskId, machine] of launchReservations ?? []) {
+      if (scheduledHosts.get(taskId) === machine.toLowerCase()) continue;
+      ensureMachine(machine).activeCount += 1;
+      totalActive += 1;
     }
     return {
       settings,
@@ -1636,6 +1657,58 @@ export class ExecutionPipelineService {
     };
   }
 
+  private async requireCompletionGate(task: PlanningTask, prUrl?: string | null): Promise<void> {
+    const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+    const direct = pipe.directDispatch;
+    const delivery = direct?.delivery;
+    const execution = pipe.execution;
+    const closeoutRunId =
+      delivery?.pendingRunId ??
+      (execution?.subphase === "closing" && (!execution.closeout || execution.closeout.status === "pending")
+        ? execution.runId
+        : null);
+    let repoPath = nullableString(direct?.repoPath)?.trim() || nullableString(pipe.herdrFlow?.cwd)?.trim() ||
+      task.externalSession?.workspace?.trim() || task.classification?.canonicalWorkspace?.trim() || null;
+    if (!repoPath) {
+      try {
+        const match = this.deps.resolveTaskRepo?.(task);
+        if (match?.source !== "fallback") repoPath = match?.repoPath?.trim() || null;
+        repoPath ??= this.deps.resolveRepoPath?.(task.project)?.trim() || null;
+      } catch {
+        // A known ppeng target still goes through the evaluator with an unresolved workspace.
+      }
+    }
+    const targetSha = execution?.closeout?.commitSha ?? delivery?.commitSha ?? delivery?.headSha;
+    const recordedFailure =
+      delivery?.state === "verify_failed" ||
+      delivery?.verifyPassed === false ||
+      execution?.qa?.verifyPassed === false ||
+      execution?.qa?.lastVerdict === "reject";
+    const explicitCallbackVerdict = recordedFailure
+      ? "capability_eval_degraded"
+      : [
+          nullableString(asRecord(direct)?.capabilityEvalVerdict),
+          delivery?.auditVerdict,
+          execution?.qa?.lastVerdict,
+        ].find(isPpengDegradedVerdict);
+    const options: EvaluatePpengGateOptions = {
+      ...ppengTaskTarget(task, repoPath, prUrl, delivery?.prUrl, execution?.closeout?.prUrl),
+      baseSha: direct?.baseSha ?? delivery?.baseSha,
+      targetSha: closeoutRunId ? undefined : targetSha ?? (task.status === "pr_open" ? null : undefined),
+      closeoutRunId,
+      explicitCallbackVerdict,
+    };
+    const reason = await checkPpengCapabilityGate(options, this.deps.evaluatePpengGate);
+    if (reason !== null) throw new ApiError(422, "capability_eval_degraded", reason);
+  }
+
+  private requireUnchangedCompletionTask(task: PlanningTask): void {
+    const current = this.deps.taskPlanning.getTask(task.id);
+    if (JSON.stringify(current) !== JSON.stringify(task)) {
+      throw new ApiError(409, "pipeline_task_changed", "任务在完成操作期间发生变化，请重试");
+    }
+  }
+
   async completePrAndFinish(taskId: string, opts?: CompletePrOptions): Promise<CompletePrResult> {
     const id = this.requireTaskId(taskId);
     const existing = this.deps.taskPlanning.getTask(id);
@@ -1671,6 +1744,9 @@ export class ExecutionPipelineService {
         nextSummary = null;
       }
     }
+
+    await this.requireCompletionGate(existing, nextPrUrl);
+    this.requireUnchangedCompletionTask(existing);
 
     const meta = asRecord(existing.metadata) ?? {};
     const pipeline = { ...(asRecord(meta.pipeline) ?? {}) };
@@ -1866,6 +1942,13 @@ export class ExecutionPipelineService {
       autopilotSummary = null;
     }
 
+    let queueFeeder: QueueLoadFeederStatusView | null = null;
+    try {
+      queueFeeder = (await this.deps.getQueueFeederStatus?.()) ?? null;
+    } catch {
+      queueFeeder = null;
+    }
+
     const deliverySettings = this.getDeliverySettings();
     const configuredDefaultExecutorId = deliverySettings.defaultExecutorId ?? null;
     if (configuredDefaultExecutorId && executors.some((e) => e.id === configuredDefaultExecutorId && e.available)) {
@@ -1897,6 +1980,7 @@ export class ExecutionPipelineService {
         enabled: autopilotEnabled,
         summary: autopilotSummary,
       },
+      queueFeeder,
     };
   }
 
@@ -1963,7 +2047,7 @@ export class ExecutionPipelineService {
     return { task: updated, archived: true, stage: "finish" };
   }
 
-  unarchiveTask(taskId: string): ArchiveTaskResult {
+  async unarchiveTask(taskId: string): Promise<ArchiveTaskResult> {
     const id = this.requireTaskId(taskId);
     const existing = this.deps.taskPlanning.getTask(id);
     if (!isArchivedTaskStatus(existing.status)) {
@@ -1973,6 +2057,9 @@ export class ExecutionPipelineService {
         `任务当前状态为 ${existing.status}，仅已归档任务可取消归档`,
       );
     }
+    await this.requireCompletionGate(existing);
+    this.requireUnchangedCompletionTask(existing);
+
     const meta = asRecord(existing.metadata) ?? {};
     const pipeline: Record<string, unknown> = { ...(asRecord(meta.pipeline) ?? {}) };
     const archivedMeta = extractTaskPipelineMetadata(existing.metadata, existing.sourceRef);
@@ -2035,6 +2122,10 @@ export class ExecutionPipelineService {
     for (const id of taskIds) {
       try {
         const existing = this.deps.taskPlanning.getTask(id);
+        if (targetStage === "finish") {
+          await this.requireCompletionGate(existing);
+          this.requireUnchangedCompletionTask(existing);
+        }
         const wasArchived = isArchivedTaskStatus(existing.status);
         const archivedMeta = wasArchived ? extractTaskPipelineMetadata(existing.metadata, existing.sourceRef) : null;
         const meta = asRecord(existing.metadata) ?? {};
@@ -2063,7 +2154,7 @@ export class ExecutionPipelineService {
             }
           }
         }
-        if (targetStage === "finish" || targetStage === "todo") {
+        if (targetStage === "todo") {
           await Promise.resolve(this.deps.cleanupTaskTab?.(id)).catch(() => {});
         }
         const resolvedStatus: PlanningTask["status"] =
@@ -2074,8 +2165,11 @@ export class ExecutionPipelineService {
           status: resolvedStatus,
           metadata: nextMeta,
         });
-        if (targetStage === "finish" && !(wasArchived && existing.completedAt)) {
-          await Promise.resolve(this.deps.onTaskFinished?.(id, updated)).catch(() => {});
+        if (targetStage === "finish") {
+          await Promise.resolve().then(() => this.deps.cleanupTaskTab?.(id)).catch(() => {});
+          if (!(wasArchived && existing.completedAt)) {
+            await Promise.resolve(this.deps.onTaskFinished?.(id, updated)).catch(() => {});
+          }
         }
         updatedIds.push(id);
       } catch (err) {
@@ -2348,8 +2442,8 @@ export function registerExecutionPipelineRoutes(
     return c.json(result);
   });
 
-  app.post(`${base}/tasks/:id/unarchive`, (c) => {
-    const result = service.unarchiveTask(c.req.param("id"));
+  app.post(`${base}/tasks/:id/unarchive`, async (c) => {
+    const result = await service.unarchiveTask(c.req.param("id"));
     return c.json(result);
   });
 

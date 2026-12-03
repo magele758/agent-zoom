@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { Hono } from "hono";
 import { extractTaskPipelineMetadata } from "./execution-pipeline-types.ts";
+import type { PpengEvalGateResult } from "./ppeng-eval-gate-types.ts";
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./server/execution-pipeline.ts";
 import {
   HflowBridgeService,
@@ -12,6 +13,7 @@ import {
   type HflowProcessHandle,
 } from "./server/hflow-bridge.ts";
 import { ApiError, openStore } from "./server/logic.ts";
+import type { EvaluatePpengGateOptions } from "./server/ppeng-eval-gate.ts";
 import { TaskPlanningStore } from "./server/task-planning.ts";
 
 function makeTempFixture() {
@@ -28,6 +30,188 @@ function makeTempFixture() {
     },
   };
 }
+
+const rejectedCapabilityGate: PpengEvalGateResult = {
+  applies: true,
+  ok: false,
+  touchesCapabilityPaths: true,
+  reason: "能力评估门禁未通过：missing_live_evidence",
+  signals: ["missing_live_evidence"],
+  httpStatus: 422,
+  httpCode: "capability_eval_degraded",
+  deliveryState: "verify_failed",
+  verifyPassed: false,
+};
+
+const passedCapabilityGate: PpengEvalGateResult = {
+  applies: true,
+  ok: true,
+  touchesCapabilityPaths: true,
+  reason: "能力评估门禁通过",
+  signals: [],
+  httpStatus: 200,
+  httpCode: "ok",
+  deliveryState: null,
+  verifyPassed: null,
+};
+
+test("complete-pr gates a ppeng PR against the recorded delivery, including when replacing the PR URL", async (t) => {
+  const fx = makeTempFixture();
+  t.after(fx.cleanup);
+  const calls: EvaluatePpengGateOptions[] = [];
+  const finished: string[] = [];
+  let gate = rejectedCapabilityGate;
+  const pipeline = new ExecutionPipelineService({
+    db: fx.store.db,
+    taskPlanning: fx.board,
+    evaluatePpengGate: async (opts) => {
+      calls.push(opts);
+      return gate;
+    },
+    onTaskFinished: (id) => { finished.push(id); },
+  });
+  const baseSha = "a".repeat(40);
+  const commitSha = "b".repeat(40);
+  const ppengPr = "https://github.com/magele758/ppeng-agent-core/pull/3";
+  const task = fx.board.createTask({
+    project: "opc-os",
+    title: "Finish a ppeng PR",
+    status: "pr_open",
+    metadata: { directDispatch: { repoPath: fx.dir, baseSha, delivery: { commitSha } } },
+  });
+  const before = fx.board.updateTask(task.id, { prUrl: ppengPr });
+
+  const app = new Hono();
+  app.onError((err, c) => {
+    if (err instanceof ApiError) return c.json({ error: err.code, message: err.message }, err.status as 422);
+    return c.json({ error: "internal" }, 500);
+  });
+  registerExecutionPipelineRoutes(app, pipeline, () => ({ id: "founder", name: "founder" }));
+  const response = await app.request(`/api/opc/pipeline/tasks/${task.id}/complete-pr`, {
+    method: "POST",
+    body: JSON.stringify({ prUrl: "https://github.com/magele758/agent-chatroom/pull/3" }),
+  });
+  assert.equal(response.status, 422);
+  assert.deepEqual(await response.json(), { error: "capability_eval_degraded", message: rejectedCapabilityGate.reason });
+  assert.equal(calls[0]?.repoPath, fx.dir);
+  assert.equal(calls[0]?.baseSha, baseSha);
+  assert.equal(calls[0]?.targetSha, commitSha);
+  assert.deepEqual(fx.board.getTask(task.id), before);
+  assert.deepEqual(finished, []);
+
+  fx.board.updateTask(task.id, {
+    prUrl: "https://github.com/magele758/agent-chatroom/pull/3",
+    metadata: { directDispatch: { repoPath: fx.dir, baseSha, delivery: { commitSha, prUrl: ppengPr } } },
+  });
+  await assert.rejects(pipeline.completePrAndFinish(task.id), { status: 422, code: "capability_eval_degraded" });
+
+  gate = passedCapabilityGate;
+  assert.equal((await pipeline.completePrAndFinish(task.id)).task.status, "done");
+  assert.equal(calls.length, 3);
+  assert.deepEqual(finished, [task.id]);
+
+  const pendingTask = fx.board.createTask({
+    project: "ppeng-agent-core",
+    title: "Pending closeout run and recorded verify_failed cannot be bypassed via pipeline finish",
+    status: "pr_open",
+    metadata: {
+      directDispatch: {
+        repoPath: fx.dir,
+        baseSha,
+        delivery: { state: "verify_failed", verifyPassed: false, pendingRunId: "run-pending-ppeng", prUrl: ppengPr },
+      },
+    },
+  });
+  async function evaluatePpengCapabilityGateStub(opts: EvaluatePpengGateOptions): Promise<PpengEvalGateResult> {
+    if (opts.explicitCallbackVerdict || opts.closeoutRunId === "run-pending-ppeng") return rejectedCapabilityGate;
+    return passedCapabilityGate;
+  }
+  const pipelineStrict = new ExecutionPipelineService({
+    db: fx.store.db,
+    taskPlanning: fx.board,
+    evaluatePpengGate: async (opts) => {
+      calls.push(opts);
+      return evaluatePpengCapabilityGateStub(opts);
+    },
+  });
+  await assert.rejects(pipelineStrict.completePrAndFinish(pendingTask.id), { status: 422, code: "capability_eval_degraded" });
+  const lastCall = calls.at(-1);
+  assert.equal(lastCall?.closeoutRunId, "run-pending-ppeng");
+  assert.equal(lastCall?.explicitCallbackVerdict, "capability_eval_degraded");
+});
+
+test("batch finish declines a ppeng item before cleanup while finishing other eligible items", async (t) => {
+  const fx = makeTempFixture();
+  t.after(fx.cleanup);
+  const checked: Array<string | null | undefined> = [];
+  const cleaned: string[] = [];
+  const finished: string[] = [];
+  let gate = rejectedCapabilityGate;
+  const pipeline = new ExecutionPipelineService({
+    db: fx.store.db,
+    taskPlanning: fx.board,
+    resolveRepoPath: () => fx.dir,
+    evaluatePpengGate: async (opts) => {
+      checked.push(opts.project);
+      return gate;
+    },
+    cleanupTaskTab: (id) => {
+      cleaned.push(id);
+      const current = fx.board.getTask(id);
+      fx.board.updateTask(id, { metadata: { ...current.metadata, tabClosed: true } });
+    },
+    onTaskFinished: (id) => { finished.push(id); },
+  });
+  const ordinary = fx.board.createTask({ project: "opc-os", title: "Complete ordinary work" });
+  const ppeng = fx.board.createTask({ project: "ppeng-agent-bot", title: "Complete ppeng work" });
+
+  const batch = await pipeline.batchTransitionStage([ordinary.id, ppeng.id], "finish");
+  assert.deepEqual(batch.updatedIds, [ordinary.id]);
+  assert.deepEqual(batch.failedIds, [{ id: ppeng.id, message: rejectedCapabilityGate.reason }]);
+  assert.deepEqual(checked, ["ppeng-agent-bot"]);
+  assert.deepEqual(cleaned, [ordinary.id]);
+  assert.deepEqual(finished, [ordinary.id]);
+  assert.equal(fx.board.getTask(ordinary.id).status, "done");
+  assert.equal(fx.board.getTask(ppeng.id).status, "todo");
+
+  gate = passedCapabilityGate;
+  assert.deepEqual((await pipeline.batchTransitionStage([ppeng.id], "finish")).updatedIds, [ppeng.id]);
+  const completed = fx.board.getTask(ppeng.id);
+  assert.equal(completed.status, "done");
+  assert.equal(completed.metadata.tabClosed, true);
+});
+
+test("the default completion gate requires a ppeng workspace for PR completion and unarchive", async (t) => {
+  const fx = makeTempFixture();
+  t.after(fx.cleanup);
+  const pipeline = new ExecutionPipelineService({ db: fx.store.db, taskPlanning: fx.board });
+  const pr = fx.board.createTask({ project: "ppeng-agent-core", title: "PR with no workspace", status: "pr_open" });
+  const archived = fx.board.createTask({ project: "ppeng-agent-core", title: "Legacy archive", status: "archived" });
+  const error = { status: 422, code: "capability_eval_degraded" };
+
+  await assert.rejects(pipeline.completePrAndFinish(pr.id), error);
+  await assert.rejects(pipeline.unarchiveTask(archived.id), error);
+  assert.equal(fx.board.getTask(pr.id).status, "pr_open");
+  assert.equal(fx.board.getTask(archived.id).status, "archived");
+});
+
+test("a passing completion evaluation cannot overwrite a task changed during evaluation", async (t) => {
+  const fx = makeTempFixture();
+  t.after(fx.cleanup);
+  const task = fx.board.createTask({ project: "ppeng-agent-core", title: "PR reassigned during the gate", status: "pr_open" });
+  const pipeline = new ExecutionPipelineService({
+    db: fx.store.db,
+    taskPlanning: fx.board,
+    resolveRepoPath: () => fx.dir,
+    evaluatePpengGate: async () => {
+      fx.board.updateTask(task.id, { status: "in_progress" });
+      return passedCapabilityGate;
+    },
+  });
+
+  await assert.rejects(pipeline.completePrAndFinish(task.id), { status: 409, code: "pipeline_task_changed" });
+  assert.equal(fx.board.getTask(task.id).status, "in_progress");
+});
 
 class MockHflowHandle implements HflowProcessHandle {
   pid = 42424;
@@ -581,7 +765,7 @@ test("Finish list archive state persists without deleting, isolates archived vie
       status: "archived",
       metadata: { archivedFromStatus: "published", archivedAt: "2026-01-01T00:00:00.000Z" },
     });
-    const unarchiveLegacy = pipelineWithHook.unarchiveTask(legacyPublished.id);
+    const unarchiveLegacy = await pipelineWithHook.unarchiveTask(legacyPublished.id);
     assert.equal(unarchiveLegacy.task.status, "published");
     assert.equal(extractTaskPipelineMetadata(unarchiveLegacy.task.metadata, unarchiveLegacy.task.sourceRef).archivedAt, null);
 

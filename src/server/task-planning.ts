@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Context, Hono } from "hono";
 import { registerPlanningConversation } from "./planning-conversation.ts";
 import { z } from "zod";
+import { extractTaskPipelineMetadata } from "../execution-pipeline-types.ts";
 import {
   PLANNING_ASSIGNEE_TYPES,
   PLANNING_ENERGY_LEVELS,
@@ -49,6 +50,14 @@ import type {
   WorkOriginTrack,
 } from "../workspace-classification-types.ts";
 import { ApiError } from "./logic.ts";
+import {
+  checkPpengCapabilityGate,
+  isPpengAgentCoreTarget,
+  isPpengDegradedVerdict,
+  ppengTaskTarget,
+  type EvaluatePpengGateOptions,
+  type PpengGateEvaluator,
+} from "./ppeng-eval-gate.ts";
 import type { ProvidersStore } from "./providers.ts";
 import { submitAuth } from "./workflow/http.ts";
 import type { WorkspaceClassifierStore } from "./workspace-classifier.ts";
@@ -304,6 +313,30 @@ function isCompletedStatus(status: PlanningTaskStatus): boolean {
   return COMPLETED_STATUSES.has(status);
 }
 
+function completionGateOptions(task: PlanningTask, resolveRepoPath?: (task: PlanningTask) => string | null): EvaluatePpengGateOptions {
+  const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+  const direct = pipe.directDispatch;
+  const delivery = direct?.delivery;
+  const execution = pipe.execution;
+  const closeoutRunId = delivery?.pendingRunId ??
+    (execution?.subphase === "closing" && (!execution.closeout || execution.closeout.status === "pending") ? execution.runId : null);
+  const storedPaths = [direct?.repoPath, pipe.herdrFlow?.cwd, task.externalSession?.workspace, task.classification?.canonicalWorkspace];
+  const repoPath = storedPaths.find(path => typeof path === "string" && path.trim())?.trim() ?? resolveRepoPath?.(task);
+  const verdict = [
+    (direct as { capabilityEvalVerdict?: unknown } | null)?.capabilityEvalVerdict,
+    delivery?.auditVerdict,
+    execution?.qa?.lastVerdict,
+  ].find(isPpengDegradedVerdict);
+  return {
+    ...ppengTaskTarget(task, repoPath, delivery?.prUrl, execution?.closeout?.prUrl),
+    baseSha: direct?.baseSha ?? delivery?.baseSha,
+    targetSha: closeoutRunId ? undefined : execution?.closeout?.commitSha ?? delivery?.commitSha ?? delivery?.headSha ?? undefined,
+    closeoutRunId,
+    explicitCallbackVerdict: delivery?.state === "verify_failed" || delivery?.verifyPassed === false ||
+      execution?.qa?.verifyPassed === false ? "capability_eval_degraded" : verdict as string | undefined,
+  };
+}
+
 function mapTaskRow(row: TaskRow): PlanningTask {
   const metadata = parseJsonObject(row.metadata);
   const task: PlanningTask = {
@@ -400,6 +433,7 @@ export type ExternalSessionLiveLookup = (binding: ExternalSessionBinding) => {
 
 export class TaskPlanningStore {
   private hooks: TaskPlanningHooks;
+  private completionRepoResolver?: (task: PlanningTask) => string | null;
   private classifier: WorkspaceClassifierStore | null = null;
   private sessionSyncLookup: ExternalSessionLiveLookup | null = null;
   private lastSessionSyncAt = 0;
@@ -1375,6 +1409,51 @@ export class TaskPlanningStore {
     return this.updateTask(id, { status: parsed.data });
   }
 
+  setCompletionRepoResolver(resolveRepoPath: (task: PlanningTask) => string | null): void {
+    this.completionRepoResolver = resolveRepoPath;
+  }
+
+  async updateTaskFromHttp(id: string, rawPatch: unknown, evaluate?: PpengGateEvaluator): Promise<PlanningTaskWithSubtasks> {
+    const parsed = updateTaskSchema.safeParse(rawPatch);
+    if (!parsed.success || !parsed.data.status || !isCompletedStatus(parsed.data.status)) return this.updateTask(id, rawPatch);
+
+    const patch = parsed.data;
+    const task = this.getTask(id);
+    const recorded = completionGateOptions(task, this.completionRepoResolver);
+    const checks = isPpengAgentCoreTarget(recorded) ? [recorded] : [];
+    if (patch.project !== undefined || patch.metadata !== undefined || patch.prUrl !== undefined) {
+      const proposed = completionGateOptions({
+        ...task,
+        ...patch,
+        externalSession: patch.metadata ? extractExternalSession(patch.metadata) : task.externalSession,
+      }, this.completionRepoResolver);
+      if (isPpengAgentCoreTarget(proposed)) {
+        if (isPpengDegradedVerdict(proposed.explicitCallbackVerdict)) {
+          throw new ApiError(422, "capability_eval_degraded", "能力评估门禁未通过：存在失败或降级回执");
+        }
+        if (!checks.length || proposed.repoPath !== recorded.repoPath) {
+          // Completion evidence comes from the stored delivery, never from the PATCH body.
+          checks.push({ ...proposed, baseSha: undefined, targetSha: undefined, closeoutRunId: undefined });
+        }
+      }
+    }
+    for (const check of checks) {
+      const reason = await checkPpengCapabilityGate(check, evaluate);
+      if (reason !== null) throw new ApiError(422, "capability_eval_degraded", reason);
+    }
+    if (checks.length) {
+      const latest = this.getTask(id);
+      if (isPpengDegradedVerdict(completionGateOptions(latest, this.completionRepoResolver).explicitCallbackVerdict)) {
+        throw new ApiError(422, "capability_eval_degraded", "能力评估门禁未通过：存在失败或降级回执");
+      }
+      if (latest.updatedAt !== task.updatedAt || latest.status !== task.status || latest.project !== task.project ||
+          latest.prUrl !== task.prUrl || latest.sourceRef !== task.sourceRef || JSON.stringify(latest.metadata) !== JSON.stringify(task.metadata)) {
+        throw new ApiError(409, "planning_task_changed", "任务在完成操作期间发生变化，请重试");
+      }
+    }
+    return this.updateTask(id, patch);
+  }
+
   deleteTask(id: string): { deleted: true; deletedIds: string[] } {
     this.requireRawTask(id);
 
@@ -2084,6 +2163,7 @@ async function readJsonBody(c: Context, optional = false): Promise<unknown> {
 export interface RegisterTaskPlanningOptions {
   hooks?: TaskPlanningHooks;
   submitToken?: string;
+  evaluatePpengGate?: PpengGateEvaluator;
 }
 
 export function registerTaskPlanningRoutes(
@@ -2178,12 +2258,15 @@ export function registerTaskPlanningRoutes(
 
   app.patch(`${base}/tasks/:id`, async (c) => {
     const body = await readJsonBody(c);
-    return c.json(store.updateTask(c.req.param("id"), body));
+    return c.json(await store.updateTaskFromHttp(c.req.param("id"), body, options?.evaluatePpengGate));
   });
 
   app.patch(`${base}/tasks/:id/status`, async (c) => {
     const body = (await readJsonBody(c)) as { status?: unknown };
-    return c.json(store.updateStatus(c.req.param("id"), String(body?.status ?? "")));
+    const status = String(body?.status ?? "");
+    const parsed = taskStatusSchema.safeParse(status);
+    if (!parsed.success) throw new ApiError(400, "invalid_status", `不支持的任务状态: ${status}`);
+    return c.json(await store.updateTaskFromHttp(c.req.param("id"), { status: parsed.data }, options?.evaluatePpengGate));
   });
 
   app.delete(`${base}/tasks/:id`, (c) => c.json(store.deleteTask(c.req.param("id"))));

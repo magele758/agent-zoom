@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +11,7 @@ import {
   DEFAULT_MACHINE_CONCURRENCY_LIMIT,
   extractTaskPipelineMetadata,
   herdrWorkspaceKey,
+  type DirectHerdrDispatchRecord,
   type PipelineConcurrencySnapshot,
 } from "./execution-pipeline-types.ts";
 import {
@@ -17,16 +19,19 @@ import {
   detectTerminalScreenOutcome,
   extractPendingCloseoutRunId,
   extractPrUrlFromText,
+  hashCallbackToken,
   HerdrDirectDispatchService,
   KNOWN_CODING_AGENTS,
   registerHerdrDirectDispatchRoutes,
   sanitizeHerdrFlowParams,
+  type DirectDispatchDeps,
   type DirectExecFn,
 } from "./server/herdr-direct-dispatch.ts";
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./server/execution-pipeline.ts";
 import { readHerdrWorkspaces } from "./server/herdr-workspaces.ts";
 import { IntakeAgentService } from "./server/intake-agent.ts";
 import { ApiError } from "./server/logic.ts";
+import { classifyPpengCapabilityEvidence, type EvaluatePpengGateOptions } from "./server/ppeng-eval-gate.ts";
 import { TaskPlanningStore } from "./server/task-planning.ts";
 import type { StageHomeClient } from "./server/stage-home-client.ts";
 
@@ -100,6 +105,7 @@ test("buildHerdrTaskPrompt stays clean when optional herdr-flow params are empty
   assert.match(minimal, /工作目录：\/tmp\/context-graph/);
   assert.doesNotMatch(minimal, /队形（mode）/);
   assert.doesNotMatch(minimal, /隔离（isolation）/);
+  assert.doesNotMatch(minimal, /能力不降级硬门禁|agent-eval\/runner\.mjs/);
   assert.match(minimal, /--apply/);
   assert.match(minimal, /不要停在 `plan_only`/);
 
@@ -135,6 +141,11 @@ test("buildHerdrTaskPrompt stays clean when optional herdr-flow params are empty
   assert.match(withFlow, /目标主机（host）：`ubuntu1`/);
   assert.match(withFlow, /验收命令（verify）：`npm test`/);
   assert.match(withFlow, /允许\/关注路径（paths）：`src\/server\/`/);
+
+  const ppeng = buildHerdrTaskPrompt({ ...task, project: "ppeng-agent-bot" }, "/unavailable/ppeng-agent-core", {});
+  assert.match(ppeng, /## 正确性质量门禁[\s\S]*## ppeng-agent-core 能力不降级硬门禁[\s\S]*## 收尾与合并授权/);
+  assert.match(ppeng, /agent-eval\/runner\.mjs --mode fast --exit-on-fail/);
+  assert.match(ppeng, /capability_eval_degraded/);
 });
 
 test("dispatchTask launches coding-agent interactively in Herdr at repoPath with HFLOW_WORKER=0 and supports live-status/send/mark-done", async (t) => {
@@ -1034,9 +1045,596 @@ test("readLiveStatus flags unmerged feature branch as awaiting_closeout and appl
   assert.equal(taskPlanning.getTask(task.id).status, "done");
   assert.deepEqual(gitOps, [
     ["checkout", "main"],
-    ["merge", "--no-edit", "docs/tsk_feat-gtm-readme"],
+    ["merge", "--no-edit", featureSha],
     ["branch", "-d", "docs/tsk_feat-gtm-readme"],
   ]);
+});
+
+const ppengBaseSha = "d".repeat(40);
+const ppengTargetSha = "e".repeat(40);
+const capabilityFailure = classifyPpengCapabilityEvidence({ diffKnown: true, changedPaths: ["packages/core/src/runtime.ts"] });
+const capabilityPass = classifyPpengCapabilityEvidence({
+  diffKnown: true,
+  changedPaths: ["doc/guide.md"],
+  fastEval: { exitCode: 0, daemonOk: true, totalCases: 1, passedCases: 1, failedCases: 0, skippedCases: 0 },
+  wiringVerifyExitCode: 0,
+});
+
+function makeCapabilityFixture(t: TestContext, opts: {
+  project?: string;
+  verifyCommand?: string;
+  evaluator?: DirectDispatchDeps["evaluatePpengGate"] | null;
+  channel?: DirectHerdrDispatchRecord["channel"];
+  pendingRunId?: string;
+  missingRepo?: boolean;
+  execOverride?: (file: string, args: string[], options?: Parameters<DirectExecFn>[2]) => ReturnType<DirectExecFn> | undefined;
+} = {}) {
+  const { db, taskPlanning } = makeStore();
+  const tempDir = mkdtempSync(join(tmpdir(), "opc-capability-fixture-"));
+  t.after(() => {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+  const repoPath = opts.missingRepo ? join(tempDir, "ppeng-agent-core") : tempDir;
+  const callbackToken = "ppeng-capability-fixture-token";
+  const now = new Date().toISOString();
+  const git = { head: ppengTargetSha, branch: "main", dirty: "" };
+  const terminal = {
+    screen: "已落盘合并并完成交付",
+    state: { state: "finished", status: "done", exit_code: 0 as number | null },
+  };
+  const calls: Array<{ file: string; args: string[] }> = [];
+  const evaluated: EvaluatePpengGateOptions[] = [];
+  const finished: string[] = [];
+  const execFn: DirectExecFn = async (file, args, options) => {
+    calls.push({ file, args });
+    const override = opts.execOverride?.(file, args, options);
+    if (override) return override;
+    if (file === "git") {
+      if (args.includes("rev-parse")) return { stdout: git.head, stderr: "" };
+      if (args.includes("--show-current")) return { stdout: git.branch, stderr: "" };
+      if (args.includes("status")) return { stdout: git.dirty, stderr: "" };
+    }
+    if (file === "gh" && args[1] === "view") return { stdout: JSON.stringify({ state: "MERGED", mergeCommit: { oid: ppengTargetSha } }), stderr: "" };
+    if (args[0] === "get") return { stdout: JSON.stringify(terminal.state), stderr: "" };
+    if (args[0] === "read") return { stdout: terminal.screen, stderr: "" };
+    return { stdout: "", stderr: "" };
+  };
+  const channel = opts.channel ?? "herdr_coding_agent";
+  const record: DirectHerdrDispatchRecord = {
+    channel,
+    executorId: "fixture",
+    executorName: "Fixture agent",
+    repoPath,
+    baseSha: ppengBaseSha,
+    baseBranch: "main",
+    callbackTokenHash: hashCallbackToken(callbackToken),
+    status: "running",
+    dispatchedAt: now,
+    updatedAt: now,
+    ...(channel === "agent_home_bot" ? { botTaskId: "fixture-bot" } : { herdrTerminal: "t-eval" }),
+    delivery: { state: "in_progress", checkedAt: now, pendingRunId: opts.pendingRunId },
+  };
+  const task = taskPlanning.createTask({
+    project: opts.project ?? "ppeng-agent-core",
+    title: "Feature capability evaluation test",
+    verifyCommand: opts.verifyCommand ?? "",
+    status: "in_progress",
+    metadata: { directDispatch: record },
+  });
+  const service = new HerdrDirectDispatchService({
+    taskPlanning,
+    execFn,
+    hflowBin: "/fixture/bin/hflow",
+    tabCleanupGraceMs: 0,
+    resolveRepoPath: () => repoPath,
+    evaluatePpengGate: opts.evaluator === null ? undefined : async (options) => {
+      evaluated.push(options);
+      return opts.evaluator ? opts.evaluator(options) : capabilityFailure;
+    },
+    homeClient: {
+      read: async () => ({ status: "completed", result: "Bot 已完成" }),
+    } as unknown as StageHomeClient,
+    onTaskFinished: (id) => { finished.push(id); },
+  });
+  const current = () => taskPlanning.getTask(task.id);
+  const pipeline = () => extractTaskPipelineMetadata(current().metadata, current().sourceRef);
+  return { task, taskPlanning, service, callbackToken, repoPath, calls, evaluated, finished, git, terminal, current, pipeline };
+}
+
+function isCapabilityGateError(error: unknown) {
+  return error instanceof ApiError && error.status === 422 && error.code === "capability_eval_degraded";
+}
+
+function assertCapabilityBlocked(fixture: ReturnType<typeof makeCapabilityFixture>, reason = capabilityFailure.reason) {
+  assert.notEqual(fixture.current().status, "done");
+  const { directDispatch, execution } = fixture.pipeline();
+  assert.equal(directDispatch?.status, "failed");
+  assert.equal(directDispatch?.delivery?.state, "verify_failed");
+  assert.equal(directDispatch?.delivery?.verifyPassed, false);
+  assert.equal(directDispatch?.delivery?.summary, reason);
+  assert.equal(execution?.qa.verifyPassed, false);
+  assert.deepEqual(fixture.finished, []);
+}
+
+test("applyCloseout enforces the ppeng gate before shell verify or any delivery command", async (t) => {
+  for (const options of [
+    { name: "normal verify", verifyCommand: "npm test" },
+    { name: "skip verify", verifyCommand: "npm test", skipVerify: true, pendingRunId: "run-bb123456" },
+    { name: "empty verify", verifyCommand: "" },
+    { name: "no-op verify", verifyCommand: "true" },
+  ]) {
+    await t.test(options.name, async (subtest) => {
+      const fixture = makeCapabilityFixture(subtest, options);
+      fixture.git.branch = "feat/agent-eval";
+      await assert.rejects(fixture.service.applyCloseout(fixture.task.id, { skipVerify: options.skipVerify, push: true }), isCapabilityGateError);
+      assert.ok(fixture.calls.every(({ file, args }) => file === "git" && ["rev-parse", "log", "status", "branch"].includes(args[2])),
+        "no shell, git mutation, or hflow apply");
+      assert.equal(fixture.evaluated.length, 1);
+      assert.equal(fixture.evaluated[0]?.repoPath, fixture.repoPath);
+      assert.equal(fixture.evaluated[0]?.baseSha, ppengBaseSha);
+      assert.equal(fixture.evaluated[0]?.closeoutRunId, options.pendingRunId ?? null);
+      if (!options.pendingRunId) assert.equal(fixture.evaluated[0]?.targetSha, ppengTargetSha);
+      assertCapabilityBlocked(fixture);
+      if (options.pendingRunId) {
+        const view = await fixture.service.readLiveStatus(fixture.task.id);
+        assert.equal(view.delivery?.state, "verify_failed");
+        assertCapabilityBlocked(fixture);
+      }
+    });
+  }
+});
+
+function gitIn(repo: string, args: string[]) {
+  return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function makeGitCloseoutFixture(t: TestContext, opts: {
+  verify?: (cwd: string) => void;
+  gitCommand?: (args: string[]) => void;
+  dirty?: boolean;
+  pending?: boolean;
+} = {}) {
+  const runId = opts.pending ? "run-verified-closeout" : undefined;
+  const fixture = makeCapabilityFixture(t, {
+    verifyCommand: "closeout fixture verification",
+    evaluator: async () => capabilityPass,
+    pendingRunId: runId,
+    execOverride: async (file, args, options) => {
+      if (file === "git") {
+        const stdout = gitIn(args[1], args.slice(2));
+        opts.gitCommand?.(args.slice(2));
+        return { stdout, stderr: "" };
+      }
+      if (args[0] === "-lc") opts.verify?.(options!.cwd!);
+      return { stdout: "", stderr: "" };
+    },
+  });
+  const { repoPath } = fixture;
+  const git = (...args: string[]) => gitIn(repoPath, args);
+  git("init", "-b", "main");
+  git("config", "user.name", "OPC Test");
+  git("config", "user.email", "opc@example.invalid");
+  git("commit", "--allow-empty", "-m", "baseline");
+  const baseSha = git("rev-parse", "HEAD");
+  let deliveryPath = repoPath;
+  if (runId) {
+    deliveryPath = `${repoPath}-delivery`;
+    git("worktree", "add", "-b", "feature", deliveryPath);
+    t.after(() => rmSync(deliveryPath, { recursive: true, force: true }));
+  } else if (!opts.dirty) {
+    git("checkout", "-b", "feature");
+  }
+  writeFileSync(join(deliveryPath, "candidate.txt"), "candidate content\n");
+  if (!opts.dirty) {
+    gitIn(deliveryPath, ["add", "candidate.txt"]);
+    gitIn(deliveryPath, ["commit", "-m", "candidate"]);
+  }
+  const candidateSha = gitIn(deliveryPath, ["rev-parse", "HEAD"]);
+  if (runId) {
+    const ledgerPath = join(repoPath, ".git", "test-hflow-ledger.db");
+    const ledger = new DatabaseSync(ledgerPath);
+    ledger.exec("CREATE TABLE runs (run_id TEXT, repo_path TEXT, base_sha TEXT, summary TEXT)");
+    ledger.prepare("INSERT INTO runs VALUES (?, ?, ?, ?)").run(runId, repoPath, baseSha, JSON.stringify({ work_dir: deliveryPath, verified_sha: candidateSha }));
+    ledger.close();
+    const originalLedgerPath = process.env.HFLOW_LEDGER_DB;
+    process.env.HFLOW_LEDGER_DB = ledgerPath;
+    t.after(() => {
+      if (originalLedgerPath === undefined) delete process.env.HFLOW_LEDGER_DB;
+      else process.env.HFLOW_LEDGER_DB = originalLedgerPath;
+    });
+  }
+  const current = fixture.pipeline().directDispatch!;
+  fixture.taskPlanning.updateTask(fixture.task.id, { metadata: { directDispatch: { ...current, baseSha } } });
+  return { ...fixture, git, candidateSha, baseSha, deliveryPath, runId };
+}
+
+test("applyCloseout rejects successful shell verification that changes the evaluated Git identity", async (t) => {
+  for (const [change, verify] of [
+    ["advances HEAD", (cwd: string) => gitIn(cwd, ["commit", "--allow-empty", "-m", "changed during verification"])],
+    ["dirties the worktree", (cwd: string) => writeFileSync(join(cwd, "verify-output.txt"), "untracked")],
+  ] as const) {
+    await t.test(change, async (subtest) => {
+      const fixture = makeGitCloseoutFixture(subtest, { verify });
+      await assert.rejects(fixture.service.applyCloseout(fixture.task.id), isCapabilityGateError);
+      assert.equal(fixture.evaluated[0]?.targetSha, fixture.candidateSha);
+      assert.equal(fixture.git("rev-parse", "main"), fixture.baseSha);
+      assert.ok(fixture.calls.every(({ args }) => !args.includes("merge") && !args.includes("push")));
+      assert.equal(fixture.pipeline().directDispatch?.delivery?.state, "verify_failed");
+    });
+  }
+
+  await t.test("passing capability evaluation with failing shell verification", async (subtest) => {
+    const fixture = makeGitCloseoutFixture(subtest, { verify: () => { throw new Error("shell verification failed"); } });
+    await assert.rejects(fixture.service.applyCloseout(fixture.task.id), (error) =>
+      error instanceof ApiError && error.status === 422 && error.code === "verify_failed");
+    assert.equal(fixture.git("rev-parse", "main"), fixture.baseSha);
+    assert.equal(fixture.pipeline().directDispatch?.delivery?.verifyPassed, false);
+  });
+});
+
+test("applyCloseout prepares dirty ppeng changes outside main and merges the verified commit SHA", async (t) => {
+  const fixture = makeGitCloseoutFixture(t, { dirty: true, verify: () => {
+    assert.equal(fixture.git("status", "--porcelain"), "");
+    assert.equal(fixture.git("rev-parse", "main"), fixture.baseSha);
+    assert.equal(fixture.git("rev-parse", "HEAD"), fixture.evaluated[0]?.targetSha);
+  } });
+  const result = await fixture.service.applyCloseout(fixture.task.id);
+  const evaluatedSha = fixture.evaluated[0]?.targetSha;
+  assert.ok(evaluatedSha && evaluatedSha !== fixture.baseSha);
+  assert.equal(result.stage, "finish");
+  assert.equal(fixture.git("rev-parse", "main"), evaluatedSha);
+  assert.ok(fixture.calls.some(({ file, args }) => file === "git" && args[2] === "merge" && args[4] === evaluatedSha));
+});
+
+test("applyCloseout uses the exact evaluated SHA even if the feature ref advances after checkout", async (t) => {
+  const fixture = makeGitCloseoutFixture(t, { gitCommand: (args) => {
+    if (args[0] === "checkout" && args[1] === "main") {
+      const tree = fixture.git("rev-parse", "feature^{tree}");
+      const advanced = fixture.git("commit-tree", tree, "-p", fixture.candidateSha, "-m", "newer feature tip");
+      fixture.git("update-ref", "refs/heads/feature", advanced);
+    }
+  } });
+  assert.equal((await fixture.service.applyCloseout(fixture.task.id)).stage, "finish");
+  assert.equal(fixture.git("rev-parse", "main"), fixture.candidateSha);
+  assert.notEqual(fixture.git("rev-parse", "feature"), fixture.candidateSha);
+});
+
+test("applyCloseout rechecks the pending run's verified worktree before hflow apply", async (t) => {
+  const fixture = makeGitCloseoutFixture(t, { pending: true, verify: (cwd) => {
+    assert.equal(cwd, realpathSync(fixture.deliveryPath));
+    writeFileSync(join(cwd, "verify-output.txt"), "untracked");
+  } });
+  await assert.rejects(fixture.service.applyCloseout(fixture.task.id), isCapabilityGateError);
+  assert.equal(fixture.evaluated[0]?.closeoutRunId, fixture.runId);
+  assert.equal(fixture.evaluated[0]?.targetSha, fixture.candidateSha);
+  assert.ok(fixture.calls.every(({ args }) => !args.includes("--apply")));
+});
+
+test("merged and completed callbacks both return HTTP 422 when ppeng gate fails", async (t) => {
+  const fixture = makeCapabilityFixture(t);
+  const app = new Hono();
+  app.onError((error, c) => error instanceof ApiError ? c.json({ code: error.code, message: error.message }, error.status as 422) : c.json({}, 500));
+  registerHerdrDirectDispatchRoutes(app, fixture.service, () => {});
+  for (const event of ["merged", "completed"]) {
+    const response = await app.request(`/api/opc/pipeline-hooks/tasks/${fixture.task.id}/callback`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fixture.callbackToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ event, commitSha: ppengTargetSha, verifyPassed: true, auditVerdict: "PASS" }),
+    });
+    assert.equal(response.status, 422);
+    assert.deepEqual(await response.json(), { code: "capability_eval_degraded", message: capabilityFailure.reason });
+    assertCapabilityBlocked(fixture);
+  }
+  assert.deepEqual(fixture.evaluated.map((options) => options.targetSha), [ppengTargetSha, ppengTargetSha]);
+  assert.deepEqual(fixture.pipeline().directDispatch?.callbackEvents?.map((event) => event.event), ["verify_failed", "verify_failed"]);
+});
+
+test("merged and completed callbacks use the pending worktree and wait for it to land", async (t) => {
+  const fixture = makeGitCloseoutFixture(t, { pending: true });
+  for (const event of ["merged", "completed"]) {
+    if (event === "completed") {
+      const directDispatch = fixture.pipeline().directDispatch!;
+      fixture.taskPlanning.updateTask(fixture.task.id, { metadata: {
+        ...fixture.current().metadata,
+        directDispatch: { ...directDispatch, delivery: { ...directDispatch.delivery!, pendingRunId: null } },
+      } });
+    }
+    const result = await fixture.service.handleCallback(fixture.task.id, fixture.callbackToken, {
+      event,
+      ...(event === "completed" ? { runId: fixture.runId } : {}),
+    });
+    assert.equal(fixture.evaluated.at(-1)?.closeoutRunId, fixture.runId);
+    assert.equal(fixture.evaluated.at(-1)?.targetSha, fixture.candidateSha);
+    assert.equal(result.delivery.state, "awaiting_closeout");
+    assert.equal(result.delivery.pendingRunId, fixture.runId);
+    assert.equal(result.autoFinished, false);
+    assert.equal(fixture.git("rev-parse", "main"), fixture.baseSha);
+  }
+  fixture.git("merge", "--no-edit", fixture.candidateSha);
+  const landed = await fixture.service.handleCallback(fixture.task.id, fixture.callbackToken, { event: "completed" });
+  assert.equal(landed.stage, "finish");
+  assert.equal(landed.delivery.commitSha, fixture.candidateSha);
+  assert.equal(landed.delivery.pendingRunId, null);
+});
+
+test("completion paths preserve verify failures and degradation received during the capability evaluation", async (t) => {
+  for (const [path, newReceipt, errorCode] of [
+    ["markDone", { event: "verify_failed" }, "verify_failed"],
+    ["readLiveStatus", { event: "progress", verifyPassed: false }, "verify_failed"],
+    ["reconcileOpenPrTask", { event: "progress", evalVerdict: "regressed" }, "capability_eval_degraded"],
+    ["handleCallback", { event: "verify_failed" }, "verify_failed"],
+    ["processExited", { event: "progress", verifyPassed: false }, "verify_failed"],
+  ] as const) {
+    await t.test(path, async (subtest) => {
+      let enterGate!: () => void;
+      let releaseGate!: () => void;
+      const entered = new Promise<void>((resolve) => { enterGate = resolve; });
+      const release = new Promise<void>((resolve) => { releaseGate = resolve; });
+      const fixture = makeCapabilityFixture(subtest, { channel: "agent_home_bot", evaluator: async () => {
+        enterGate();
+        await release;
+        return capabilityPass;
+      } });
+      const { service, task, callbackToken } = fixture;
+      if (path === "reconcileOpenPrTask") {
+        await service.handleCallback(task.id, callbackToken, { event: "pr_open", prUrl: "https://github.com/magele758/ppeng-agent-core/pull/12" });
+      }
+      const completion = path === "markDone" ? assert.rejects(service.markDone(task.id), { code: errorCode })
+        : path === "readLiveStatus" ? service.readLiveStatus(task.id).then((live) => assert.equal(live.autoFinished, false))
+        : path === "reconcileOpenPrTask" ? service.reconcileActiveDispatches().then((sweep) => assert.deepEqual(sweep.autoFinished, []))
+        : path === "processExited" ? service.handleCallback(task.id, callbackToken, { event: "process_exited", exitCode: 0 })
+          .then((result) => assert.equal(result.autoFinished, false))
+        : assert.rejects(service.handleCallback(task.id, callbackToken, { event: "merged", verifyPassed: true }), { code: errorCode });
+
+      await entered;
+      try {
+        await service.handleCallback(task.id, callbackToken, { ...newReceipt, summary: "new failure receipt" });
+        fixture.taskPlanning.updateTask(task.id, { metadata: { ...fixture.current().metadata, concurrentUpdate: "preserved" } });
+      } finally {
+        releaseGate();
+      }
+      await completion;
+      const direct = fixture.pipeline().directDispatch;
+      assert.notEqual(fixture.current().status, "done");
+      assert.notEqual(direct?.status, "done");
+      assert.notEqual(direct?.delivery?.state, "merged");
+      assert.equal(direct?.delivery?.summary, "new failure receipt");
+      assert.equal(direct?.callbackEvents?.at(-1)?.event, newReceipt.event);
+      assert.equal(fixture.current().metadata?.concurrentUpdate, "preserved");
+      assert.deepEqual(fixture.finished, []);
+    });
+  }
+});
+
+test("passing completion uses the latest metadata and callback history from the same dispatch", async (t) => {
+  let entered!: () => void;
+  let release!: () => void;
+  const evaluating = new Promise<void>((resolve) => { entered = resolve; });
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  const fixture = makeCapabilityFixture(t, { channel: "agent_home_bot", evaluator: async () => {
+    entered();
+    await waiting;
+    return capabilityPass;
+  } });
+  const { service, task, callbackToken } = fixture;
+  await service.handleCallback(task.id, callbackToken, { event: "progress" });
+  const merged = service.handleCallback(task.id, callbackToken, { event: "merged" });
+  await evaluating;
+  try {
+    await service.handleCallback(task.id, callbackToken, { event: "audit_passed", auditVerdict: "PASS" });
+    fixture.taskPlanning.updateTask(task.id, { metadata: { ...fixture.current().metadata, concurrentUpdate: "preserved" } });
+  } finally {
+    release();
+  }
+  assert.equal((await merged).stage, "finish");
+  assert.equal(fixture.current().metadata?.concurrentUpdate, "preserved");
+  assert.equal(fixture.pipeline().directDispatch?.delivery?.auditVerdict, "PASS");
+  assert.deepEqual(fixture.pipeline().directDispatch?.callbackEvents?.map(({ event }) => event), ["progress", "audit_passed", "merged"]);
+});
+
+test("either capability verdict alias or a degrading audit verdict activates the default gate without a local repo", async (t) => {
+  for (const field of ["capabilityEvalVerdict", "evalVerdict", "auditVerdict"]) {
+    await t.test(field, async (subtest) => {
+      const fixture = makeCapabilityFixture(subtest, { evaluator: null, missingRepo: true });
+      await assert.rejects(fixture.service.handleCallback(fixture.task.id, fixture.callbackToken, {
+        event: "merged", capabilityEvalVerdict: "PASS", [field]: "regressed",
+      }), isCapabilityGateError);
+      assertCapabilityBlocked(fixture, "能力评估门禁未通过：explicit_degraded_claim");
+      await assert.rejects(fixture.service.markDone(fixture.task.id), isCapabilityGateError);
+    });
+  }
+});
+
+test("dirty or unmerged callbacks defer evaluation, and closeout still sees their degradation signal", async (t) => {
+  const fixture = makeCapabilityFixture(t);
+  fixture.git.head = ppengBaseSha;
+  fixture.git.dirty = " M doc/guide.md\n";
+  const first = await fixture.service.handleCallback(fixture.task.id, fixture.callbackToken, { event: "completed" });
+  assert.equal(first.delivery.state, "awaiting_closeout");
+  fixture.git.head = ppengTargetSha;
+  fixture.git.dirty = "";
+  fixture.git.branch = "feat/agent-eval";
+  const second = await fixture.service.handleCallback(fixture.task.id, fixture.callbackToken, { event: "merged", evalVerdict: "dropped" });
+  assert.equal(second.delivery.state, "awaiting_closeout");
+  assert.equal(fixture.evaluated.length, 0);
+  await assert.rejects(fixture.service.applyCloseout(fixture.task.id), isCapabilityGateError);
+  assert.equal(fixture.evaluated[0]?.explicitCallbackVerdict, "dropped");
+  assertCapabilityBlocked(fixture);
+});
+
+test("opening a PR ignores claimed verification and the PR reconciler gates the remote merge SHA", async (t) => {
+  const fixture = makeCapabilityFixture(t);
+  const pr = await fixture.service.handleCallback(fixture.task.id, fixture.callbackToken, {
+    event: "pr_open", prUrl: "https://github.com/magele758/ppeng-agent-core/pull/9", verifyPassed: true,
+  });
+  assert.equal(pr.delivery.verifyPassed, null);
+  assert.equal(fixture.pipeline().execution?.qa.verifyPassed, null);
+  assert.equal(fixture.current().status, "pr_open");
+  assert.equal(fixture.evaluated.length, 0);
+  const sweep = await fixture.service.reconcileActiveDispatches();
+  assert.deepEqual(sweep.autoFinished, []);
+  assert.equal(fixture.current().status, "pr_open");
+  assert.equal(fixture.evaluated[0]?.targetSha, ppengTargetSha);
+  assertCapabilityBlocked(fixture);
+});
+
+test("direct QA persistence carries explicit false into both existing and new closeout snapshots", async (t) => {
+  const fixture = makeCapabilityFixture(t);
+  const prUrl = "https://github.com/magele758/ppeng-agent-core/pull/10";
+  const post = (event: string, verifyPassed?: boolean) => fixture.service.handleCallback(fixture.task.id, fixture.callbackToken, { event, prUrl, verifyPassed });
+  await post("pr_open", false);
+  assert.equal(fixture.pipeline().execution?.qa.verifyPassed, false);
+  await post("verify_passed");
+  assert.equal(fixture.pipeline().execution?.qa.verifyPassed, true);
+  await post("pr_open", false);
+  assert.equal(fixture.pipeline().execution?.qa.verifyPassed, false);
+  assert.equal((await post("pr_open", true)).delivery.verifyPassed, false);
+  assert.equal(fixture.pipeline().execution?.qa.verifyPassed, false);
+});
+
+test("live reconciliation gates completion from Git, Bot, and terminal output", async (t) => {
+  for (const origin of ["git", "bot", "terminal"]) {
+    await t.test(origin, async (subtest) => {
+      const fixture = makeCapabilityFixture(subtest, { channel: origin === "bot" ? "agent_home_bot" : "herdr_coding_agent" });
+      if (origin !== "git") fixture.git.head = ppengBaseSha;
+      if (origin === "git") fixture.terminal.screen = "git HEAD advanced";
+      const live = await fixture.service.readLiveStatus(fixture.task.id);
+      assert.equal(live.delivery?.state, "verify_failed");
+      assert.equal(live.delivery?.verifyPassed, false);
+      assert.equal(live.status, "failed");
+      assert.equal(live.autoFinished, false);
+      assert.equal(fixture.evaluated[0]?.targetSha, fixture.git.head);
+      assertCapabilityBlocked(fixture);
+    });
+  }
+});
+
+test("automatic fallback observes the gate and preserves the failure across repeated terminal polls", async (t) => {
+  const fixture = makeCapabilityFixture(t, { verifyCommand: "npm test" });
+  fixture.terminal.screen = "已生成 hflow closeout --run run-a6e93d439264 计划 (status: plan_ready, plan_only: true)";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const live = await fixture.service.readLiveStatus(fixture.task.id, { allowAutoFallbackApply: true });
+    assert.equal(live.delivery?.state, "verify_failed");
+    assert.equal(live.status, "failed");
+    assert.equal(live.autoFinished, false);
+    assertCapabilityBlocked(fixture);
+  }
+  assert.equal(fixture.evaluated.length, 1);
+  assert.equal(fixture.evaluated[0]?.closeoutRunId, "run-a6e93d439264");
+  assert.ok(fixture.calls.every(({ file, args }) => !file.endsWith("hflow") && !args.includes("merge") && !args.includes("-lc")));
+});
+
+test("markDone requires an applicable, passing ppeng evaluation", async (t) => {
+  const fixture = makeCapabilityFixture(t, { evaluator: async () => { throw new Error("runner connection lost"); } });
+  await assert.rejects(fixture.service.markDone(fixture.task.id, "manual finish"), isCapabilityGateError);
+  assertCapabilityBlocked(fixture, "能力评估门禁未通过：评估执行异常");
+  const skipped = makeCapabilityFixture(t, { evaluator: async () => ({ ...capabilityPass, applies: false }) });
+  await assert.rejects(skipped.service.markDone(skipped.task.id), isCapabilityGateError);
+  assertCapabilityBlocked(skipped, "能力评估门禁未通过：invalid");
+  const passing = makeCapabilityFixture(t, { evaluator: async () => capabilityPass });
+  assert.equal((await passing.service.markDone(passing.task.id)).stage, "finish");
+  assert.deepEqual(passing.finished, [passing.task.id]);
+
+  for (const patch of [
+    { delivery: { state: "verify_failed", checkedAt: "2026-12-04T00:00:00.000Z" } },
+    { delivery: { state: "in_progress", verifyPassed: false, checkedAt: "2026-12-04T00:00:00.000Z" } },
+    { executionQa: { verifyPassed: false, lastVerdict: null } },
+    { executionQa: { verifyPassed: null, lastVerdict: "reject" } },
+  ] as const) {
+    const failedFx = makeCapabilityFixture(t, {
+      evaluator: async (opts) => (opts.explicitCallbackVerdict ? capabilityFailure : capabilityPass),
+    });
+    const cur = failedFx.taskPlanning.getTask(failedFx.task.id);
+    const curMeta = (cur.metadata ?? {}) as Record<string, unknown>;
+    const curPipe = ((curMeta.pipeline ?? {}) as Record<string, unknown>);
+    const curDirect = ((curPipe.directDispatch ?? curMeta.directDispatch ?? {}) as Record<string, unknown>);
+    if ("delivery" in patch) {
+      const nextDirect = { ...curDirect, delivery: patch.delivery };
+      failedFx.taskPlanning.updateTask(cur.id, { metadata: { ...curMeta, directDispatch: nextDirect, pipeline: { ...curPipe, directDispatch: nextDirect } } });
+    } else {
+      const nextExec = {
+        mode: "solo",
+        subphase: "fixing",
+        activeNodes: [],
+        workers: [],
+        qa: { riskTier: "high", skipAudit: false, round: 1, maxRounds: 2, escalations: [], lastSummary: "failed", auditAgent: null, updatedAt: null, ...patch.executionQa },
+        closeout: null,
+        startedAt: null,
+        updatedAt: null,
+      };
+      failedFx.taskPlanning.updateTask(cur.id, { metadata: { ...curMeta, pipeline: { ...curPipe, execution: nextExec } } });
+    }
+    await assert.rejects(failedFx.service.markDone(failedFx.task.id), isCapabilityGateError);
+    assert.equal(failedFx.evaluated.at(-1)?.explicitCallbackVerdict, "capability_eval_degraded");
+    assert.deepEqual(failedFx.finished, []);
+  }
+});
+
+test("default evaluation blocks markDone for identified ppeng targets with missing or invalid workspaces", async (t) => {
+  const pkg = makeCapabilityFixture(t, { evaluator: null, project: "workspace-alias" });
+  writeFileSync(join(pkg.repoPath, "package.json"), JSON.stringify({ name: "@ppeng/agent-workspace" }));
+  await assert.rejects(pkg.service.markDone(pkg.task.id), isCapabilityGateError);
+
+  const runner = makeCapabilityFixture(t, { evaluator: null });
+  mkdirSync(join(runner.repoPath, "scripts/agent-eval"), { recursive: true });
+  writeFileSync(join(runner.repoPath, "scripts/agent-eval/runner.mjs"), "");
+  await assert.rejects(runner.service.markDone(runner.task.id), isCapabilityGateError);
+
+  const virtual = makeCapabilityFixture(t, { evaluator: null, missingRepo: true });
+  virtual.terminal.state = { state: "live", status: "working", exit_code: null };
+  virtual.terminal.screen = "Agent is working";
+  assert.equal((await virtual.service.readLiveStatus(virtual.task.id)).status, "running");
+  await assert.rejects(virtual.service.markDone(virtual.task.id), isCapabilityGateError);
+  assertCapabilityBlocked(virtual, "能力评估门禁未通过：invalid");
+
+  const other = makeCapabilityFixture(t, { project: "another-agent" });
+  assert.equal((await other.service.markDone(other.task.id)).stage, "finish");
+  assert.deepEqual(other.evaluated, []);
+});
+
+test("default evaluation blocks every Herdr completion route when the ppeng workspace is missing", async (t) => {
+  const prUrl = "https://github.com/magele758/ppeng-agent-core/pull/11";
+  const routes: Record<string, (fixture: ReturnType<typeof makeCapabilityFixture>) => Promise<void>> = {
+    applyCloseout: async ({ service, task, calls }) => {
+      await assert.rejects(service.applyCloseout(task.id), isCapabilityGateError);
+      assert.deepEqual(calls, [], "no shell, git mutation, or hflow apply");
+    },
+    merged: async ({ service, task, callbackToken }) => {
+      await assert.rejects(service.handleCallback(task.id, callbackToken, { event: "merged", prUrl }), isCapabilityGateError);
+    },
+    completed: async ({ service, task, callbackToken }) => {
+      await assert.rejects(service.handleCallback(task.id, callbackToken, { event: "completed" }), isCapabilityGateError);
+    },
+    readLiveStatus: async ({ service, task }) => {
+      const live = await service.readLiveStatus(task.id);
+      assert.equal(live.autoFinished, false);
+      assert.equal(live.status, "failed");
+    },
+    autoFallback: async ({ service, task, terminal, calls }) => {
+      terminal.screen = "已生成 hflow closeout --run run-a6e93d439264 计划 (status: plan_ready, plan_only: true)";
+      const live = await service.readLiveStatus(task.id, { allowAutoFallbackApply: true });
+      assert.equal(live.autoFinished, false);
+      assert.equal(live.status, "failed");
+      assert.ok(calls.every(({ args }) => !args.includes("--apply") && !args.includes("-lc")));
+    },
+    reconcileOpenPrTask: async ({ service, task, callbackToken, current }) => {
+      await service.handleCallback(task.id, callbackToken, { event: "pr_open", prUrl });
+      const result = await service.reconcileActiveDispatches();
+      assert.deepEqual(result.autoFinished, []);
+      assert.equal(current().status, "pr_open");
+    },
+  };
+  for (const [route, complete] of Object.entries(routes)) {
+    await t.test(route, async (subtest) => {
+      const fixture = makeCapabilityFixture(subtest, {
+        evaluator: null, missingRepo: true, verifyCommand: "npm test",
+        project: route === "merged" || route === "reconcileOpenPrTask" ? "unknown-workspace" : undefined,
+      });
+      await complete(fixture);
+      assertCapabilityBlocked(fixture, "能力评估门禁未通过：invalid");
+    });
+  }
 });
 
 test("defaultExecutorId persists in deliverySettings, updates scanExecutors immediately even on cache hit, and drives auto dispatch", async (t) => {
@@ -1330,4 +1928,107 @@ test("Intake keeps excess analyses in FIFO order and waits for queued jobs", asy
     await nextTurn();
   }
   assert.equal((await last)?.status, "done");
+});
+
+test("queue-only dispatch records admission before a separate drain starts the executor", async () => {
+  const { db, taskPlanning } = makeStore();
+  try {
+    const task = taskPlanning.createTask({ title: "Queue a Bot with free slots" });
+    let sent = 0;
+    const homeClient = {
+      bots: async () => [{ id: "queue_bot", name: "Queue Bot" }],
+      send: async () => {
+        sent += 1;
+        return { id: "queued-bot-task", status: "running" };
+      },
+    } as unknown as StageHomeClient;
+    const service = new HerdrDirectDispatchService({
+      taskPlanning, homeClient, whichFn: () => null, execFn: async () => ({ stdout: "", stderr: "" }),
+    });
+    const realDrain = service.drainDispatchQueue.bind(service);
+    let drainRequests = 0;
+    service.drainDispatchQueue = async () => {
+      drainRequests += 1;
+      return { launchedTaskIds: [], remainingQueued: 1 };
+    };
+
+    const receipt = await service.dispatchTask(task.id, { queueOnly: true, shouldAbort: () => false });
+    assert.equal(receipt.queued, true);
+    assert.equal(receipt.dispatch.status, "queued");
+    assert.equal(extractTaskPipelineMetadata(taskPlanning.getTask(task.id).metadata).directDispatch?.status, "queued");
+    assert.equal(drainRequests, 1);
+    assert.equal(sent, 0);
+
+    assert.deepEqual((await realDrain()).launchedTaskIds, [task.id]);
+    assert.equal(sent, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("queue-only cancellation during executor discovery leaves the task untouched", async () => {
+  const { db, taskPlanning } = makeStore();
+  try {
+    const task = taskPlanning.createTask({ title: "Stop feeder during executor discovery" });
+    const before = taskPlanning.getTask(task.id);
+    let resolveBots!: (bots: Array<{ id: string; name: string }>) => void;
+    const bots = new Promise<Array<{ id: string; name: string }>>((resolve) => { resolveBots = resolve; });
+    const homeClient = {
+      bots: () => bots,
+      send: async () => assert.fail("cancelled dispatch sent a Bot task"),
+    } as unknown as StageHomeClient;
+    const service = new HerdrDirectDispatchService({
+      taskPlanning, homeClient, whichFn: () => null, execFn: async () => ({ stdout: "", stderr: "" }),
+    });
+    let drainRequests = 0;
+    service.drainDispatchQueue = async () => {
+      drainRequests += 1;
+      return { launchedTaskIds: [], remainingQueued: 0 };
+    };
+    let stopped = false;
+    const pending = service.dispatchTask(task.id, { queueOnly: true, shouldAbort: () => stopped });
+    stopped = true;
+    resolveBots([{ id: "queue_bot", name: "Queue Bot" }]);
+
+    await assert.rejects(pending, (error: ApiError) => error.code === "dispatch_cancelled");
+    assert.deepEqual(taskPlanning.getTask(task.id), before);
+    assert.equal(drainRequests, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test("feeder concurrency counts a slot reserved during Bot startup", async () => {
+  const { db, taskPlanning } = makeStore();
+  try {
+    const task = taskPlanning.createTask({ title: "Block while starting a Bot" });
+    let started!: () => void;
+    let finish!: () => void;
+    const starting = new Promise<void>(resolve => { started = resolve; });
+    const release = new Promise<void>(resolve => { finish = resolve; });
+    const homeClient = {
+      bots: async () => [{ id: "queue_bot", name: "Queue Bot" }],
+      send: async () => {
+        started();
+        await release;
+        return { id: "starting-bot-task", status: "running" };
+      },
+    } as unknown as StageHomeClient;
+    const service = new HerdrDirectDispatchService({
+      taskPlanning, homeClient, whichFn: () => null, execFn: async () => ({ stdout: "", stderr: "" }),
+    });
+    const pipeline = new ExecutionPipelineService({ db, taskPlanning });
+    const pending = service.dispatchTask(task.id);
+    await starting;
+    try {
+      assert.equal(taskPlanning.getTask(task.id).status, "todo");
+      assert.equal(pipeline.getConcurrencySnapshot([], service.listLaunchReservations()).totalActive, 1);
+    } finally {
+      finish();
+      await pending;
+    }
+    assert.equal(pipeline.getConcurrencySnapshot([], service.listLaunchReservations()).totalActive, 1);
+  } finally {
+    db.close();
+  }
 });
