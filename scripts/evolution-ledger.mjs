@@ -981,19 +981,48 @@ function formatEntryHuman(entry) {
   return lines.join("\n");
 }
 
-function parsePathOption(value) {
-  if (!value) return [];
+function parsePathOption(value, flagName = "--path") {
+  if (value === undefined) return [];
   const raw = Array.isArray(value) ? value : [value];
-  return raw.filter((s) => typeof s === "string" && s.trim().length > 0);
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new Error(`${flagName} 不能为空白路径`);
+    }
+    out.push(item);
+  }
+  return out;
 }
 
-function parseListOption(value) {
-  if (!value) return [];
+function parseListOption(value, flagName = "--list") {
+  if (value === undefined) return [];
   const raw = Array.isArray(value) ? value : [value];
-  return raw
-    .flatMap((item) => String(item).split(","))
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new Error(`${flagName} 不能为空白值`);
+    }
+    for (const seg of item.split(",")) {
+      const trimmed = seg.trim();
+      if (!trimmed) throw new Error(`${flagName} 包含空项`);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function rejectBlankFlags(values, flagNames) {
+  for (const name of flagNames) {
+    const val = values[name];
+    if (val === undefined) continue;
+    if (Array.isArray(val)) {
+      if (val.some((item) => typeof item !== "string" || !item.trim())) {
+        throw new Error(`--${name} 不能为空白值`);
+      }
+    } else if (typeof val === "string" && !val.trim()) {
+      throw new Error(`--${name} 不能为空白值`);
+    }
+  }
 }
 
 export function runCli(argv, io = {}) {
@@ -1053,10 +1082,34 @@ export function runCli(argv, io = {}) {
           author: { type: "string" },
         },
       });
+      rejectBlankFlags(values, [
+        "file",
+        "json-input",
+        "id",
+        "target-kind",
+        "path",
+        "rule-key",
+        "cluster",
+        "problem",
+        "rationale",
+        "predicted",
+        "observed",
+        "failure-title",
+        "failure-trace",
+        "repro",
+        "exit-code",
+        "source-ref",
+        "model",
+        "provider",
+        "suite",
+        "verify",
+        "commit",
+        "supersedes",
+        "author",
+      ]);
       const ledgerFile = resolveCliLedgerFile(values.file);
       let rawInput;
       if (values["json-input"] !== undefined) {
-        if (!values["json-input"].trim()) throw new Error("--json-input 路径不能为空");
         const rawText =
           values["json-input"] === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(cwd, values["json-input"]), "utf8");
         rawInput = JSON.parse(rawText);
@@ -1073,7 +1126,7 @@ export function runCli(argv, io = {}) {
         let parsedExitCode = null;
         if (values["exit-code"] !== undefined) {
           const trimmedExit = values["exit-code"].trim();
-          if (!trimmedExit || !/^-?\d+$/.test(trimmedExit)) {
+          if (!/^-?\d+$/.test(trimmedExit)) {
             throw new Error("failureCase.exitCode 必须为整数");
           }
           parsedExitCode = Number(trimmedExit);
@@ -1081,7 +1134,7 @@ export function runCli(argv, io = {}) {
         rawInput = {
           ...(values.id !== undefined ? { id: values.id } : {}),
           targetKind: values["target-kind"],
-          targetPaths: parsePathOption(values.path),
+          targetPaths: parsePathOption(values.path, "--path"),
           ruleKey: values["rule-key"] ?? null,
           problemCluster: values.cluster,
           problemDescription: values.problem,
@@ -1102,7 +1155,7 @@ export function runCli(argv, io = {}) {
             verifyCommand: values.verify ?? null,
             commitSha: values.commit ?? null,
           },
-          supersedes: parseListOption(values.supersedes),
+          supersedes: parseListOption(values.supersedes, "--supersedes"),
           author: values.author ?? "agent",
         };
       }
@@ -1175,13 +1228,11 @@ export function runCli(argv, io = {}) {
         },
       });
       const id = positionals[0];
-      if (!id || positionals.length !== 1) {
+      if (!id || !id.trim() || positionals.length !== 1) {
         throw new Error("用法: outcome <id> --observed <实测变化> [--commit <sha>] [--status <status>]");
       }
+      rejectBlankFlags(values, ["file", "observed", "commit", "status"]);
       const observedOutcome = requiredText(values.observed, 2000, "observed");
-      if (values.commit !== undefined && !values.commit.trim()) {
-        throw new Error("commit 需为 7-40 位十六进制 SHA");
-      }
       const commitSha = optionalText(values.commit, 40, "commit");
       if (commitSha && !COMMIT_SHA_RE.test(commitSha)) throw new Error("commit 需为 7-40 位十六进制 SHA");
       if (values.status !== undefined && !ENTRY_STATUSES.includes(values.status)) {
@@ -1235,9 +1286,10 @@ export function runCli(argv, io = {}) {
         },
       });
       const id = positionals[0];
-      if (!id || positionals.length !== 1) {
+      if (!id || !id.trim() || positionals.length !== 1) {
         throw new Error("用法: validate <id> --model <model> --status <pass|fail|degraded> --observed <实测变化>");
       }
+      rejectBlankFlags(values, ["file", "model", "status", "observed", "verify"]);
       const model = requiredText(values.model, 120, "model");
       const vStatus = requiredText(values.status, 20, "status");
       if (!VALIDATION_STATUSES.includes(vStatus)) {
@@ -1298,6 +1350,17 @@ export function runCli(argv, io = {}) {
           "target-model": { type: "string" },
         },
       });
+      rejectBlankFlags(values, [
+        "file",
+        "path",
+        "rule-key",
+        "cluster",
+        "model",
+        "status",
+        "target-kind",
+        "q",
+        "target-model",
+      ]);
       const ledgerFile = resolveCliLedgerFile(values.file);
       if (values.status !== undefined && !ENTRY_STATUSES.includes(values.status)) {
         throw new Error(`无效的 --status 过滤值：${values.status}（支持：${ENTRY_STATUSES.join(", ")}）`);
@@ -1306,7 +1369,7 @@ export function runCli(argv, io = {}) {
         throw new Error(`无效的 --target-kind 过滤值：${values["target-kind"]}（支持：${TARGET_KINDS.join(", ")}）`);
       }
       const all = loadLedgerFile(ledgerFile);
-      const filterPath = values.path?.trim() ? normalizeHarnessPath(values.path) : null;
+      const filterPath = values.path !== undefined ? normalizeHarnessPath(values.path) : null;
       const filterRule = values["rule-key"]?.trim() ? normalizeKey(values["rule-key"]) : null;
       const filterCluster = values.cluster?.trim() ? normalizeKey(values.cluster) : null;
       const filterModel = values.model?.trim() ? normalizeModelKey(values.model) : null;
@@ -1366,7 +1429,8 @@ export function runCli(argv, io = {}) {
         },
       });
       const id = positionals[0];
-      if (!id || positionals.length !== 1) throw new Error("用法: show <id>");
+      if (!id || !id.trim() || positionals.length !== 1) throw new Error("用法: show <id>");
+      rejectBlankFlags(values, ["file"]);
       const ledgerFile = resolveCliLedgerFile(values.file);
       const all = loadLedgerFile(ledgerFile);
       const byId = new Map(all.map((item) => [item.id, item]));
@@ -1398,6 +1462,7 @@ export function runCli(argv, io = {}) {
           "fail-on-medium": { type: "boolean", default: false },
         },
       });
+      rejectBlankFlags(values, ["file", "target-model", "path"]);
       const ledgerFile = resolveCliLedgerFile(values.file);
       const all = loadLedgerFile(ledgerFile);
       const conflicts = analyzeConflicts(all, { targetModel: values["target-model"], path: values.path });
@@ -1471,19 +1536,11 @@ export function runCli(argv, io = {}) {
           ledgerInRepo: Boolean(fallbackRel) && !fallbackRel.startsWith("..") && !isAbsolute(fallbackRel),
         };
       };
-      if (values.file !== undefined && !values.file.trim()) {
-        throw new Error("--file 路径不能为空");
-      }
+      rejectBlankFlags(values, ["file", "base", "paths", "path"]);
       const { ledgerFile, ledgerRelPath, ledgerInRepo } = resolveRepoRelativePath(repoRoot, cwd, values.file);
       const hasBaseFlag = values.base !== undefined;
-      if (hasBaseFlag && !values.base.trim()) {
-        throw new Error("无效的 --base Git 提交引用：不能为空");
-      }
       const hasExplicitPathsFlag = values.paths !== undefined || (values.path !== undefined && values.path.length > 0);
-      if (values.path?.some((p) => !p.trim())) {
-        throw new Error("--path 不能为空");
-      }
-      const explicitPaths = [...parseListOption(values.paths), ...parsePathOption(values.path)];
+      const explicitPaths = [...parseListOption(values.paths, "--paths"), ...parsePathOption(values.path, "--path")];
       if (hasExplicitPathsFlag && explicitPaths.length === 0) {
         throw new Error("--paths/--path 至少需要提供一个非空路径");
       }

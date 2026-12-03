@@ -504,9 +504,15 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   assert.equal(invoke(["check-diff", "--base", "", "--strict"], dir).code, 1);
   assert.equal(invoke(["check-diff", "--base", "   ", "--strict"], dir).code, 1);
   assert.equal(invoke(["check-diff", "--paths", "", "--strict"], dir).code, 1);
+  assert.equal(invoke(["check-diff", "--paths", "scripts/runner.mjs,,", "--strict"], dir).code, 1);
   assert.equal(invoke(["check-diff", "--path", "  ", "--strict"], dir).code, 1);
   assert.equal(invoke(["check-diff", "--file", "", "--staged", "--strict"], dir).code, 1);
   assert.equal(invoke(["query", "--status", ""], dir).code, 1);
+  assert.equal(invoke(["query", "--path", "  "], dir).code, 1);
+  assert.equal(invoke(["query", "--target-model", ""], dir).code, 1);
+  assert.equal(invoke(["conflicts", "--target-model", "  "], dir).code, 1);
+  assert.equal(invoke(["conflicts", "--path", ""], dir).code, 1);
+  assert.equal(invoke(["show", "   "], dir).code, 1);
   assert.equal(invoke(["show", "evl_runner_2", "unexpected_extra"], dir).code, 1);
 
   // Persisted JSONL line without id is rejected instead of minting a random ID per read
