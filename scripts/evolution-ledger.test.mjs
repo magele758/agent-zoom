@@ -500,6 +500,15 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   assert.equal(badKeyQuery.code, 1);
   assert.match(badKeyQuery.stderr, /未定义字段/);
 
+  // Empty/invalid CLI flags must be rejected explicitly instead of silently falling back to defaults
+  assert.equal(invoke(["check-diff", "--base", "", "--strict"], dir).code, 1);
+  assert.equal(invoke(["check-diff", "--base", "   ", "--strict"], dir).code, 1);
+  assert.equal(invoke(["check-diff", "--paths", "", "--strict"], dir).code, 1);
+  assert.equal(invoke(["check-diff", "--path", "  ", "--strict"], dir).code, 1);
+  assert.equal(invoke(["check-diff", "--file", "", "--staged", "--strict"], dir).code, 1);
+  assert.equal(invoke(["query", "--status", ""], dir).code, 1);
+  assert.equal(invoke(["show", "evl_runner_2", "unexpected_extra"], dir).code, 1);
+
   // Persisted JSONL line without id is rejected instead of minting a random ID per read
   const { id: _omittedId, ...withoutId } = lines[0];
   writeFileSync(ledgerPath, JSON.stringify(withoutId) + "\n", "utf8");

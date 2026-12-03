@@ -1013,6 +1013,13 @@ export function runCli(argv, io = {}) {
     return exitCode;
   };
 
+  const resolveCliLedgerFile = (rawFile) => {
+    if (rawFile !== undefined && !rawFile.trim()) {
+      throw new Error("--file 路径不能为空");
+    }
+    return resolve(cwd, rawFile ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+  };
+
   try {
     if (command === "record") {
       const { values } = parseArgs({
@@ -1046,23 +1053,33 @@ export function runCli(argv, io = {}) {
           author: { type: "string" },
         },
       });
-      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      const ledgerFile = resolveCliLedgerFile(values.file);
       let rawInput;
-      if (values["json-input"]) {
+      if (values["json-input"] !== undefined) {
+        if (!values["json-input"].trim()) throw new Error("--json-input 路径不能为空");
         const rawText =
           values["json-input"] === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(cwd, values["json-input"]), "utf8");
         rawInput = JSON.parse(rawText);
+        if (
+          rawInput &&
+          typeof rawInput === "object" &&
+          !Array.isArray(rawInput) &&
+          rawInput.keepSupersededActive !== undefined &&
+          typeof rawInput.keepSupersededActive !== "boolean"
+        ) {
+          throw new Error("keepSupersededActive 必须为布尔值");
+        }
       } else {
         let parsedExitCode = null;
         if (values["exit-code"] !== undefined) {
           const trimmedExit = values["exit-code"].trim();
-          if (trimmedExit !== "") {
-            if (!/^-?\d+$/.test(trimmedExit)) throw new Error("failureCase.exitCode 必须为整数");
-            parsedExitCode = Number(trimmedExit);
+          if (!trimmedExit || !/^-?\d+$/.test(trimmedExit)) {
+            throw new Error("failureCase.exitCode 必须为整数");
           }
+          parsedExitCode = Number(trimmedExit);
         }
         rawInput = {
-          ...(values.id ? { id: values.id } : {}),
+          ...(values.id !== undefined ? { id: values.id } : {}),
           targetKind: values["target-kind"],
           targetPaths: parsePathOption(values.path),
           ruleKey: values["rule-key"] ?? null,
@@ -1158,14 +1175,19 @@ export function runCli(argv, io = {}) {
         },
       });
       const id = positionals[0];
-      if (!id) throw new Error("用法: outcome <id> --observed <实测变化> [--commit <sha>] [--status <status>]");
+      if (!id || positionals.length !== 1) {
+        throw new Error("用法: outcome <id> --observed <实测变化> [--commit <sha>] [--status <status>]");
+      }
       const observedOutcome = requiredText(values.observed, 2000, "observed");
+      if (values.commit !== undefined && !values.commit.trim()) {
+        throw new Error("commit 需为 7-40 位十六进制 SHA");
+      }
       const commitSha = optionalText(values.commit, 40, "commit");
       if (commitSha && !COMMIT_SHA_RE.test(commitSha)) throw new Error("commit 需为 7-40 位十六进制 SHA");
-      if (values.status && !ENTRY_STATUSES.includes(values.status)) {
+      if (values.status !== undefined && !ENTRY_STATUSES.includes(values.status)) {
         throw new Error(`status 仅支持：${ENTRY_STATUSES.join(", ")}`);
       }
-      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      const ledgerFile = resolveCliLedgerFile(values.file);
       const next = withLedgerFileLock(ledgerFile, () => {
         const entries = loadLedgerFile(ledgerFile);
         const idx = entries.findIndex((item) => item.id === id);
@@ -1213,7 +1235,9 @@ export function runCli(argv, io = {}) {
         },
       });
       const id = positionals[0];
-      if (!id) throw new Error("用法: validate <id> --model <model> --status <pass|fail|degraded> --observed <实测变化>");
+      if (!id || positionals.length !== 1) {
+        throw new Error("用法: validate <id> --model <model> --status <pass|fail|degraded> --observed <实测变化>");
+      }
       const model = requiredText(values.model, 120, "model");
       const vStatus = requiredText(values.status, 20, "status");
       if (!VALIDATION_STATUSES.includes(vStatus)) {
@@ -1221,7 +1245,7 @@ export function runCli(argv, io = {}) {
       }
       const observedOutcome = requiredText(values.observed, 2000, "observed");
       const verifyCommand = optionalText(values.verify, 500, "verify");
-      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      const ledgerFile = resolveCliLedgerFile(values.file);
       const { next, record } = withLedgerFileLock(ledgerFile, () => {
         const entries = loadLedgerFile(ledgerFile);
         const idx = entries.findIndex((item) => item.id === id);
@@ -1274,11 +1298,11 @@ export function runCli(argv, io = {}) {
           "target-model": { type: "string" },
         },
       });
-      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
-      if (values.status && !ENTRY_STATUSES.includes(values.status)) {
+      const ledgerFile = resolveCliLedgerFile(values.file);
+      if (values.status !== undefined && !ENTRY_STATUSES.includes(values.status)) {
         throw new Error(`无效的 --status 过滤值：${values.status}（支持：${ENTRY_STATUSES.join(", ")}）`);
       }
-      if (values["target-kind"] && !TARGET_KINDS.includes(values["target-kind"])) {
+      if (values["target-kind"] !== undefined && !TARGET_KINDS.includes(values["target-kind"])) {
         throw new Error(`无效的 --target-kind 过滤值：${values["target-kind"]}（支持：${TARGET_KINDS.join(", ")}）`);
       }
       const all = loadLedgerFile(ledgerFile);
@@ -1342,14 +1366,8 @@ export function runCli(argv, io = {}) {
         },
       });
       const id = positionals[0];
-      if (!id) throw new Error("用法: show <id>");
-      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
-      if (values.status && !ENTRY_STATUSES.includes(values.status)) {
-        throw new Error(`无效的 --status 过滤值：${values.status}（支持：${ENTRY_STATUSES.join(", ")}）`);
-      }
-      if (values["target-kind"] && !TARGET_KINDS.includes(values["target-kind"])) {
-        throw new Error(`无效的 --target-kind 过滤值：${values["target-kind"]}（支持：${TARGET_KINDS.join(", ")}）`);
-      }
+      if (!id || positionals.length !== 1) throw new Error("用法: show <id>");
+      const ledgerFile = resolveCliLedgerFile(values.file);
       const all = loadLedgerFile(ledgerFile);
       const byId = new Map(all.map((item) => [item.id, item]));
       const entry = byId.get(id);
@@ -1380,13 +1398,7 @@ export function runCli(argv, io = {}) {
           "fail-on-medium": { type: "boolean", default: false },
         },
       });
-      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
-      if (values.status && !ENTRY_STATUSES.includes(values.status)) {
-        throw new Error(`无效的 --status 过滤值：${values.status}（支持：${ENTRY_STATUSES.join(", ")}）`);
-      }
-      if (values["target-kind"] && !TARGET_KINDS.includes(values["target-kind"])) {
-        throw new Error(`无效的 --target-kind 过滤值：${values["target-kind"]}（支持：${TARGET_KINDS.join(", ")}）`);
-      }
+      const ledgerFile = resolveCliLedgerFile(values.file);
       const all = loadLedgerFile(ledgerFile);
       const conflicts = analyzeConflicts(all, { targetModel: values["target-model"], path: values.path });
       const highCount = conflicts.filter((c) => c.severity === "high").length;
@@ -1459,9 +1471,23 @@ export function runCli(argv, io = {}) {
           ledgerInRepo: Boolean(fallbackRel) && !fallbackRel.startsWith("..") && !isAbsolute(fallbackRel),
         };
       };
+      if (values.file !== undefined && !values.file.trim()) {
+        throw new Error("--file 路径不能为空");
+      }
       const { ledgerFile, ledgerRelPath, ledgerInRepo } = resolveRepoRelativePath(repoRoot, cwd, values.file);
+      const hasBaseFlag = values.base !== undefined;
+      if (hasBaseFlag && !values.base.trim()) {
+        throw new Error("无效的 --base Git 提交引用：不能为空");
+      }
+      const hasExplicitPathsFlag = values.paths !== undefined || (values.path !== undefined && values.path.length > 0);
+      if (values.path?.some((p) => !p.trim())) {
+        throw new Error("--path 不能为空");
+      }
       const explicitPaths = [...parseListOption(values.paths), ...parsePathOption(values.path)];
-      const modeCount = Number(Boolean(values.staged)) + Number(Boolean(values.base)) + Number(explicitPaths.length > 0);
+      if (hasExplicitPathsFlag && explicitPaths.length === 0) {
+        throw new Error("--paths/--path 至少需要提供一个非空路径");
+      }
+      const modeCount = Number(Boolean(values.staged)) + Number(hasBaseFlag) + Number(hasExplicitPathsFlag);
       if (modeCount > 1) throw new Error("--staged、--base、--paths/--path 不能同时混用");
 
       const mergeCoverageResults = (a, b) => {
@@ -1512,18 +1538,19 @@ export function runCli(argv, io = {}) {
           requiredEntryIds,
           includeTests: values["include-tests"],
         });
-      } else if (values.base || explicitPaths.length === 0) {
-        if (values.base && values.base.startsWith("-")) {
-          throw new Error(`无效的 --base Git 引用：${values.base}`);
+      } else if (hasBaseFlag || !hasExplicitPathsFlag) {
+        const trimmedBase = hasBaseFlag ? values.base.trim() : null;
+        if (trimmedBase && trimmedBase.startsWith("-")) {
+          throw new Error(`无效的 --base Git 引用：${trimmedBase}`);
         }
-        const baseRef = values.base
-          ? resolveMergeBase(repoRoot, values.base)
+        const baseRef = trimmedBase
+          ? resolveMergeBase(repoRoot, trimmedBase)
           : hasGitHead(repoRoot)
             ? "HEAD"
             : null;
         if (!ledgerInRepo && !values["allow-existing"]) {
           throw new Error(
-            values.base
+            hasBaseFlag
               ? "使用 --base 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）"
               : "默认按 HEAD 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）",
           );
