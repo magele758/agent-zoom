@@ -14,6 +14,7 @@ import {
   analyzeEvolutionConflicts,
   checkGovernedDiffCoverage,
   isGovernedHarnessPath,
+  isValidIsoTimestamp,
   loadLedgerFile,
   normalizeHarnessPath,
   parseLedgerJsonl,
@@ -419,6 +420,84 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
   const translated = translateSqliteToPgStatements(EVOLUTION_LEDGER_DDL);
   assert.equal(translated.length, 4);
   assert.ok(translated.every((stmt) => stmt.kind === "sql" && stmt.sql.trim().length > 0));
+
+  // Same-timestamp divergent content triggers 409 evolution_sync_conflict instead of clobbering
+  const conflictDisk = loadLedgerFile(ledgerFile);
+  conflictDisk[0].observedOutcome = "相同时间戳但不同内容";
+  saveLedgerFile(ledgerFile, conflictDisk);
+  assert.throws(() => store.syncFile({ direction: "both" }), fails(409, "evolution_sync_conflict"));
+});
+
+test("strict ISO timestamps, backdated revalidations, non-live supersession, and active-only diff coverage", (t) => {
+  assert.equal(isValidIsoTimestamp("2026-12-03T04:00:00.000Z"), true);
+  assert.equal(isValidIsoTimestamp("2026-12-03T12:00:00+08:00"), true);
+  assert.equal(isValidIsoTimestamp("1"), false);
+  assert.equal(isValidIsoTimestamp("2026"), false);
+  assert.equal(isValidIsoTimestamp("2026-02-30T00:00:00Z"), false);
+  assert.equal(isValidIsoTimestamp("2026-12-03 04:00:00"), false);
+
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const store = new EvolutionLedgerStore(db, { now: () => "2026-12-03T06:00:00.000Z" });
+
+  // Reject loose non-ISO timestamps
+  assert.throws(
+    () => store.record(sampleInput({ id: "evl_bad_ts", createdAt: "1" })),
+    fails(400, "evolution_ledger_input"),
+  );
+
+  const { entry: live } = store.record(sampleInput({ id: "evl_live_1" }));
+
+  // Recording a reverted historical entry referencing supersedes must NOT mark live entry superseded
+  store.record(
+    sampleInput({
+      id: "evl_reverted_2",
+      status: "reverted",
+      supersedes: [live.id],
+    }),
+  );
+  assert.equal(store.get(live.id).entry.status, "active");
+
+  // Backdated fail validation after a newer pass does NOT flip status to needs_revalidation
+  store.recordModelValidation(live.id, {
+    model: "gemini-4-neon",
+    status: "pass",
+    observedOutcome: "newer pass",
+    verifiedAt: "2026-12-03T06:00:00.000Z",
+  });
+  const afterBackdatedFail = store.recordModelValidation(live.id, {
+    model: "gemini-4-neon",
+    status: "fail",
+    observedOutcome: "older historical fail",
+    verifiedAt: "2026-12-03T04:00:00.000Z",
+  });
+  assert.equal(afterBackdatedFail.status, "active");
+
+  // Newer fail flips to needs_revalidation, which cannot satisfy checkGovernedDiffCoverage
+  const failed = store.recordModelValidation(live.id, {
+    model: "gpt-6.2",
+    status: "fail",
+    observedOutcome: "degraded on gpt-6.2",
+    verifiedAt: "2026-12-03T07:00:00.000Z",
+  });
+  assert.equal(failed.status, "needs_revalidation");
+  assert.equal(checkGovernedDiffCoverage(["hooks/stop.mjs"], [failed]).ok, false);
+  // Needs-revalidation also reports drift when checking original evalContext.model without an explicit pass
+  assert.equal(
+    analyzeEvolutionConflicts([failed], { targetModel: "claude-opus-5-5" }).some((c) => c.kind === "cross_model_drift"),
+    true,
+  );
+
+  // Revalidating an inactive (reverted) entry is rejected with 409
+  assert.throws(
+    () =>
+      store.recordModelValidation("evl_reverted_2", {
+        model: "gemini-4-neon",
+        status: "pass",
+        observedOutcome: "should fail on reverted entry",
+      }),
+    fails(409, "evolution_validation_inactive"),
+  );
 });
 
 test("repository seeded docs/harness/evolution-ledger.jsonl is valid and free of high-severity conflicts", () => {

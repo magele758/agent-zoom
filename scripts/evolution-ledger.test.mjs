@@ -265,4 +265,13 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   const secondEditPass = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
   assert.equal(secondEditPass.code, 0, secondEditPass.stderr);
   assert.deepEqual(JSON.parse(secondEditPass.stdout).coveredBy, { "scripts/runner.mjs": ["evl_runner_2"] });
+
+  // Staged UTF-8 / space filename is parsed accurately via git -z without quotepath corruption
+  execFileSync("git", ["commit", "-q", "-m", "v2 runner"], { cwd: dir });
+  const utf8Path = "scripts/测试 runner.mjs";
+  writeFileSync(join(dir, utf8Path), "console.log('utf8');\n", "utf8");
+  execFileSync("git", ["add", utf8Path], { cwd: dir });
+  const utf8Missing = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(utf8Missing.code, 2);
+  assert.deepEqual(JSON.parse(utf8Missing.stdout).uncoveredPaths, [utf8Path]);
 });

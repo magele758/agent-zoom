@@ -27,6 +27,27 @@ const ENTRY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,79}$/;
 const RULE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,119}$/;
 const CLUSTER_RE = /^[a-zA-Z0-9\u4e00-\u9fff][a-zA-Z0-9\u4e00-\u9fff._:/ -]{1,119}$/;
 const COMMIT_SHA_RE = /^[a-f0-9]{7,40}$/i;
+const ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+export function isValidIsoTimestamp(raw) {
+  const m = ISO_8601_RE.exec(raw);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const maxDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day < 1 || day > maxDay) return false;
+  if (m[8]) {
+    const tzHour = Number(m[9]);
+    const tzMin = Number(m[10]);
+    if (tzHour > 23 || tzMin > 59) return false;
+  }
+  return Number.isFinite(Date.parse(raw));
+}
 
 export const USAGE = `opc-os Skill / Harness 演化原因账本（Google SIM 四元组 CLI）
 
@@ -150,13 +171,13 @@ function requiredText(value, max, label) {
 
 function optionalIsoTimestamp(value, label) {
   const out = optionalText(value, 64, label);
-  if (out && !Number.isFinite(Date.parse(out))) throw new Error(`${label} 需为合法 ISO-8601 时间戳`);
+  if (out && !isValidIsoTimestamp(out)) throw new Error(`${label} 需为严格 ISO-8601 时间戳（含时区）`);
   return out;
 }
 
 function requiredIsoTimestamp(value, label) {
   const out = requiredText(value, 64, label);
-  if (!Number.isFinite(Date.parse(out))) throw new Error(`${label} 需为合法 ISO-8601 时间戳`);
+  if (!isValidIsoTimestamp(out)) throw new Error(`${label} 需为严格 ISO-8601 时间戳（含时区）`);
   return out;
 }
 
@@ -432,31 +453,22 @@ export function analyzeConflicts(entries, options = {}) {
   const reportedPairs = new Set();
   for (const group of byRuleKey.values()) {
     if (group.length < 2) continue;
-    const unlinked = [];
     for (let i = 0; i < group.length; i += 1) {
       for (let j = i + 1; j < group.length; j += 1) {
-        const left = group[i];
-        const right = group[j];
-        if (!hasSupersedesLink(closure, left.id, right.id)) {
-          if (!unlinked.includes(left)) unlinked.push(left);
-          if (!unlinked.includes(right)) unlinked.push(right);
-          reportedPairs.add([left.id, right.id].sort().join("::"));
-        }
+        reportedPairs.add([group[i].id, group[j].id].sort().join("::"));
       }
     }
-    if (unlinked.length >= 2) {
-      findings.push({
-        kind: "rule_key_conflict",
-        severity: "high",
-        entryIds: unlinked.map((e) => e.id),
-        paths: [...new Set(unlinked.flatMap((e) => e.targetPaths))],
-        ruleKey: unlinked[0].ruleKey,
-        problemCluster: unlinked[0].problemCluster,
-        targetModel: null,
-        message: `规则 ${unlinked[0].ruleKey} 存在 ${unlinked.length} 条并行 active 且未建立 supersedes 关系的条目：${unlinked.map((e) => e.id).join(", ")}`,
-        recommendation: "核对这些规则是否存在互相覆盖或矛盾，并用新条目 supersedes 旧条目。",
-      });
-    }
+    findings.push({
+      kind: "rule_key_conflict",
+      severity: "high",
+      entryIds: group.map((e) => e.id),
+      paths: [...new Set(group.flatMap((e) => e.targetPaths))],
+      ruleKey: group[0].ruleKey,
+      problemCluster: group[0].problemCluster,
+      targetModel: null,
+      message: `规则 ${group[0].ruleKey} 存在 ${group.length} 条同时生效的条目：${group.map((e) => e.id).join(", ")}`,
+      recommendation: "核对这些规则是否存在互相覆盖或矛盾，确保被替代条目状态已转为 superseded/reverted。",
+    });
   }
 
   for (let i = 0; i < activeEntries.length; i += 1) {
@@ -521,7 +533,7 @@ export function analyzeConflicts(entries, options = {}) {
             recommendation: `基于原故障用例「${entry.failureCase.title}」在 ${targetModel} 上复现并演化替代规则。`,
           });
         }
-      } else if (normalizeModelKey(entry.evalContext.model) !== targetModelKey) {
+      } else if (normalizeModelKey(entry.evalContext.model) !== targetModelKey || entry.status === "needs_revalidation") {
         findings.push({
           kind: "cross_model_drift",
           severity: "high",
@@ -530,7 +542,10 @@ export function analyzeConflicts(entries, options = {}) {
           ruleKey: entry.ruleKey,
           problemCluster: entry.problemCluster,
           targetModel,
-          message: `条目 ${entry.id}（${entry.problemCluster}）仅在模型 ${entry.evalContext.model} 上验证过，尚未在目标模型 ${targetModel} 上复验。`,
+          message:
+            entry.status === "needs_revalidation"
+              ? `条目 ${entry.id}（${entry.problemCluster}）处于 needs_revalidation 状态，尚未在目标模型 ${targetModel} 上通过复验。`
+              : `条目 ${entry.id}（${entry.problemCluster}）仅在模型 ${entry.evalContext.model} 上验证过，尚未在目标模型 ${targetModel} 上复验。`,
           recommendation: `切到 ${targetModel} 后，重跑故障用例「${entry.failureCase.title}」并用 validate 子命令登记复验。`,
         });
       }
@@ -566,7 +581,7 @@ export function checkDiffCoverage(changedPaths, entries, options = {}) {
 
   const requiredSet = options.requiredEntryIds ? new Set(options.requiredEntryIds) : null;
   const eligible = entries.filter((entry) => {
-    if (entry.status !== "active" && entry.status !== "needs_revalidation") return false;
+    if (entry.status !== "active") return false;
     if (requiredSet) return requiredSet.has(entry.id);
     return true;
   });
@@ -597,7 +612,7 @@ export function checkDiffCoverage(changedPaths, entries, options = {}) {
   };
 }
 
-function sameCorePayload(a, b) {
+function sameCorePayload(a, b, explicitVerifiedAt = false) {
   const sorted = (arr) => JSON.stringify([...arr].sort());
   return (
     a.targetKind === b.targetKind &&
@@ -614,8 +629,10 @@ function sameCorePayload(a, b) {
     (a.evalContext.benchmarkOrSuite ?? null) === (b.evalContext.benchmarkOrSuite ?? null) &&
     (a.evalContext.verifyCommand ?? null) === (b.evalContext.verifyCommand ?? null) &&
     (a.evalContext.commitSha ?? null) === (b.evalContext.commitSha ?? null) &&
+    (!explicitVerifiedAt || (a.evalContext.verifiedAt ?? null) === (b.evalContext.verifiedAt ?? null)) &&
     a.status === b.status &&
     a.author === b.author &&
+    JSON.stringify(a.modelValidations) === JSON.stringify(b.modelValidations) &&
     sorted(a.supersedes) === sorted(b.supersedes)
   );
 }
@@ -629,6 +646,26 @@ function detectRepoRoot(cwd = process.cwd()) {
     }).trim();
   } catch {
     return resolve(cwd);
+  }
+}
+
+function readGitNullDelimited(repoRoot, gitArgs) {
+  const out = execFileSync("git", ["-c", "core.quotepath=false", ...gitArgs], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  return out.split("\0").map((s) => s.trim()).filter(Boolean);
+}
+
+function hasGitHead(repoRoot) {
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
+      cwd: repoRoot,
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -766,12 +803,13 @@ export function runCli(argv, io = {}) {
         };
       }
 
+      const explicitVerifiedAt = Boolean(rawInput?.evalContext?.verifiedAt);
       const entry = validateEntry(rawInput);
       const entries = loadLedgerFile(ledgerFile);
       const byId = new Map(entries.map((item) => [item.id, item]));
       const existing = byId.get(entry.id);
       if (existing) {
-        if (sameCorePayload(existing, entry)) {
+        if (sameCorePayload(existing, entry, explicitVerifiedAt)) {
           return emit(
             { entry: existing, created: false, filePath: ledgerFile },
             `已存在相同演化条目（幂等跳过）：${existing.id}`,
@@ -792,8 +830,14 @@ export function runCli(argv, io = {}) {
 
       const now = entry.updatedAt;
       const keepActive = Boolean(values["keep-superseded-active"] || rawInput.keepSupersededActive);
+      const isLiveEntry = entry.status === "active" || entry.status === "needs_revalidation";
       const updated = entries.map((item) => {
-        if (!keepActive && entry.supersedes.includes(item.id) && (item.status === "active" || item.status === "needs_revalidation")) {
+        if (
+          !keepActive &&
+          isLiveEntry &&
+          entry.supersedes.includes(item.id) &&
+          (item.status === "active" || item.status === "needs_revalidation")
+        ) {
           return { ...item, status: "superseded", updatedAt: now };
         }
         return item;
@@ -884,17 +928,13 @@ export function runCli(argv, io = {}) {
 
       const now = new Date().toISOString();
       const current = entries[idx];
+      if (current.status !== "active" && current.status !== "needs_revalidation") {
+        throw new Error(`条目 ${id} 当前状态为 ${current.status}，无法直接追加跨模型复验`);
+      }
       const record = { model, status: vStatus, observedOutcome, verifyCommand, verifiedAt: now };
       const nextValidations = [...current.modelValidations, record];
-      let nextStatus = current.status;
-      if ((vStatus === "fail" || vStatus === "degraded") && current.status === "active") {
-        nextStatus = "needs_revalidation";
-      } else if (vStatus === "pass" && current.status === "needs_revalidation") {
-        const latestMap = latestValidationByModel({ ...current, modelValidations: nextValidations });
-        if (![...latestMap.values()].some((v) => v.status !== "pass")) {
-          nextStatus = "active";
-        }
-      }
+      const latestMap = latestValidationByModel({ ...current, modelValidations: nextValidations });
+      const nextStatus = [...latestMap.values()].some((v) => v.status !== "pass") ? "needs_revalidation" : "active";
       const next = { ...current, modelValidations: nextValidations, status: nextStatus, updatedAt: now };
       entries[idx] = next;
       saveLedgerFile(ledgerFile, entries);
@@ -1084,11 +1124,10 @@ export function runCli(argv, io = {}) {
       const ledgerInRepo = !ledgerRelPath.startsWith("..") && !isAbsolute(ledgerRelPath);
 
       if (values.staged) {
-        const diffOut = execFileSync("git", ["diff", "--cached", "--name-only", "--diff-filter=ACMR"], {
-          cwd: repoRoot,
-          encoding: "utf8",
-        });
-        changedPaths = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (!ledgerInRepo && !values["allow-existing"]) {
+          throw new Error("使用 --staged 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
+        }
+        changedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"]);
         if (ledgerInRepo) {
           const stagedLedgerText = readGitBlob(repoRoot, `:0:${ledgerRelPath}`);
           entries = stagedLedgerText ? parseLedgerJsonl(stagedLedgerText) : [];
@@ -1099,39 +1138,26 @@ export function runCli(argv, io = {}) {
           requiredEntryIds = diffAddedOrUpdatedEntryIds(headEntries, entries);
         }
       } else if (values.base) {
-        const diffOut = execFileSync("git", ["diff", "--name-only", "--diff-filter=ACMR", values.base], {
-          cwd: repoRoot,
-          encoding: "utf8",
-        });
-        const untrackedOut = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], {
-          cwd: repoRoot,
-          encoding: "utf8",
-        });
-        changedPaths = [
-          ...diffOut.split(/\r?\n/),
-          ...untrackedOut.split(/\r?\n/),
-        ]
-          .map((s) => s.trim())
-          .filter(Boolean);
+        if (!ledgerInRepo && !values["allow-existing"]) {
+          throw new Error("使用 --base 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
+        }
+        const diffPaths = readGitNullDelimited(repoRoot, ["diff", "--name-only", "-z", "--diff-filter=ACMR", values.base]);
+        const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
+        changedPaths = [...diffPaths, ...untrackedPaths];
         if (!values["allow-existing"]) {
           const baseLedgerText = ledgerInRepo ? readGitBlob(repoRoot, `${values.base}:${ledgerRelPath}`) : "";
           const baseEntries = baseLedgerText ? parseLedgerJsonl(baseLedgerText) : [];
           requiredEntryIds = diffAddedOrUpdatedEntryIds(baseEntries, entries);
         }
       } else if (explicitPaths.length === 0) {
-        const diffOut = execFileSync("git", ["diff", "--name-only", "--diff-filter=ACMR", "HEAD"], {
-          cwd: repoRoot,
-          encoding: "utf8",
-        });
-        const untrackedOut = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], {
-          cwd: repoRoot,
-          encoding: "utf8",
-        });
-        changedPaths = [...diffOut.split(/\r?\n/), ...untrackedOut.split(/\r?\n/)]
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const hasHead = hasGitHead(repoRoot);
+        const diffPaths = hasHead
+          ? readGitNullDelimited(repoRoot, ["diff", "--name-only", "-z", "--diff-filter=ACMR", "HEAD"])
+          : readGitNullDelimited(repoRoot, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"]);
+        const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
+        changedPaths = [...diffPaths, ...untrackedPaths];
         if (!values["allow-existing"]) {
-          const headLedgerText = ledgerInRepo ? readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`) : "";
+          const headLedgerText = hasHead && ledgerInRepo ? readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`) : "";
           const headEntries = headLedgerText ? parseLedgerJsonl(headLedgerText) : [];
           requiredEntryIds = diffAddedOrUpdatedEntryIds(headEntries, entries);
         }

@@ -30,6 +30,27 @@ const ENTRY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,79}$/;
 const RULE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,119}$/;
 const CLUSTER_RE = /^[a-zA-Z0-9\u4e00-\u9fff][a-zA-Z0-9\u4e00-\u9fff._:/ -]{1,119}$/;
 const COMMIT_SHA_RE = /^[a-f0-9]{7,40}$/i;
+const ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+export function isValidIsoTimestamp(raw: string): boolean {
+  const m = ISO_8601_RE.exec(raw);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const maxDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day < 1 || day > maxDay) return false;
+  if (m[8]) {
+    const tzHour = Number(m[9]);
+    const tzMin = Number(m[10]);
+    if (tzHour > 23 || tzMin > 59) return false;
+  }
+  return Number.isFinite(Date.parse(raw));
+}
 
 const nullableShort = (max: number) =>
   z
@@ -46,7 +67,7 @@ const isoTimestamp = (label: string) =>
     .trim()
     .min(1, `${label} 不能为空`)
     .max(64)
-    .refine((v) => Number.isFinite(Date.parse(v)), `${label} 需为合法 ISO-8601 时间戳`);
+    .refine((v) => isValidIsoTimestamp(v), `${label} 需为严格 ISO-8601 时间戳（含时区）`);
 
 const nullableIsoTimestamp = (label: string) =>
   z
@@ -54,7 +75,7 @@ const nullableIsoTimestamp = (label: string) =>
     .trim()
     .max(64)
     .transform((v) => (v.length > 0 ? v : null))
-    .refine((v) => v === null || Number.isFinite(Date.parse(v)), `${label} 需为合法 ISO-8601 时间戳`)
+    .refine((v) => v === null || isValidIsoTimestamp(v), `${label} 需为严格 ISO-8601 时间戳（含时区）`)
     .nullable()
     .optional();
 
@@ -133,7 +154,7 @@ const targetPathSchema = z
     }
   });
 
-const recordEntrySchema = z.strictObject({
+const baseEntrySchemaFields = {
   id: z.string().trim().regex(ENTRY_ID_RE, "条目 ID 需为 2-80 位字母数字及 ._-").optional(),
   targetKind: z.enum(EVOLUTION_TARGET_KINDS),
   targetPaths: z
@@ -160,11 +181,15 @@ const recordEntrySchema = z.strictObject({
     .max(20)
     .optional()
     .transform((items) => (items ? [...new Set(items)] : [])),
-  keepSupersededActive: z.boolean().optional(),
   modelValidations: z.array(storedModelValidationSchema).max(50).optional(),
   author: z.string().trim().min(1).max(120).optional(),
   createdAt: nullableIsoTimestamp("createdAt"),
   updatedAt: nullableIsoTimestamp("updatedAt"),
+};
+
+const recordEntrySchema = z.strictObject({
+  ...baseEntrySchemaFields,
+  keepSupersededActive: z.boolean().optional(),
 });
 
 const updateOutcomeSchema = z.strictObject({
@@ -189,7 +214,8 @@ const syncFileSchema = z.strictObject({
   direction: z.enum(["import", "export", "both"]).default("both"),
 });
 
-const storedEntrySchema = recordEntrySchema.extend({
+const storedEntrySchema = z.strictObject({
+  ...baseEntrySchemaFields,
   id: z.string().trim().regex(ENTRY_ID_RE),
   status: z.enum(EVOLUTION_ENTRY_STATUSES),
   createdAt: isoTimestamp("createdAt"),
@@ -361,7 +387,7 @@ export function analyzeEvolutionConflicts(
     (e) => (e.status === "active" || e.status === "needs_revalidation") && matchesFilterPath(e),
   );
 
-  // 2. Rule key conflicts among live (active / needs_revalidation) entries without supersession link
+  // 2. Rule key conflicts among live (active / needs_revalidation) entries sharing the same ruleKey
   const byRuleKey = new Map<string, EvolutionLedgerEntry[]>();
   for (const entry of liveEntries) {
     if (!entry.ruleKey) continue;
@@ -373,33 +399,23 @@ export function analyzeEvolutionConflicts(
   const reportedPairs = new Set<string>();
   for (const group of byRuleKey.values()) {
     if (group.length < 2) continue;
-    const unlinked: EvolutionLedgerEntry[] = [];
     for (let i = 0; i < group.length; i += 1) {
       for (let j = i + 1; j < group.length; j += 1) {
-        const left = group[i];
-        const right = group[j];
-        if (!hasSupersedesLink(closure, left.id, right.id)) {
-          if (!unlinked.includes(left)) unlinked.push(left);
-          if (!unlinked.includes(right)) unlinked.push(right);
-          const pairKey = [left.id, right.id].sort().join("::");
-          reportedPairs.add(pairKey);
-        }
+        reportedPairs.add([group[i].id, group[j].id].sort().join("::"));
       }
     }
-    if (unlinked.length >= 2) {
-      const paths = [...new Set(unlinked.flatMap((e) => e.targetPaths))];
-      findings.push({
-        kind: "rule_key_conflict",
-        severity: "high",
-        entryIds: unlinked.map((e) => e.id),
-        paths,
-        ruleKey: unlinked[0].ruleKey,
-        problemCluster: unlinked[0].problemCluster,
-        targetModel: null,
-        message: `规则 ${unlinked[0].ruleKey} 存在 ${unlinked.length} 条并行生效（active）且未建立 supersedes 关系的演化条目：${unlinked.map((e) => e.id).join(", ")}`,
-        recommendation: "核对这些规则是否存在互相覆盖或矛盾，并用新条目 supersedes 旧条目或将失效条目标记为 superseded/reverted。",
-      });
-    }
+    const paths = [...new Set(group.flatMap((e) => e.targetPaths))];
+    findings.push({
+      kind: "rule_key_conflict",
+      severity: "high",
+      entryIds: group.map((e) => e.id),
+      paths,
+      ruleKey: group[0].ruleKey,
+      problemCluster: group[0].problemCluster,
+      targetModel: null,
+      message: `规则 ${group[0].ruleKey} 存在 ${group.length} 条同时生效的演化条目：${group.map((e) => e.id).join(", ")}`,
+      recommendation: "核对这些规则是否存在互相覆盖或矛盾，确保被替代条目状态已转为 superseded/reverted。",
+    });
   }
 
   // 3. Overlapping harness path edits on same problem cluster or different models without supersedes
@@ -473,7 +489,7 @@ export function analyzeEvolutionConflicts(
             recommendation: `基于原故障用例「${entry.failureCase.title}」在 ${targetModel} 上复现并演化替代规则（supersedes: [${entry.id}]）。`,
           });
         }
-      } else if (normalizeModelKey(entry.evalContext.model) !== targetModelKey) {
+      } else if (normalizeModelKey(entry.evalContext.model) !== targetModelKey || entry.status === "needs_revalidation") {
         findings.push({
           kind: "cross_model_drift",
           severity: "high",
@@ -482,7 +498,10 @@ export function analyzeEvolutionConflicts(
           ruleKey: entry.ruleKey,
           problemCluster: entry.problemCluster,
           targetModel,
-          message: `条目 ${entry.id}（${entry.problemCluster}）仅在模型 ${entry.evalContext.model} 上验证过，尚未在目标模型 ${targetModel} 上复验。`,
+          message:
+            entry.status === "needs_revalidation"
+              ? `条目 ${entry.id}（${entry.problemCluster}）处于 needs_revalidation 状态，尚未在目标模型 ${targetModel} 上通过复验。`
+              : `条目 ${entry.id}（${entry.problemCluster}）仅在模型 ${entry.evalContext.model} 上验证过，尚未在目标模型 ${targetModel} 上复验。`,
           recommendation: `切到 ${targetModel} 后，先重跑该条目的故障用例「${entry.failureCase.title}」并提交 model validation 记录。`,
         });
       }
@@ -535,7 +554,7 @@ export function checkGovernedDiffCoverage(
 
   const requiredSet = options.requiredEntryIds ? new Set(options.requiredEntryIds) : null;
   const eligibleEntries = entries.filter((entry) => {
-    if (entry.status !== "active" && entry.status !== "needs_revalidation") return false;
+    if (entry.status !== "active") return false;
     if (requiredSet) return requiredSet.has(entry.id);
     return true;
   });
@@ -754,7 +773,11 @@ function rowToEntry(row: LedgerRow): EvolutionLedgerEntry {
   };
 }
 
-function sameCorePayload(existing: EvolutionLedgerEntry, next: EvolutionLedgerEntry): boolean {
+function sameCorePayload(
+  existing: EvolutionLedgerEntry,
+  next: EvolutionLedgerEntry,
+  explicitVerifiedAt: boolean,
+): boolean {
   const sorted = (arr: readonly string[]) => JSON.stringify([...arr].sort());
   return (
     existing.targetKind === next.targetKind &&
@@ -771,8 +794,10 @@ function sameCorePayload(existing: EvolutionLedgerEntry, next: EvolutionLedgerEn
     (existing.evalContext.benchmarkOrSuite ?? null) === (next.evalContext.benchmarkOrSuite ?? null) &&
     (existing.evalContext.verifyCommand ?? null) === (next.evalContext.verifyCommand ?? null) &&
     (existing.evalContext.commitSha ?? null) === (next.evalContext.commitSha ?? null) &&
+    (!explicitVerifiedAt || (existing.evalContext.verifiedAt ?? null) === (next.evalContext.verifiedAt ?? null)) &&
     existing.status === next.status &&
     existing.author === next.author &&
+    JSON.stringify(existing.modelValidations) === JSON.stringify(next.modelValidations) &&
     sorted(existing.supersedes) === sorted(next.supersedes)
   );
 }
@@ -928,10 +953,12 @@ export class EvolutionLedgerStore {
       updatedAt: data.updatedAt ?? now,
     };
 
+    const explicitVerifiedAt = data.evalContext.verifiedAt !== undefined && data.evalContext.verifiedAt !== null;
+
     return this.atomic(() => {
       const existing = this.findRaw(id);
       if (existing) {
-        if (sameCorePayload(existing, entry)) {
+        if (sameCorePayload(existing, entry, explicitVerifiedAt)) {
           return { entry: existing, created: false };
         }
         throw new ApiError(409, "evolution_ledger_conflict", `条目 ID ${id} 已存在且内容不同。`);
@@ -981,7 +1008,8 @@ export class EvolutionLedgerStore {
           entry.updatedAt,
         );
 
-      if (!data.keepSupersededActive && entry.supersedes.length > 0) {
+      const isLiveEntry = entry.status === "active" || entry.status === "needs_revalidation";
+      if (!data.keepSupersededActive && isLiveEntry && entry.supersedes.length > 0) {
         const updateStmt = this.db.prepare(
           "UPDATE opc_evolution_ledger SET status='superseded', updated_at=? WHERE id=? AND status IN ('active','needs_revalidation')",
         );
@@ -1044,6 +1072,13 @@ export class EvolutionLedgerStore {
       if (!current) {
         throw new ApiError(404, "evolution_ledger_missing", `找不到演化账本条目：${id}`);
       }
+      if (current.status !== "active" && current.status !== "needs_revalidation") {
+        throw new ApiError(
+          409,
+          "evolution_validation_inactive",
+          `条目 ${id} 当前状态为 ${current.status}，无法直接追加跨模型复验。`,
+        );
+      }
       const record: ModelValidationRecord = {
         model: data.model,
         status: data.status,
@@ -1052,16 +1087,9 @@ export class EvolutionLedgerStore {
         verifiedAt: data.verifiedAt ?? now,
       };
       const nextValidations = [...current.modelValidations, record];
-      let nextStatus = current.status;
-      if ((record.status === "fail" || record.status === "degraded") && current.status === "active") {
-        nextStatus = "needs_revalidation";
-      } else if (record.status === "pass" && current.status === "needs_revalidation") {
-        const latestMap = latestValidationByModel({ ...current, modelValidations: nextValidations });
-        const hasRemainingFailure = [...latestMap.values()].some((v) => v.status !== "pass");
-        if (!hasRemainingFailure) {
-          nextStatus = "active";
-        }
-      }
+      const latestMap = latestValidationByModel({ ...current, modelValidations: nextValidations });
+      const hasRemainingFailure = [...latestMap.values()].some((v) => v.status !== "pass");
+      const nextStatus: EvolutionEntryStatus = hasRemainingFailure ? "needs_revalidation" : "active";
       this.db
         .prepare("UPDATE opc_evolution_ledger SET model_validations_json=?, status=?, updated_at=? WHERE id=?")
         .run(JSON.stringify(nextValidations), nextStatus, now, id);
@@ -1153,8 +1181,33 @@ export class EvolutionLedgerStore {
     if (direction === "import" || direction === "both") {
       const fileEntries = loadLedgerFile(this.ledgerFilePath);
       this.atomic(() => {
+        const existingMap = new Map(this.allEntries().map((e) => [e.id, e]));
+        const mergedMap = new Map(existingMap);
         for (const item of fileEntries) {
-          const existing = this.findRaw(item.id);
+          const existing = existingMap.get(item.id);
+          if (!existing) {
+            mergedMap.set(item.id, item);
+            continue;
+          }
+          const cmp = compareTimestamps(item.updatedAt, existing.updatedAt);
+          if (cmp > 0) {
+            mergedMap.set(item.id, item);
+          } else if (cmp === 0 && !sameCorePayload(existing, item, true)) {
+            throw new ApiError(
+              409,
+              "evolution_sync_conflict",
+              `条目 ${item.id} 在数据库与 JSONL 文件中具有相同的 updatedAt（${item.updatedAt}）但内容不一致，已中止同步以防静默覆盖。`,
+            );
+          }
+        }
+        const closure = buildSupersedesClosure(mergedMap);
+        for (const id of mergedMap.keys()) {
+          if (closure.get(id)?.has(id)) {
+            throw new ApiError(422, "evolution_ledger_corrupt", `同步后的账本存在 supersedes 环路引用：${id}`);
+          }
+        }
+        for (const item of fileEntries) {
+          const existing = existingMap.get(item.id);
           if (existing) {
             if (compareTimestamps(item.updatedAt, existing.updatedAt) > 0) {
               this.db
@@ -1224,7 +1277,9 @@ export class EvolutionLedgerStore {
 
     const all = this.allEntries();
     if (direction === "export" || direction === "both") {
-      const ordered = [...all].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+      const ordered = [...all].sort(
+        (a, b) => compareTimestamps(a.createdAt, b.createdAt) || a.id.localeCompare(b.id),
+      );
       saveLedgerFile(this.ledgerFilePath, ordered);
       exported = ordered.length;
     }
