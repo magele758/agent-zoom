@@ -4461,6 +4461,15 @@ function ArchitectureStudioTab({
                                 </button>
                               </>
                             )}
+                            <a
+                              className="re-link-btn"
+                              data-testid="arch-launch-consolidation-btn"
+                              href={`#dispatch-hub?primitive=${encodeURIComponent(selectedPrimitive.id)}&item=${encodeURIComponent(item.id)}`}
+                            >
+                              {item.epicId
+                                ? `🚀 查看多仓协同 (${item.taskIds?.length ?? 0} 任务) ↗`
+                                : "🚀 启动多仓协同研发 ↗"}
+                            </a>
                           </div>
                         </article>
                       );
@@ -9799,6 +9808,13 @@ export function RepoEvolution({
                       >
                         {busyAction === "submit-mailbox" ? "提交中…" : "📮 提交总裁信箱评估"}
                       </button>
+                      <a
+                        className="re-link-btn"
+                        data-testid="link-launch-dispatch-btn"
+                        href={`#dispatch-hub?link=${encodeURIComponent(selectedLink.id)}`}
+                      >
+                        {selectedLink.planningTaskId ? "⚡ 查看已派发任务 ↗" : "⚡ 负载均衡一键开干 ↗"}
+                      </a>
                       <button type="button" className="re-mini" onClick={() => setLinkEditing((v) => !v)}>
                         {linkEditing ? "收起编辑" : "编辑边"}
                       </button>

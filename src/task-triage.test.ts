@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -773,6 +773,335 @@ test("8. Agent Home 3500-char prompt limit: compact prompt & dynamic sub-batchin
     assert.equal(report.verifiedCount, 15);
     assert.equal(report.funnel.verified, 15);
     assert.equal(report.funnel.unreviewed, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test("9. parseCodeCheckFromText unwraps agy JSON envelopes and nested strings", () => {
+  const structured = parseCodeCheckFromText(
+    JSON.stringify({
+      structured_output: {
+        verdict: "already_done",
+        confidence: 0.88,
+        reason: "已修复",
+        evidence: "src/a.ts:3",
+      },
+      result: "done",
+    }),
+  );
+  assert.equal(structured.verdict, "already_done");
+  assert.equal(structured.evidence, "src/a.ts:3");
+
+  const nestedResult = parseCodeCheckFromText(
+    JSON.stringify({
+      result: JSON.stringify({
+        verdict: "still_exists",
+        confidence: 0.9,
+        reason: "仍在",
+        evidence: "b.ts:1",
+      }),
+    }),
+  );
+  assert.equal(nestedResult.verdict, "real_ready");
+  assert.equal(nestedResult.evidence, "b.ts:1");
+
+  const fencedResponse = parseCodeCheckFromText(
+    JSON.stringify({
+      response: '```json\n{"verdict":"noise_archive","confidence":0.8,"reason":"噪音","evidence":"readme.md"}\n```',
+    }),
+  );
+  assert.equal(fencedResponse.verdict, "noise_archive");
+  assert.equal(fencedResponse.evidence, "readme.md");
+
+  const textEnvelope = parseCodeCheckFromText(
+    JSON.stringify({
+      text: JSON.stringify({
+        verdict: "needs_scope",
+        confidence: 0.7,
+        reason: "缺仓库",
+        evidence: "",
+      }),
+    }),
+  );
+  assert.equal(textEnvelope.verdict, "needs_scope");
+  assert.equal(textEnvelope.reason, "缺仓库");
+
+  const missing = parseCodeCheckFromText("agy 没有给出 JSON");
+  assert.equal(missing.verdict, "needs_scope");
+  assert.match(missing.reason, /未返回结构化 JSON/);
+});
+
+test("10. defaultAgyCodeCheckRunner passes plan-mode flags and retries inconclusive failures", async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), "opc-triage-agy-"));
+  const repoDir = join(tmpRoot, "repo");
+  const argvOut = join(tmpRoot, "argv.json");
+  const agyPath = join(tmpRoot, "agy.mjs");
+  mkdirSync(repoDir, { recursive: true });
+
+  const writeFakeAgy = (fail: boolean) => {
+    const envelope = JSON.stringify({
+      structured_output: {
+        verdict: "real_ready",
+        confidence: 0.93,
+        reason: "缺陷仍在当前代码中",
+        evidence: "src/server/task-triage.ts:1047",
+      },
+    });
+    writeFileSync(
+      agyPath,
+      `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(argvOut)}, JSON.stringify(process.argv.slice(2)));
+if (${fail ? "true" : "false"}) {
+  process.stderr.write("plan model not specified; you must specify a valid model");
+  process.exit(1);
+}
+process.stdout.write(${JSON.stringify(envelope)});
+`,
+    );
+    chmodSync(agyPath, 0o755);
+  };
+
+  const db = new DatabaseSync(":memory:");
+  try {
+    const kernel = new OpcKernel(db);
+    const taskPlanning = new TaskPlanningStore(db);
+    kernel.registry.upsertAsset({
+      id: "asset_agy_repo",
+      productId: "prod_opc_os",
+      name: "agy-repo",
+      slug: "agy-repo",
+      localRepoPath: repoDir,
+      paused: false,
+    });
+    const task = taskPlanning.createTask({
+      project: "agy-repo",
+      assetId: "asset_agy_repo",
+      title: "修复 agy plan 复核未传 JSON schema",
+      priority: 8,
+    });
+    const service = new TaskTriageService(db, {
+      taskPlanning,
+      registry: kernel.registry,
+      agyBinary: agyPath,
+      agyModel: "gemini-4-carbon-high",
+      botRunner: async () => ({
+        botId: "bot_rd",
+        botTaskId: "btsk_agy_1",
+        verdicts: [
+          {
+            taskId: task.id,
+            verdict: "needs_code_check" as const,
+            confidence: 0.9,
+            reason: "需要只读核对实现",
+          },
+        ],
+      }),
+    });
+
+    writeFakeAgy(true);
+    const failed = await service.runBotTriageBatch({ useAgyCodeCheck: true });
+    assert.equal(failed.codeCheckedCount, 1);
+    const failedTask = taskPlanning.getTask(task.id);
+    assert.equal(getTaskTriageStatus(failedTask), "needs_scope");
+    assert.equal(extractTaskTriage(failedTask.metadata).codeCheckVerdict, "inconclusive");
+    assert.match(failedTask.metadata ? extractTaskTriage(failedTask.metadata).reason ?? "" : "", /plan model not specified/);
+
+    const failedArgv = JSON.parse(readFileSync(argvOut, "utf8")) as string[];
+    assert.ok(failedArgv.includes("--sandbox"));
+    assert.ok(!failedArgv.includes("--mode"));
+    assert.ok(failedArgv.includes("--dangerously-skip-permissions"));
+    assert.equal(failedArgv[failedArgv.indexOf("--output-format") + 1], "json");
+    // gemini-4-carbon-high already embeds effort suffix; --effort must be omitted to avoid agy CLI conflict.
+    assert.ok(!failedArgv.includes("--effort"));
+    assert.equal(failedArgv[failedArgv.indexOf("--print-timeout") + 1], "115s");
+    assert.equal(failedArgv[failedArgv.indexOf("--model") + 1], "gemini-4-carbon-high");
+    assert.ok(failedArgv.includes("--print"));
+
+    writeFakeAgy(false);
+    const retried = await service.runBotTriageBatch({ useAgyCodeCheck: true });
+    assert.equal(retried.codeCheckedCount, 1);
+    assert.equal(retried.verifiedCount, 1);
+    const fixed = taskPlanning.getTask(task.id);
+    assert.equal(getTaskTriageStatus(fixed), "verified");
+    assert.equal(extractTaskTriage(fixed.metadata).codeCheckVerdict, "still_exists");
+    assert.equal(extractTaskTriage(fixed.metadata).evidence, "src/server/task-triage.ts:1047");
+  } finally {
+    db.close();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("11. Layer 0 resets layer0-repo-guard needs_scope tasks when a paused asset becomes active", () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), "opc-triage-unpause-"));
+  const activeRepo = join(tmpRoot, "active-repo");
+  mkdirSync(activeRepo, { recursive: true });
+  const db = new DatabaseSync(":memory:");
+  try {
+    const kernel = new OpcKernel(db);
+    const taskPlanning = new TaskPlanningStore(db);
+    kernel.registry.upsertAsset({
+      id: "asset_paused_recover",
+      productId: "prod_opc_os",
+      name: "paused-recover",
+      slug: "paused-recover",
+      localRepoPath: activeRepo,
+      paused: true,
+    });
+    kernel.registry.upsertAsset({
+      id: "asset_still_paused",
+      productId: "prod_opc_os",
+      name: "still-paused",
+      slug: "still-paused",
+      localRepoPath: activeRepo,
+      paused: true,
+    });
+    kernel.registry.upsertAsset({
+      id: "asset_missing_still",
+      productId: "prod_opc_os",
+      name: "missing-still",
+      slug: "missing-still",
+      localRepoPath: join(tmpRoot, "missing"),
+      paused: false,
+    });
+
+    const pausedTask = taskPlanning.createTask({
+      project: "paused-recover",
+      assetId: "asset_paused_recover",
+      title: "修复 paused-recover 恢复后应重新分诊",
+      sourceRef: "signal://sig_paused_recover",
+    });
+    const stillPausedTask = taskPlanning.createTask({
+      project: "still-paused",
+      assetId: "asset_still_paused",
+      title: "修复 still-paused 仍应保持待补范围",
+      sourceRef: "signal://sig_still_paused",
+    });
+    const missingTask = taskPlanning.createTask({
+      project: "missing-still",
+      assetId: "asset_missing_still",
+      title: "修复 missing-still 路径仍缺失",
+      sourceRef: "signal://sig_missing_still",
+    });
+    const manualTask = taskPlanning.createTask({
+      project: "paused-recover",
+      assetId: "asset_paused_recover",
+      title: "人工标记的范围不足任务",
+      sourceRef: "signal://sig_manual_scope",
+      metadata: {
+        triage: {
+          status: "needs_scope",
+          verdict: "needs_scope",
+          reason: "人工标记范围不足",
+          reviewer: "founder-manual",
+        },
+      },
+    });
+
+    const service = new TaskTriageService(db, {
+      taskPlanning,
+      registry: kernel.registry,
+    });
+
+    const blocked = service.runDeterministicSweep();
+    assert.equal(blocked.needsScopeCount, 3);
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(pausedTask.id)), "needs_scope");
+    assert.equal(extractTaskTriage(taskPlanning.getTask(pausedTask.id).metadata).reviewer, "layer0-repo-guard");
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(manualTask.id)), "needs_scope");
+
+    kernel.registry.upsertAsset({
+      id: "asset_paused_recover",
+      productId: "prod_opc_os",
+      name: "paused-recover",
+      slug: "paused-recover",
+      localRepoPath: activeRepo,
+      paused: false,
+    });
+
+    const dry = service.runDeterministicSweep({ dryRun: true });
+    assert.equal(dry.items.find((item) => item.taskId === pausedTask.id)?.nextStatus, "unreviewed");
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(pausedTask.id)), "needs_scope");
+
+    const released = service.runDeterministicSweep();
+    const releasedItem = released.items.find((item) => item.taskId === pausedTask.id);
+    assert.equal(releasedItem?.nextStatus, "unreviewed");
+    assert.equal(releasedItem?.applied, true);
+    const after = taskPlanning.getTask(pausedTask.id);
+    assert.equal(after.status, "todo");
+    assert.equal(getTaskTriageStatus(after), "unreviewed");
+    assert.equal(extractTaskTriage(after.metadata).reviewer, null);
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(stillPausedTask.id)), "needs_scope");
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(missingTask.id)), "needs_scope");
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(manualTask.id)), "needs_scope");
+    assert.equal(extractTaskTriage(taskPlanning.getTask(manualTask.id).metadata).reviewer, "founder-manual");
+  } finally {
+    db.close();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("12. needs_scope tasks with codeCheckVerdict inconclusive are re-triaged without a manual reset", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const taskPlanning = new TaskPlanningStore(db);
+    const inconclusive = taskPlanning.createTask({
+      project: "opc-os",
+      title: "agy 复核超时后的待重试任务",
+      priority: 7,
+      metadata: {
+        triage: {
+          status: "needs_scope",
+          verdict: "needs_scope",
+          reason: "agy 只读代码复核未返回结构化 JSON，已转人工补范围确认",
+          reviewer: "bot_rd+agy-plan",
+          codeCheckRan: true,
+          codeCheckVerdict: "inconclusive",
+        },
+      },
+    });
+    const manual = taskPlanning.createTask({
+      project: "opc-os",
+      title: "确实缺少范围的任务",
+      priority: 3,
+      metadata: {
+        triage: {
+          status: "needs_scope",
+          verdict: "needs_scope",
+          reason: "缺少目标模块",
+          reviewer: "founder-manual",
+        },
+      },
+    });
+
+    const seen: string[] = [];
+    const service = new TaskTriageService(db, {
+      taskPlanning,
+      botRunner: async ({ tasks }) => {
+        seen.push(...tasks.map((task) => task.id));
+        return {
+          botId: "bot_rd",
+          botTaskId: "btsk_retry_1",
+          verdicts: tasks.map((task) => ({
+            taskId: task.id,
+            verdict: "real_ready" as const,
+            confidence: 0.95,
+            reason: "重试后范围已明确",
+          })),
+        };
+      },
+    });
+
+    const swept = service.runDeterministicSweep();
+    assert.equal(swept.items.find((item) => item.taskId === inconclusive.id)?.nextStatus, "unreviewed");
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(inconclusive.id)), "unreviewed");
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(manual.id)), "needs_scope");
+
+    const report = await service.runBotTriageBatch();
+    assert.deepEqual(seen, [inconclusive.id]);
+    assert.equal(report.verifiedCount, 1);
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(inconclusive.id)), "verified");
+    assert.equal(getTaskTriageStatus(taskPlanning.getTask(manual.id)), "needs_scope");
   } finally {
     db.close();
   }

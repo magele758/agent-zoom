@@ -4,7 +4,12 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import type { AgentRecord, AgentRunRecord, DispatchRunInput } from "../../dark-factory-types.ts";
+import type {
+  AgentExecutionHost,
+  AgentRecord,
+  AgentRunRecord,
+  DispatchRunInput,
+} from "../../dark-factory-types.ts";
 import type {
   AdmissionCheckResult,
   DepartmentHealth,
@@ -70,12 +75,14 @@ export interface AgentCandidateScore {
   cooldownUntil?: string | null;
   consecutiveFailures?: number;
   activeLoad: number;
+  recentDispatches24h?: number;
   matchedCapabilities: string[];
   breakdown: {
     capabilityScore: number;
     quotaHeadroomScore: number;
     urgencyBonus: number;
     activeLoadPenalty: number;
+    fairnessPenalty?: number;
   };
   score: number;
 }
@@ -87,6 +94,11 @@ export interface SelectOptimalAgentInput {
   requiredCapabilities?: string[];
   isEmergencyBug?: boolean;
   reserveFloorPct?: number;
+  strategy?: "balanced" | "least_loaded" | "quota_first";
+  excludeAgentIds?: string[];
+  /** 近期派发统计窗口，默认 24 小时。字段名 recentDispatches24h 保持不变。 */
+  fairnessWindowHours?: number;
+  executionHost?: AgentExecutionHost;
 }
 
 export interface SelectOptimalAgentResult {
@@ -148,6 +160,18 @@ export interface ResourcesDepartmentOptions {
   nowFn?: () => number;
 }
 
+const referenceReposSchema = z
+  .array(
+    z.object({
+      name: z.string().trim().min(1).max(160),
+      repoPath: z.string().trim().min(1).max(500),
+      branch: z.string().trim().max(200).nullable().optional(),
+      role: z.enum(["upstream", "reference"]).default("reference"),
+      summary: z.string().max(1000).optional(),
+    }),
+  )
+  .max(8);
+
 const routePreviewSchema = z.object({
   project: z.string().trim().min(1, "project 不能为空").max(160),
   title: z.string().trim().min(1, "title 不能为空").max(300),
@@ -155,6 +179,10 @@ const routePreviewSchema = z.object({
   requiredCapabilities: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
   isEmergencyBug: z.boolean().optional().default(false),
   reserveFloorPct: z.number().min(0).max(100).optional(),
+  strategy: z.enum(["balanced", "least_loaded", "quota_first"]).optional(),
+  excludeAgentIds: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
+  fairnessWindowHours: z.number().positive().max(24 * 365).optional(),
+  executionHost: z.enum(["subprocess", "herdr"]).optional(),
 });
 
 const smartDispatchSchema = z.object({
@@ -166,6 +194,9 @@ const smartDispatchSchema = z.object({
   requiredCapabilities: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
   isEmergencyBug: z.boolean().optional().default(false),
   autoCreatePr: z.boolean().optional().default(false),
+  referenceRepos: referenceReposSchema.optional(),
+  strategy: z.enum(["balanced", "least_loaded", "quota_first"]).optional(),
+  executionHost: z.enum(["subprocess", "herdr"]).optional(),
 });
 
 const harvestSchema = z.object({
@@ -197,6 +228,31 @@ const CAPABILITY_KEYWORD_RULES: Array<{ capability: string; pattern: RegExp }> =
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function countRecentDispatchesByAgent(
+  runs: AgentRunRecord[],
+  logs: Array<{ id: string; agentId: string; runId: string | null; createdAt: string }>,
+  cutoffMs: number,
+): Map<string, number> {
+  const seen = new Set<string>();
+  const counts = new Map<string, number>();
+  const bump = (agentId: string, key: string) => {
+    if (!agentId || seen.has(key)) return;
+    seen.add(key);
+    counts.set(agentId, (counts.get(agentId) ?? 0) + 1);
+  };
+  for (const run of runs) {
+    const created = Date.parse(run.createdAt);
+    if (!Number.isFinite(created) || created < cutoffMs) continue;
+    bump(run.agentId, `run:${run.id}`);
+  }
+  for (const log of logs) {
+    const created = Date.parse(log.createdAt);
+    if (!Number.isFinite(created) || created < cutoffMs) continue;
+    bump(log.agentId, log.runId ? `run:${log.runId}` : `log:${log.id}`);
+  }
+  return counts;
 }
 
 function hasTable(db: DatabaseSync, name: string): boolean {
@@ -700,6 +756,17 @@ export class ResourcesDepartment implements DepartmentModule {
       ? 2
       : (input.reserveFloorPct ?? this.reserveFloorPct);
 
+    const fairnessWindowHours = input.fairnessWindowHours ?? 24;
+    const cutoffMs = nowMs - fairnessWindowHours * 3_600_000;
+    const recentByAgent = countRecentDispatchesByAgent(
+      recentRuns,
+      this.loadRecentDispatchLogs(new Date(cutoffMs).toISOString()),
+      cutoffMs,
+    );
+    const excludedIds = new Set((input.excludeAgentIds ?? []).map((id) => id.trim()).filter(Boolean));
+    const strategy = input.strategy;
+    const useFairness = strategy === "balanced" || strategy === "least_loaded";
+
     const agentById = new Map(agents.map((a) => [a.id, a]));
     const candidateScores: AgentCandidateScore[] = [];
 
@@ -707,10 +774,13 @@ export class ResourcesDepartment implements DepartmentModule {
       const mapped = matchAgentToHubTool(agent, hub.tools, manualPlans, nowMs);
       const cooldown = this.resolveAgentCooldown(agent, recentRuns, nowMs);
       const activeLoad = loadByAgent.get(agent.id) ?? 0;
+      const recentDispatches24h = recentByAgent.get(agent.id) ?? 0;
 
-      // Hard exclusions
+      // Hard exclusions. Caller exclusion wins over quota / cooldown reasons.
       let excludeReason: string | null = null;
-      if (mapped.diagnostic === "auth_expired" || mapped.diagnostic === "offline") {
+      if (excludedIds.has(agent.id)) {
+        excludeReason = "已被调用方排除";
+      } else if (mapped.diagnostic === "auth_expired" || mapped.diagnostic === "offline") {
         excludeReason = `配额工具「${mapped.matchedTool ?? agent.name}」状态异常 (${mapped.diagnostic})`;
       } else if (
         mapped.isLiveQuota &&
@@ -741,10 +811,23 @@ export class ResourcesDepartment implements DepartmentModule {
         }
       }
 
-      const activeLoadPenalty = activeLoad * 15;
+      let activeLoadPenalty = activeLoad * 15;
+      let fairnessPenalty = 0;
+      if (strategy === "balanced") {
+        fairnessPenalty = Math.min(32, recentDispatches24h * 6);
+        activeLoadPenalty = activeLoad * 25;
+      } else if (strategy === "least_loaded") {
+        fairnessPenalty = Math.min(45, recentDispatches24h * 10);
+        activeLoadPenalty = activeLoad * 35;
+      }
       const emergencyCooldownPenalty = cooldown.cooledDown && input.isEmergencyBug ? 500 : 0;
       const rawScore = round2(
-        capabilityScore + quotaHeadroomScore + urgencyBonus - activeLoadPenalty - emergencyCooldownPenalty,
+        capabilityScore +
+          quotaHeadroomScore +
+          urgencyBonus -
+          activeLoadPenalty -
+          emergencyCooldownPenalty -
+          (useFairness ? fairnessPenalty : 0),
       );
 
       candidateScores.push({
@@ -761,12 +844,14 @@ export class ResourcesDepartment implements DepartmentModule {
         cooldownUntil: cooldown.cooldownUntil,
         consecutiveFailures: cooldown.consecutiveFailures,
         activeLoad,
+        recentDispatches24h,
         matchedCapabilities,
         breakdown: {
           capabilityScore,
           quotaHeadroomScore,
           urgencyBonus,
           activeLoadPenalty,
+          ...(useFairness ? { fairnessPenalty } : {}),
         },
         score: excludeReason === null ? rawScore : -10_000,
       });
@@ -775,6 +860,8 @@ export class ResourcesDepartment implements DepartmentModule {
     candidateScores.sort((a, b) => {
       if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
       if (b.score !== a.score) return b.score - a.score;
+      const recentDelta = (a.recentDispatches24h ?? 0) - (b.recentDispatches24h ?? 0);
+      if (recentDelta !== 0) return recentDelta;
       return a.activeLoad - b.activeLoad;
     });
 
@@ -811,6 +898,32 @@ export class ResourcesDepartment implements DepartmentModule {
         createdAt,
       );
     return { id, createdAt, ...entry };
+  }
+
+  private loadRecentDispatchLogs(cutoffIso: string): Array<{
+    id: string;
+    agentId: string;
+    runId: string | null;
+    createdAt: string;
+  }> {
+    if (!hasTable(this.db, "opc_quota_dispatch_log")) return [];
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT id, agent_id, run_id, created_at
+           FROM opc_quota_dispatch_log
+           WHERE created_at >= ?`,
+        )
+        .all(cutoffIso) as Array<Record<string, unknown>>;
+      return rows.map((row) => ({
+        id: String(row.id),
+        agentId: String(row.agent_id),
+        runId: row.run_id ? String(row.run_id) : null,
+        createdAt: String(row.created_at),
+      }));
+    } catch {
+      return [];
+    }
   }
 
   listDispatchLogs(limit = 30): QuotaDispatchLogEntry[] {
@@ -924,6 +1037,8 @@ export class ResourcesDepartment implements DepartmentModule {
       description: task.description,
       requiredCapabilities: input.requiredCapabilities,
       isEmergencyBug: input.isEmergencyBug,
+      ...(input.strategy ? { strategy: input.strategy } : {}),
+      ...(input.executionHost ? { executionHost: input.executionHost } : {}),
     });
 
     if (!selection.chosenAgent) {
@@ -956,6 +1071,8 @@ export class ResourcesDepartment implements DepartmentModule {
       autoCreatePr: input.autoCreatePr,
       isEmergency: input.isEmergencyBug,
       ...(verifyCommand ? { verifyCommand } : {}),
+      ...(input.executionHost ? { executionHost: input.executionHost } : {}),
+      ...(input.referenceRepos ? { referenceRepos: input.referenceRepos } : {}),
     });
 
     this.syncDispatchedTaskState(task, run);

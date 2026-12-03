@@ -10,8 +10,10 @@ import { readGithubRepository } from "./zoom-github.mjs";
 
 export const sourcesHelp = `opc-os sources github [--repo <已登记的 owner/repo>] [--project <工作区绑定名>] [--upstream <参考的公开 owner/repo>] [--watch <秒>] [--dry-run]
 opc-os sources daily <YYYY-MM-DD.md> --project <工作区绑定名> (--heading <准确小节标题> | --line <行号>) [--dry-run]
+opc-os sources discover [--apply]
 github 每次查看各仓库最近更新的十条未关闭 Issue 和最新 Release。指定 --upstream 时仅检查参考仓库的最新 Release。
-未指定项目键时，提交到以目标仓库 owner/repo 命名的 OPC 项目。--watch 前台定期检查，Ctrl-C 结束。`;
+未指定项目键时，提交到以目标仓库 owner/repo 命名的 OPC 项目。--watch 前台定期检查，Ctrl-C 结束。
+discover 使用本机资料发现配置，默认预览，--apply 才保存候选。`;
 
 function bounded(text, length) {
   return text.trim().slice(0, length).replace(/[\uD800-\uDBFF]$/, "");
@@ -171,6 +173,10 @@ async function collectGithub(flags, request, github) {
 export async function runSources(args, { request, github = repo => readGithubRepository(repo, undefined, true), log = console.log }) {
   const [command, ...rest] = args;
   if (!command || command === "help" || command === "--help") { log(sourcesHelp); return; }
+  if (command === "discover") {
+    const { values } = parseArgs({ args: rest, options: { apply: { type: "boolean" } } });
+    return request("/api/opc/sources/discovery", { preview: !values.apply });
+  }
   if (!["daily","github"].includes(command)) throw new Error(sourcesHelp);
   const string = { type: "string" };
   const { values: flags, positionals } = parseArgs({

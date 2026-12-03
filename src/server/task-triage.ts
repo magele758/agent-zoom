@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -145,6 +146,8 @@ export interface TaskTriageServiceDeps {
   botPollIntervalMs?: number;
   codeCheckTimeoutMs?: number;
   agyBinary?: string;
+  /** 显式覆盖 agy `--model`。未设置时读 `OPC_TRIAGE_AGY_MODEL`，再读 workflow-live.json。 */
+  agyModel?: string;
   nowFn?: () => number;
 }
 
@@ -297,42 +300,128 @@ export function parseTriageVerdictsFromText(raw: string): TriageVerdict[] {
   return out;
 }
 
+const CODE_CHECK_VERDICTS = new Set([
+  "real_ready",
+  "already_done",
+  "noise_archive",
+  "needs_scope",
+  "still_exists",
+]);
+
+const AGY_ENVELOPE_KEYS = ["structured_output", "result", "response", "text"] as const;
+
+const AGY_CODE_CHECK_JSON_SCHEMA = JSON.stringify({
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    verdict: {
+      type: "string",
+      enum: ["real_ready", "already_done", "noise_archive", "needs_scope"],
+    },
+    confidence: { type: "number" },
+    reason: { type: "string" },
+    evidence: { type: "string" },
+  },
+  required: ["verdict", "confidence", "reason", "evidence"],
+});
+
+const DEFAULT_AGY_PLAN_MODEL = "gemini-4-hydrogen-low";
+
+function modelEmbedsEffort(model: string): boolean {
+  return /(?:^|[-_\s(])(?:low|medium|high|xhigh|max)(?:\)|$)/i.test(model.trim());
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function codeCheckResultFromRecord(record: Record<string, unknown>, rawVerdict: string): AgyCodeCheckResult {
+  const verdict: AgyCodeCheckResult["verdict"] =
+    rawVerdict === "real_ready" ||
+    rawVerdict === "already_done" ||
+    rawVerdict === "noise_archive" ||
+    rawVerdict === "needs_scope"
+      ? rawVerdict
+      : rawVerdict === "still_exists"
+        ? "real_ready"
+        : "needs_scope";
+  return {
+    verdict,
+    confidence: clampConfidence(record.confidence, 0.8),
+    reason: String(record.reason ?? "").trim() || `agy 只读复核结论：${verdict}`,
+    evidence:
+      typeof record.evidence === "string" && record.evidence.trim() ? record.evidence.trim() : null,
+  };
+}
+
+function enqueueAgyEnvelope(record: Record<string, unknown>, push: (text: string) => void): boolean {
+  let enqueued = false;
+  for (const key of AGY_ENVELOPE_KEYS) {
+    const inner = record[key];
+    if (typeof inner === "string") {
+      if (inner.trim()) {
+        push(inner);
+        enqueued = true;
+      }
+    } else if (inner && typeof inner === "object") {
+      push(JSON.stringify(inner));
+      enqueued = true;
+    }
+  }
+  return enqueued;
+}
+
 export function parseCodeCheckFromText(raw: string): AgyCodeCheckResult {
-  const stripped = stripMarkdownFences(raw);
-  const candidates: string[] = [stripped];
-  const firstBrace = stripped.indexOf("{");
-  const lastBrace = stripped.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    candidates.push(stripped.slice(firstBrace, lastBrace + 1));
+  const queue: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    queue.push(trimmed);
+  };
+
+  push(raw);
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) push(trimmed);
   }
 
-  for (const text of candidates) {
-    if (!text) continue;
-    try {
-      const parsed = JSON.parse(text) as Record<string, unknown>;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const rawVerdict = String(parsed.verdict ?? "").trim();
-        const verdict: AgyCodeCheckResult["verdict"] =
-          rawVerdict === "real_ready" ||
-          rawVerdict === "already_done" ||
-          rawVerdict === "noise_archive" ||
-          rawVerdict === "needs_scope"
-            ? rawVerdict
-            : rawVerdict === "still_exists"
-              ? "real_ready"
-              : "needs_scope";
-        return {
-          verdict,
-          confidence: clampConfidence(parsed.confidence, 0.8),
-          reason: String(parsed.reason ?? "").trim() || `agy 只读复核结论：${verdict}`,
-          evidence:
-            typeof parsed.evidence === "string" && parsed.evidence.trim()
-              ? parsed.evidence.trim()
-              : null,
-        };
+  while (queue.length > 0) {
+    const text = queue.shift()!;
+    const stripped = stripMarkdownFences(text);
+    if (stripped !== text) push(stripped);
+
+    const pieces = stripped === text ? [text] : [text, stripped];
+    for (const piece of pieces) {
+      const slices = [piece];
+      const firstBrace = piece.indexOf("{");
+      const lastBrace = piece.lastIndexOf("}");
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        const brace = piece.slice(firstBrace, lastBrace + 1);
+        if (brace !== piece) slices.push(brace);
       }
-    } catch {
-      // try next
+
+      for (const slice of slices) {
+        if (!slice) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(slice);
+        } catch {
+          continue;
+        }
+        if (typeof parsed === "string") {
+          push(parsed);
+          continue;
+        }
+        const record = asRecord(parsed);
+        if (!record) continue;
+        const rawVerdict = String(record.verdict ?? record.action ?? "").trim();
+        if (CODE_CHECK_VERDICTS.has(rawVerdict)) return codeCheckResultFromRecord(record, rawVerdict);
+        const enqueued = enqueueAgyEnvelope(record, push);
+        if (!enqueued && rawVerdict) return codeCheckResultFromRecord(record, rawVerdict);
+      }
     }
   }
 
@@ -342,6 +431,15 @@ export function parseCodeCheckFromText(raw: string): AgyCodeCheckResult {
     reason: "agy 只读代码复核未返回结构化 JSON，已转人工补范围确认",
     evidence: raw.trim().slice(0, 600) || null,
   };
+}
+
+function isInconclusiveAgyFailure(task: PlanningTask): boolean {
+  const triage = extractTaskTriage(task.metadata);
+  return (
+    triage.status === "needs_scope" &&
+    triage.codeCheckVerdict === "inconclusive" &&
+    triage.reviewer !== "layer0-repo-guard"
+  );
 }
 
 export function fallbackHeuristicTriage(task: PlanningTask): TriageVerdict | null {
@@ -593,6 +691,60 @@ function resolveDefaultAgyBinary(explicit?: string): string {
   return "agy";
 }
 
+function modelFromArgv(argv: unknown): string | null {
+  if (!Array.isArray(argv)) return null;
+  for (let i = 0; i < argv.length - 1; i += 1) {
+    if (argv[i] !== "--model" || typeof argv[i + 1] !== "string") continue;
+    const model = argv[i + 1].trim();
+    if (model && !model.startsWith("-")) return model;
+  }
+  return null;
+}
+
+function readWorkflowLiveAgyModel(): string | null {
+  const paths: string[] = [];
+  try {
+    paths.push(fileURLToPath(new URL("../../data/zoom-local/workflow-live.json", import.meta.url)));
+  } catch {
+    // import.meta 不可用时退回 cwd
+  }
+  paths.push(join(process.cwd(), "data", "zoom-local", "workflow-live.json"));
+
+  for (const path of paths) {
+    if (!existsSync(path)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as {
+        implement?: unknown;
+        capabilities?: { agy?: unknown };
+      };
+      return modelFromArgv(parsed.implement) ?? modelFromArgv(parsed.capabilities?.agy);
+    } catch {
+      // 读下一条候选路径
+    }
+  }
+  return null;
+}
+
+function resolveConfiguredAgyModel(explicit?: string | null): string {
+  const fromDep = explicit?.trim();
+  if (fromDep) return fromDep;
+  const fromEnv = process.env.OPC_TRIAGE_AGY_MODEL?.trim();
+  if (fromEnv) return fromEnv;
+  return DEFAULT_AGY_PLAN_MODEL || readWorkflowLiveAgyModel() || "gemini-4-carbon-high";
+}
+
+function execFailureDetail(err: unknown): { message: string; stderr: string } {
+  const message = err instanceof Error ? err.message : String(err);
+  const stderrRaw =
+    err && typeof err === "object" && "stderr" in err ? (err as { stderr?: unknown }).stderr : "";
+  const stderr = Buffer.isBuffer(stderrRaw)
+    ? stderrRaw.toString("utf8")
+    : typeof stderrRaw === "string"
+      ? stderrRaw
+      : "";
+  return { message, stderr: stderr.replace(/\s+/g, " ").trim() };
+}
+
 function formatZodIssues(err: z.ZodError): string {
   return err.issues
     .map((i) => (i.path.length ? `${i.path.join(".")}: ${i.message}` : i.message))
@@ -629,6 +781,7 @@ export class TaskTriageService {
   private readonly botPollIntervalMs: number;
   private readonly codeCheckTimeoutMs: number;
   private readonly agyBinary: string;
+  private readonly agyModelOverride: string | null;
   private readonly nowFn: () => number;
   private inFlight = false;
 
@@ -643,8 +796,9 @@ export class TaskTriageService {
     this.resolveRepoPathHook = deps.resolveRepoPath;
     this.botPollTimeoutMs = Math.max(1000, deps.botPollTimeoutMs ?? 90_000);
     this.botPollIntervalMs = Math.max(50, deps.botPollIntervalMs ?? 1500);
-    this.codeCheckTimeoutMs = Math.max(1000, deps.codeCheckTimeoutMs ?? 90_000);
+    this.codeCheckTimeoutMs = Math.max(1000, deps.codeCheckTimeoutMs ?? 120_000);
     this.agyBinary = resolveDefaultAgyBinary(deps.agyBinary);
+    this.agyModelOverride = deps.agyModel?.trim() || null;
     this.nowFn = deps.nowFn ?? (() => Date.now());
     this.botRunner = deps.botRunner ?? ((input) => this.defaultBotRunner(input));
     this.codeCheckRunner = deps.codeCheckRunner ?? ((input) => this.defaultAgyCodeCheckRunner(input));
@@ -1044,32 +1198,113 @@ export class TaskTriageService {
     };
   }
 
+  private agyPrintTimeout(): string {
+    return `${Math.max(15, Math.floor(this.codeCheckTimeoutMs / 1000) - 5)}s`;
+  }
+
+  private buildAgyCodeCheckArgs(prompt: string): string[] {
+    const model = resolveConfiguredAgyModel(this.agyModelOverride);
+    const args = [
+      "--sandbox",
+      "--dangerously-skip-permissions",
+      "--output-format",
+      "json",
+      "--print-timeout",
+      this.agyPrintTimeout(),
+      "--disable-slash-commands",
+      "--model",
+      model,
+    ];
+    if (!modelEmbedsEffort(model)) {
+      args.push("--effort", "low");
+    }
+    args.push("--print", prompt);
+    return args;
+  }
+
   private async defaultAgyCodeCheckRunner(input: AgyCodeCheckInput): Promise<AgyCodeCheckResult> {
     const prompt = buildAgyCodeCheckPrompt(input.task, input.repoPath, input.reason);
     try {
-      const { stdout } = await execFileAsync(
-        this.agyBinary,
-        ["--mode", "plan", "--disable-slash-commands", "--print", prompt],
-        {
-          cwd: input.repoPath,
-          timeout: this.codeCheckTimeoutMs,
-          maxBuffer: 4 * 1024 * 1024,
-          env: {
-            ...process.env,
-            HFLOW_WORKER: "1",
-          },
+      const { stdout } = await execFileAsync(this.agyBinary, this.buildAgyCodeCheckArgs(prompt), {
+        cwd: input.repoPath,
+        timeout: this.codeCheckTimeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HFLOW_WORKER: "1",
         },
-      );
-      return parseCodeCheckFromText(stdout);
+      });
+      const stdoutText = Buffer.isBuffer(stdout) ? stdout.toString("utf8") : String(stdout ?? "");
+      return parseCodeCheckFromText(stdoutText);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      // agy may exit non-zero (e.g. exit 3 print_timeout) while still emitting a valid JSON response on stdout.
+      const stdoutRaw =
+        err && typeof err === "object" && "stdout" in err ? (err as { stdout?: unknown }).stdout : "";
+      const stdoutText = Buffer.isBuffer(stdoutRaw)
+        ? stdoutRaw.toString("utf8")
+        : typeof stdoutRaw === "string"
+          ? stdoutRaw
+          : "";
+      if (stdoutText.trim()) {
+        const recovered = parseCodeCheckFromText(stdoutText);
+        if (!recovered.reason.includes("未返回结构化 JSON")) {
+          return recovered;
+        }
+      }
+      const { message, stderr } = execFailureDetail(err);
+      const head = message.replace(/\s+/g, " ").trim().slice(0, 200);
+      const stderrSnippet = stderr.slice(0, 180);
+      const reason =
+        stderrSnippet && !head.includes(stderrSnippet.slice(0, 40))
+          ? `agy 只读代码复核执行失败/超时：${head}；stderr: ${stderrSnippet}`
+          : `agy 只读代码复核执行失败/超时：${head}`;
       return {
         verdict: "needs_scope",
         confidence: 0.5,
-        reason: `agy 只读代码复核执行失败/超时：${msg.slice(0, 200)}`,
-        evidence: null,
+        reason,
+        evidence: stderrSnippet || null,
       };
     }
+  }
+
+  private explainSignalRepoBlock(task: PlanningTask): string | null {
+    if (!task.sourceRef?.startsWith("signal://")) return null;
+    if (this.registry) {
+      const ref = task.assetId || task.project;
+      const resolved = this.registry.resolveCanonicalRef(ref);
+      if (resolved.asset?.paused) {
+        return `信号任务关联的代码资产「${resolved.asset.name}」当前已暂停 (paused)，暂不进入自动派工`;
+      }
+      if (resolved.asset && resolved.asset.localRepoPath && !existsSync(resolved.asset.localRepoPath)) {
+        return `信号任务关联资产「${resolved.asset.name}」的本地仓库路径不存在（${resolved.asset.localRepoPath}），需先补齐有效仓库`;
+      }
+      if (!resolved.asset && (!resolved.product || task.project === "default")) {
+        return `信号来源任务未绑定已注册的有效代码仓库（project=${task.project}），需人工明确范围与目标仓库`;
+      }
+      return null;
+    }
+    if (task.project === "default") {
+      return "信号来源任务 project=default 未绑定有效代码仓库，需人工补充目标范围";
+    }
+    return null;
+  }
+
+  private releaseTaskToUnreviewed(task: PlanningTask, dryRun: boolean): void {
+    if (dryRun) return;
+    this.writeTaskTriage(task, {
+      status: "unreviewed",
+      verdict: null,
+      confidence: null,
+      reason: null,
+      evidence: null,
+      reviewer: null,
+      reviewedAt: null,
+      botTaskId: null,
+      demotedIdeaId: null,
+      codeCheckRan: false,
+      codeCheckVerdict: null,
+    });
   }
 
   // ---- Layer 0: Deterministic Noise & Repo-Binding Sweep ----
@@ -1121,51 +1356,72 @@ export class TaskTriageService {
         continue;
       }
 
-      // Check signal:// tasks bound to paused or missing repos
-      if (task.sourceRef?.startsWith("signal://") && prevStatus === "unreviewed") {
-        let scopeBlockReason: string | null = null;
-        if (this.registry) {
-          const ref = task.assetId || task.project;
-          const resolved = this.registry.resolveCanonicalRef(ref);
-          if (resolved.asset?.paused) {
-            scopeBlockReason = `信号任务关联的代码资产「${resolved.asset.name}」当前已暂停 (paused)，暂不进入自动派工`;
-          } else if (
-            resolved.asset &&
-            resolved.asset.localRepoPath &&
-            !existsSync(resolved.asset.localRepoPath)
-          ) {
-            scopeBlockReason = `信号任务关联资产「${resolved.asset.name}」的本地仓库路径不存在（${resolved.asset.localRepoPath}），需先补齐有效仓库`;
-          } else if (!resolved.asset && (!resolved.product || task.project === "default")) {
-            scopeBlockReason = `信号来源任务未绑定已注册的有效代码仓库（project=${task.project}），需人工明确范围与目标仓库`;
-          }
-        } else if (task.project === "default") {
-          scopeBlockReason = "信号来源任务 project=default 未绑定有效代码仓库，需人工补充目标范围";
-        }
+      const triage = extractTaskTriage(task.metadata);
+      const scopeBlockReason = this.explainSignalRepoBlock(task);
 
-        if (scopeBlockReason) {
-          if (!dryRun) {
-            this.writeTaskTriage(task, {
-              status: "needs_scope",
-              verdict: "needs_scope",
-              confidence: 0.9,
-              reason: scopeBlockReason,
-              reviewer: "layer0-repo-guard",
-              reviewedAt: this.nowIso(),
-            });
-          }
-          needsScopeCount += 1;
+      // Paused/missing signal repos stay parked; once the asset is active again, requeue Layer 0 holds.
+      if (
+        task.sourceRef?.startsWith("signal://") &&
+        prevStatus === "needs_scope" &&
+        triage.reviewer === "layer0-repo-guard"
+      ) {
+        if (!scopeBlockReason) {
+          this.releaseTaskToUnreviewed(task, dryRun);
           items.push({
             taskId: task.id,
             title: task.title,
             previousStatus: prevStatus,
-            nextStatus: "needs_scope",
+            nextStatus: "unreviewed",
             taskStatusAfter: task.status,
             verdict: "needs_scope",
-            confidence: 0.9,
-            reason: scopeBlockReason,
+            confidence: 1,
+            reason: "关联代码资产已恢复活跃，Layer 0 解除暂停拦截并重新排队审查",
             applied: !dryRun,
           });
         }
+        continue;
+      }
+
+      if (prevStatus === "needs_scope" && isInconclusiveAgyFailure(task)) {
+        this.releaseTaskToUnreviewed(task, dryRun);
+        items.push({
+          taskId: task.id,
+          title: task.title,
+          previousStatus: prevStatus,
+          nextStatus: "unreviewed",
+          taskStatusAfter: task.status,
+          verdict: "needs_code_check",
+          confidence: 0.5,
+          reason: "先前 agy 只读复核失败或未返回结构化 JSON（inconclusive），已重新排队",
+          applied: !dryRun,
+        });
+        continue;
+      }
+
+      // Check signal:// tasks bound to paused or missing repos
+      if (task.sourceRef?.startsWith("signal://") && prevStatus === "unreviewed" && scopeBlockReason) {
+        if (!dryRun) {
+          this.writeTaskTriage(task, {
+            status: "needs_scope",
+            verdict: "needs_scope",
+            confidence: 0.9,
+            reason: scopeBlockReason,
+            reviewer: "layer0-repo-guard",
+            reviewedAt: this.nowIso(),
+          });
+        }
+        needsScopeCount += 1;
+        items.push({
+          taskId: task.id,
+          title: task.title,
+          previousStatus: prevStatus,
+          nextStatus: "needs_scope",
+          taskStatusAfter: task.status,
+          verdict: "needs_scope",
+          confidence: 0.9,
+          reason: scopeBlockReason,
+          applied: !dryRun,
+        });
       }
     }
 
@@ -1208,7 +1464,11 @@ export class TaskTriageService {
     const excluded = new Set<string>(options.excludeTaskIds ?? []);
     const unreviewedTodos = this.taskPlanning
       .listTasks({ status: "todo", includeSubtasks: true })
-      .filter((t) => !excluded.has(t.id) && getTaskTriageStatus(t) === "unreviewed")
+      .filter(
+        (t) =>
+          !excluded.has(t.id) &&
+          (getTaskTriageStatus(t) === "unreviewed" || isInconclusiveAgyFailure(t)),
+      )
       .sort((a, b) => b.priority - a.priority || a.createdAt.localeCompare(b.createdAt))
       .slice(0, batchSize);
 
@@ -1567,9 +1827,17 @@ export class TaskTriageService {
 
       // 2. Layer 1 + 1.5 Bot Triage Batch (if unreviewed remain)
       let batchReport: TriageRunReport | null = null;
-      const sweptIds = dryRun ? sweepReport.items.map((i) => i.taskId) : [];
-      const funnelAfterSweep = this.getFunnelCounts();
-      if (funnelAfterSweep.unreviewed > 0) {
+      const sweptIds = dryRun
+        ? sweepReport.items.filter((item) => item.nextStatus !== "unreviewed").map((item) => item.taskId)
+        : [];
+      const pendingRetry = this.taskPlanning
+        .listTasks({ status: "todo", includeSubtasks: true })
+        .some(
+          (task) =>
+            !sweptIds.includes(task.id) &&
+            (getTaskTriageStatus(task) === "unreviewed" || isInconclusiveAgyFailure(task)),
+        );
+      if (pendingRetry) {
         batchReport = await this.runBotTriageBatch({
           batchSize: options.batchSize ?? config.batchSize,
           dryRun,

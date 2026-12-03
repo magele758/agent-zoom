@@ -51,6 +51,10 @@ export type RepoEvolutionEventType =
   | "decision_rejected"
   | "status_changed"
   | "promoted_to_opportunity"
+  | "promoted_to_task"
+  | "absorption_completed"
+  | "consolidation_launched"
+  | "autopilot_tick"
   | "sync_completed"
   | "domain_clustered";
 
@@ -195,6 +199,8 @@ export interface RepoAbsorptionLink {
   decisionPacketId: string | null;
   decisionStatus?: string | null;
   opportunityId: string | null;
+  planningTaskId?: string | null;
+  planningEpicId?: string | null;
   createdBy: "ai" | "manual";
   createdAt: string;
   updatedAt: string;
@@ -248,6 +254,12 @@ export interface RepoEvolutionConfig {
   minLinkSimilarity: number;
   spotlightBonus: number;
   allowPrivateLlmByDefault: boolean;
+  autopilotEnabled?: boolean;
+  autoSyncIntervalHours?: number;
+  autoAnalyzeTopK?: number;
+  autoDispatchEnabled?: boolean;
+  autoCreatePr?: boolean;
+  autoMultiRepoUnlock?: boolean;
   updatedAt: string;
 }
 
@@ -745,6 +757,12 @@ export interface UpdateRepoEvolutionConfigInput {
   minLinkSimilarity?: number;
   spotlightBonus?: number;
   allowPrivateLlmByDefault?: boolean;
+  autopilotEnabled?: boolean;
+  autoSyncIntervalHours?: number;
+  autoAnalyzeTopK?: number;
+  autoDispatchEnabled?: boolean;
+  autoCreatePr?: boolean;
+  autoMultiRepoUnlock?: boolean;
 }
 
 export interface ImportGithubListsResult {
@@ -789,9 +807,9 @@ export const REPO_VITALITY_LABELS: Record<RepoVitality, string> = {
 };
 
 export const REPO_AUTOMATION_MODE_LABELS: Record<RepoEvolutionAutomationMode, string> = {
-  mailbox_review: "V1 总裁信箱审批留痕（默认，不自动改代码）",
-  auto_opportunity: "预留：批准后自动转研发选题",
-  full_auto: "预留：批准后自动进入暗工厂",
+  mailbox_review: "信箱审批留痕（审批后手工一键开干）",
+  auto_opportunity: "半自动闭环（审批通过自动建任务并负载均衡派发）",
+  full_auto: "全自动演化（定时同步 + 自动深读设计 + 低风险直发暗工厂 + 多仓自动解锁）",
 };
 
 export const REPO_EVOLUTION_EVENT_LABELS: Record<RepoEvolutionEventType, string> = {
@@ -808,6 +826,10 @@ export const REPO_EVOLUTION_EVENT_LABELS: Record<RepoEvolutionEventType, string>
   decision_rejected: "总裁驳回吸收",
   status_changed: "吸收状态更新",
   promoted_to_opportunity: "转为研发选题",
+  promoted_to_task: "转为研发任务并派发",
+  absorption_completed: "吸收落地完成",
+  consolidation_launched: "启动多仓协同研发",
+  autopilot_tick: "自动演化节拍巡检",
   sync_completed: "GitHub 同步完成",
   domain_clustered: "领域智能聚类",
 };
@@ -1097,6 +1119,8 @@ export interface ArchitectureConsolidationItem {
   evidence: ArchitectureEvidenceRef[];
   decisionPacketId?: string | null;
   decisionStatus?: string | null;
+  epicId?: string | null;
+  taskIds?: string[];
 }
 
 export interface ArchitectureCodeMapRef {
@@ -1336,3 +1360,63 @@ export const PARADIGM_VERDICT_LABELS: Record<ParadigmComparisonVerdict, string> 
   engineering_tweak: "工程微调",
   paradigm_shift: "范式跃迁",
 };
+
+export interface PromoteLinkToTaskInput {
+  title?: string;
+  description?: string;
+  project?: string;
+  verifyCommand?: string;
+  priority?: number;
+  dispatchImmediately?: boolean;
+  autoCreatePr?: boolean;
+}
+
+export interface PromoteLinkToTaskResult {
+  link: RepoAbsorptionLink;
+  taskId: string;
+  project: string;
+  resolvedRepoPath: string | null;
+  runId?: string | null;
+  agentName?: string | null;
+}
+
+export interface LaunchConsolidationPlanInput {
+  itemId: string;
+  upstreamProject?: string;
+  upstreamRepoPath?: string;
+  dispatchImmediately?: boolean;
+  autoCreatePr?: boolean;
+  note?: string;
+}
+
+export interface LaunchConsolidationPlanResult {
+  primitive: ArchitecturePrimitive;
+  item: ArchitectureConsolidationItem;
+  epicId: string;
+  taskIds: string[];
+  upstreamTaskId: string;
+  downstreamTaskIds: string[];
+  dispatchedRunId?: string | null;
+  dispatchedAgentName?: string | null;
+}
+
+export interface RepoEvolutionAutopilotTickOptions {
+  dryRun?: boolean;
+  forceSync?: boolean;
+  maxAnalyze?: number;
+  maxDispatch?: number;
+  triggeredBy?: "scheduled" | "manual" | "toggle" | "event";
+}
+
+export interface RepoEvolutionAutopilotTickResult {
+  enabled: boolean;
+  dryRun: boolean;
+  synced: boolean;
+  analyzedLinks: number;
+  submittedDecisions: number;
+  dispatchedTasks: number;
+  absorbedLinks: number;
+  skippedReason: string | null;
+  notes: string[];
+  at: string;
+}

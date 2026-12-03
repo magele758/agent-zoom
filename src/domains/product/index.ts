@@ -129,6 +129,174 @@ const JOURNAL_ACTION_CONTAINER_HEADINGS = new Set([
 interface ExtractedJournalItem {
   title: string;
   body: string;
+  tags: string[];
+  sectionHeading: string;
+}
+
+interface JournalSection {
+  h2: string;
+  heading: string;
+  lines: string[];
+  incremental: boolean;
+}
+
+const GENERIC_PATH_BASES = new Set([
+  "src",
+  "dist",
+  "app",
+  "web",
+  "lib",
+  "bin",
+  "node_modules",
+  "users",
+  "home",
+  "developer",
+  "private",
+  "tmp",
+  "var",
+  "volumes",
+]);
+
+const ALIAS_STOPWORDS = new Set([
+  "default",
+  "node",
+  "test",
+  "tests",
+  "main",
+  "master",
+  "repo",
+  "repos",
+  "http",
+  "https",
+  "true",
+  "false",
+  "null",
+  "undefined",
+  "markdown",
+  "journal",
+  "daily",
+  "review",
+]);
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function cleanJournalItemTitle(rawTitle: string): string {
+  const text = stripCandidateTitlePrefix(rawTitle)
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\*\*/g, "")
+    .replace(/__/g, "")
+    .replace(/\*+(?=[:：])/g, "")
+    .replace(/^\*+|\*+$/g, "");
+  return text.replace(/[ \t]{2,}/g, " ").trim();
+}
+
+function isIncrementalSectionHeading(heading: string): boolean {
+  return /(?:\d{1,2}:\d{2})|增量|(?:\b4h\b)|4\s*小时|四小时/i.test(heading);
+}
+
+function sectionContext(sec: Pick<JournalSection, "h2" | "heading">): string {
+  if (sec.h2 && sec.h2 !== sec.heading) return `## ${sec.h2}\n\n### ${sec.heading}`;
+  return `## ${sec.heading}`;
+}
+
+function compactAlias(alias: string): string {
+  return alias.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "");
+}
+
+function expandAliases(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const seeds = [trimmed];
+  for (const match of trimmed.matchAll(/\(([^)]*)\)/g)) {
+    if (match[1]?.trim()) seeds.push(match[1]);
+  }
+  const withoutParen = trimmed.replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+  if (withoutParen) seeds.push(withoutParen);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const seed of seeds) {
+    for (const part of seed.split(/[/|,，、;；]+/)) {
+      const cleaned = part.replace(/[()[\]{}]/g, " ").replace(/\s+/g, " ").trim();
+      const key = cleaned.toLowerCase();
+      if (!cleaned || seen.has(key)) continue;
+      seen.add(key);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function collectAssetAliases(asset: {
+  slug: string;
+  name: string;
+  repoFullName: string;
+  localRepoPath: string;
+}): string[] {
+  const set = new Set<string>();
+  const add = (value?: string | null, split = true) => {
+    const trimmed = (value ?? "").trim();
+    if (!trimmed) return;
+    if (!split) {
+      set.add(trimmed);
+      return;
+    }
+    for (const alias of expandAliases(trimmed)) set.add(alias);
+  };
+  add(asset.slug);
+  add(asset.name);
+  add(asset.repoFullName, false);
+  add(asset.repoFullName.split("/").pop());
+  const pathBase = asset.localRepoPath.split(/[/\\]/).filter(Boolean).pop();
+  if (pathBase && !GENERIC_PATH_BASES.has(pathBase.toLowerCase())) add(pathBase);
+  for (const extra of extraFieldAliases(asset)) add(extra);
+  return [...set];
+}
+
+function collectProductAliases(product: { slug: string; name: string }): string[] {
+  const set = new Set<string>();
+  for (const alias of [...expandAliases(product.slug), ...expandAliases(product.name), ...extraFieldAliases(product)]) {
+    if (alias.trim()) set.add(alias.trim());
+  }
+  return [...set];
+}
+
+function extraFieldAliases(record: object): string[] {
+  const rec = record as Record<string, unknown>;
+  const out: string[] = [];
+  for (const key of ["description", "tags", "keywords", "note", "notes", "aliases", "summary"]) {
+    const value = rec[key];
+    if (typeof value === "string") out.push(...expandAliases(value));
+    else if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === "string") out.push(...expandAliases(item));
+      }
+    }
+  }
+  return out;
+}
+
+function aliasHits(haystack: string, alias: string): boolean {
+  const trimmed = alias.trim();
+  if (!trimmed || trimmed.length > 160) return false;
+  if (/^https?:/i.test(trimmed) || trimmed.includes("://")) return false;
+  const compact = compactAlias(trimmed);
+  if (compact.length < 4 || ALIAS_STOPWORDS.has(compact)) return false;
+  if (trimmed.includes("/")) {
+    return new RegExp(`(?:^|[^A-Za-z0-9])${escapeRegExp(trimmed)}(?:[^A-Za-z0-9]|$)`, "i").test(haystack);
+  }
+  const tokens = trimmed
+    .toLowerCase()
+    .split(/[\s\-_]+/)
+    .map((token) => token.replace(/[^a-z0-9\u4e00-\u9fa5]+/g, ""))
+    .filter((token) => token.length > 0);
+  if (tokens.length === 0) return false;
+  if (tokens.length === 1 && tokens[0].length < 4) return false;
+  const pattern = tokens.map(escapeRegExp).join("[\\s\\-_]*");
+  return new RegExp(`(?:^|[^A-Za-z0-9])${pattern}(?:[^A-Za-z0-9_-]|$)`, "i").test(haystack);
 }
 
 function safeJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -181,40 +349,54 @@ function parseTaskIdsFromPayload(payload?: Record<string, unknown>): string[] {
 
 export function extractJournalActionableItems(markdown: string): ExtractedJournalItem[] {
   const lines = markdown.split(/\r?\n/);
-  const sections: Array<{ heading: string; lines: string[] }> = [];
-  let current: { heading: string; lines: string[] } | null = null;
+  const sections: JournalSection[] = [];
+  let h2 = "";
+  let h2Incremental = false;
+  let current: JournalSection | null = null;
 
   for (const line of lines) {
     const match = /^(#{2,3})\s+(.+?)\s*$/.exec(line);
     if (match) {
       if (current) sections.push(current);
-      current = { heading: match[2].trim(), lines: [] };
+      const level = match[1].length;
+      const heading = cleanJournalItemTitle(match[2]);
+      if (level === 2) {
+        h2 = heading;
+        h2Incremental = isIncrementalSectionHeading(heading);
+      }
+      current = {
+        h2: level === 2 ? heading : h2,
+        heading,
+        lines: [],
+        incremental: level === 2 ? h2Incremental : h2Incremental || isIncrementalSectionHeading(heading),
+      };
       continue;
     }
-    if (current) {
-      current.lines.push(line);
-    }
+    if (current) current.lines.push(line);
   }
   if (current) sections.push(current);
 
   const extracted: ExtractedJournalItem[] = [];
   const seenTitles = new Set<string>();
-  const pushCandidate = (rawTitle: string, rawBody: string) => {
-    const cleanedTitle = stripCandidateTitlePrefix(rawTitle).slice(0, 240);
+  const pushCandidate = (rawTitle: string, sec: JournalSection) => {
+    const cleanedFull = cleanJournalItemTitle(rawTitle);
+    const cleanedTitle = cleanedFull.slice(0, 240);
     if (!cleanedTitle) return;
-    if (isDigestOrNonActionableNoise(cleanedTitle, rawBody).noisy) return;
-    const key = cleanedTitle.toLowerCase();
+    if (isDigestOrNonActionableNoise(cleanedTitle, cleanedFull).noisy) return;
+    const sectionHeading = sec.h2 && sec.h2 !== sec.heading ? `${sec.h2} / ${sec.heading}` : sec.heading;
+    const key = `${sectionHeading}\n${cleanedTitle}`.toLowerCase();
     if (seenTitles.has(key)) return;
     seenTitles.add(key);
     extracted.push({
       title: cleanedTitle,
-      body: rawBody.slice(0, 2000),
+      body: `${sectionContext(sec)}\n\n${cleanedFull}`.trim().slice(0, 2000),
+      tags: sec.incremental ? ["4h-digest"] : [],
+      sectionHeading,
     });
   };
 
   for (const sec of sections) {
     const headingLower = sec.heading.trim().toLowerCase();
-    const rawBody = sec.lines.join("\n").trim();
 
     // Only extract from explicit action/todo sections or explicit unchecked `- [ ]` task items.
     // Never turn arbitrary news/digest headings (e.g. Twitter / GitHub Trending roundups) into dev proposals.
@@ -223,16 +405,12 @@ export function extractJournalActionableItems(markdown: string): ExtractedJourna
         .map((l) => /^\s*-\s*\[\s*\]\s+(.+?)\s*$/.exec(l)?.[1]?.trim())
         .filter((x): x is string => Boolean(x));
       if (checklistMatches.length > 0) {
-        for (const item of checklistMatches) {
-          pushCandidate(item, rawBody);
-        }
+        for (const item of checklistMatches) pushCandidate(item, sec);
       } else {
         const plainBullets = sec.lines
           .map((l) => /^\s*[-*]\s+(.+?)\s*$/.exec(l)?.[1]?.trim())
           .filter((x): x is string => Boolean(x && !x.startsWith("[x]") && !x.startsWith("[X]")));
-        for (const bullet of plainBullets) {
-          pushCandidate(bullet, rawBody);
-        }
+        for (const bullet of plainBullets) pushCandidate(bullet, sec);
       }
       continue;
     }
@@ -240,9 +418,7 @@ export function extractJournalActionableItems(markdown: string): ExtractedJourna
     // Outside action containers, ONLY rescue explicit unchecked `- [ ]` checklist tasks
     for (const l of sec.lines) {
       const unchecked = /^\s*-\s*\[\s*\]\s+(.+?)\s*$/.exec(l)?.[1]?.trim();
-      if (unchecked) {
-        pushCandidate(unchecked, `${sec.heading}\n\n${rawBody}`.trim());
-      }
+      if (unchecked) pushCandidate(unchecked, sec);
     }
   }
 
@@ -739,6 +915,37 @@ export class ProductDepartment implements DepartmentModule {
     return "default";
   }
 
+  private resolveProjectOrAsset(title: string, body: string): string | null {
+    const heading = body
+      .split(/\r?\n/)
+      .filter((line) => /^#{1,6}\s+/.test(line))
+      .join("\n");
+    return this.matchRegisteredRef(title) ?? this.matchRegisteredRef(heading) ?? this.matchRegisteredRef(body);
+  }
+
+  private matchRegisteredRef(haystack: string): string | null {
+    const text = haystack.trim();
+    if (!text) return null;
+    const best = { ref: "", score: 0 };
+    const consider = (ref: string, aliases: string[], bonus: number) => {
+      for (const alias of aliases) {
+        if (!aliasHits(text, alias)) continue;
+        const score = compactAlias(alias).length + bonus;
+        if (score > best.score) {
+          best.ref = ref;
+          best.score = score;
+        }
+      }
+    };
+    for (const asset of this.kernel.registry.listAssets()) {
+      consider(asset.slug || asset.name, collectAssetAliases(asset), 1);
+    }
+    for (const product of this.kernel.registry.listProducts()) {
+      consider(product.slug || product.name, collectProductAliases(product), 0);
+    }
+    return best.ref || null;
+  }
+
   async ingestSignal(input: IngestSignalInput): Promise<IngestSignalResult> {
     const title = (input.title ?? "").trim();
     if (!title) {
@@ -747,7 +954,12 @@ export class ProductDepartment implements DepartmentModule {
     const source = (input.source ?? "manual").trim() || "manual";
     const body = (input.body ?? input.description ?? "").trim();
     const rawRef = (input.projectRef ?? input.projectOrAssetRef ?? "").trim();
-    const projectRef = rawRef || this.inferProjectRefFromText(title, body);
+    let projectRef = rawRef || this.inferProjectRefFromText(title, body);
+    if (source.startsWith("journal:") && (!rawRef || rawRef === "default")) {
+      const matched = this.resolveProjectOrAsset(title, body);
+      if (matched) projectRef = matched;
+    }
+    if (!projectRef) projectRef = "default";
     const tags = dedupeStrings(input.tags);
     const dedupeKey =
       (input.dedupeKey ?? "").trim() || `${source}:${projectRef}:${shortHash(title)}`;
@@ -1143,7 +1355,7 @@ export class ProductDepartment implements DepartmentModule {
           }
           const items = extractJournalActionableItems(content);
           for (const item of items) {
-            const dedupeKey = `journal:${fileName}:${shortHash(item.title)}`;
+            const dedupeKey = `journal:${fileName}:${shortHash(`${item.sectionHeading}\n${item.title}`)}`;
             if (this.getSignalByDedupeKey(dedupeKey)) continue;
 
             const res = await this.ingestSignal({
@@ -1151,7 +1363,7 @@ export class ProductDepartment implements DepartmentModule {
               source: `journal:${fileName}`,
               title: item.title,
               body: item.body,
-              tags: ["journal", "daily-review"],
+              tags: dedupeStrings(["journal", "daily-review", ...item.tags]),
               autoPromote: options.autoPromote,
               proposeDecisionIfBorderline: options.proposeDecisionIfBorderline,
             });

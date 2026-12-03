@@ -104,6 +104,7 @@ const KANBAN_COLUMNS: Array<{ key: KanbanColumnKey; label: string; hint: string 
 
 const STATUS_LABELS: Record<PlanningTaskStatus, string> = {
   todo: "Todo",
+  designing: "Design",
   assigned: "Assigned",
   in_progress: "In Progress",
   pr_open: "PR Open",
@@ -116,6 +117,7 @@ const STATUS_LABELS: Record<PlanningTaskStatus, string> = {
 
 const STATUS_COLORS: Record<PlanningTaskStatus, string> = {
   todo: "#8c948c",
+  designing: "#6b4f8a",
   assigned: "#587968",
   in_progress: "#1f6e78",
   pr_open: "#2f8c96",
@@ -229,6 +231,7 @@ function columnForStatus(status: PlanningTaskStatus): keyof Pick<
   KanbanBoardResponse,
   "todo" | "assigned" | "in_progress" | "review" | "done" | "failed" | "archived"
 > {
+  if (status === "designing") return "todo";
   if (status === "pr_open") return "in_progress";
   if (status === "published") return "done";
   return status;

@@ -11,6 +11,13 @@ const markdown = "# 日记\n## 上午\n### 研究\n- 私人上下文 A\n- [ ] **
 const project = "个人应用/账本";
 const registry = { projects: [{ name: "账本", repositories: [{ fullName: "example/ledger" }] }] };
 
+test("source discovery previews by default and saves only with --apply", async () => {
+  const request = async (path, payload) => ({ path, ...payload });
+  const path = "/api/opc/sources/discovery";
+  assert.deepEqual(await runSources(["discover"], { request }), { path, preview: true });
+  assert.deepEqual(await runSources(["discover", "--apply"], { request }), { path, preview: false });
+});
+
 function snapshot(name) {
   const base = "https://github.com/" + name;
   return {

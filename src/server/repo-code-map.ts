@@ -1903,6 +1903,82 @@ export function buildCodeMapGroundedModuleAnalysis(input: {
   return { rationale, items };
 }
 
+function normalizeTreePath(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^\.\//, "").trim();
+}
+
+function manifestPaths(treePaths: string[], filename: string): string[] {
+  return treePaths
+    .map(normalizeTreePath)
+    .filter((p) => p === filename || p.endsWith("/" + filename))
+    .sort((a, b) => a.split("/").length - b.split("/").length || a.length - b.length);
+}
+
+function readManifestBlob(blobs: Map<string, string> | undefined, path: string): string | null {
+  if (!blobs) return null;
+  if (blobs.has(path)) return blobs.get(path) ?? null;
+  const base = path.split("/").pop() ?? path;
+  for (const [key, value] of blobs) {
+    const norm = normalizeTreePath(key);
+    if (norm === path || norm === base || norm.endsWith("/" + path) || norm.endsWith("/" + base)) return value;
+  }
+  return null;
+}
+
+function isPlaceholderTestScript(script: string): boolean {
+  return /no test specified/i.test(script);
+}
+
+/**
+ * 根据仓库文件树与可选清单内容推断可执行验证命令。
+ * 优先级：package.json scripts.test → scripts.typecheck → Cargo.toml → go.mod → pytest。
+ */
+export function inferVerifyCommandFromTree(treePaths: string[], blobs?: Map<string, string>): string {
+  const pkgPaths = manifestPaths(treePaths, "package.json");
+  for (const pkgPath of pkgPaths) {
+    const raw = readManifestBlob(blobs, pkgPath);
+    if (!raw) continue;
+    try {
+      const json = JSON.parse(raw) as { scripts?: Record<string, unknown> };
+      const scripts = json.scripts ?? {};
+      const test = typeof scripts.test === "string" ? scripts.test.trim() : "";
+      if (test && !isPlaceholderTestScript(test)) return "npm test";
+      const typecheck = typeof scripts.typecheck === "string" ? scripts.typecheck.trim() : "";
+      if (typecheck) return "npm run typecheck";
+    } catch {
+      // 损坏的 package.json 继续看其它清单
+    }
+  }
+
+  if (manifestPaths(treePaths, "Cargo.toml").length > 0) return "cargo test";
+  if (manifestPaths(treePaths, "go.mod").length > 0) return "go test ./...";
+  if (manifestPaths(treePaths, "pyproject.toml").length > 0 || manifestPaths(treePaths, "pytest.ini").length > 0) {
+    return "pytest";
+  }
+  if (pkgPaths.length > 0) return "npm test";
+  return "";
+}
+
+function formatSnippetBlock(
+  title: string,
+  snippets: Map<string, string> | undefined,
+  maxFiles: number,
+  maxChars: number,
+): string[] {
+  if (!snippets || snippets.size === 0) return [];
+  const lines = ["", title];
+  let count = 0;
+  for (const [path, raw] of snippets) {
+    if (count >= maxFiles) break;
+    const text = String(raw ?? "").slice(0, maxChars);
+    if (!text.trim()) continue;
+    lines.push(`----- ${path} -----`);
+    lines.push(text);
+    count++;
+  }
+  return count > 0 ? lines : [];
+}
+
 export function buildCodeMapLinkLlmPrompt(input: {
   source: RepoEvolutionNode;
   target: RepoEvolutionNode;
@@ -1910,6 +1986,8 @@ export function buildCodeMapLinkLlmPrompt(input: {
   targetCodeMap: RepoCodeMap | null;
   sourceContent: RepoContent | null;
   targetContent: RepoContent | null;
+  sourceSnippets?: Map<string, string>;
+  targetSnippets?: Map<string, string>;
 }): string {
   const { source, target, sourceCodeMap, targetCodeMap, sourceContent, targetContent } = input;
   const formatMapBlock = (label: string, node: RepoEvolutionNode, cm: RepoCodeMap | null, content: RepoContent | null) => {
@@ -1953,7 +2031,20 @@ export function buildCodeMapLinkLlmPrompt(input: {
     formatMapBlock("源参考 Star 仓库", source, sourceCodeMap, sourceContent),
     "",
     formatMapBlock("目标自有仓库", target, targetCodeMap, targetContent),
+    ...formatSnippetBlock(
+      "源仓热点真实源码摘录（最多 3 个文件，每文件最多 2,200 字符）",
+      input.sourceSnippets,
+      3,
+      2200,
+    ),
+    ...formatSnippetBlock(
+      "目标仓落点真实源码摘录（最多 2 个文件，每文件最多 1,800 字符）",
+      input.targetSnippets,
+      2,
+      1800,
+    ),
     "",
-    `严格输出 JSON 对象：{"rationale":"一句话核心价值总结","modules":[{"sourceModulePath":"真实源仓文件路径","targetModulePath":"真实目标仓文件路径","sourceSymbols":["真实符号1"],"targetSymbols":["真实目标符号1"],"absorbableMechanism":"...","currentGap":"...","adaptationPlan":"...","steps":["步骤1","步骤2","步骤3"],"acceptanceCriteria":["验收标准1","验收标准2"],"effort":"S|M|L","risk":"low|medium|high","evidenceLinks":[{"label":"...","url":"https://github.com/...","path":"..."}]}]}`,
+    `请基于真实实现代码（而不是仅 8 行签名）给出精确改造方案。`,
+    `严格输出 JSON 对象：{"rationale":"一句话核心价值总结","verifyCommand":"可选，目标仓真实可执行验证命令","modules":[{"sourceModulePath":"真实源仓文件路径","targetModulePath":"真实目标仓文件路径","sourceSymbols":["真实符号1"],"targetSymbols":["真实目标符号1"],"absorbableMechanism":"...","currentGap":"...","adaptationPlan":"...","steps":["步骤1","步骤2","步骤3"],"acceptanceCriteria":["验收标准1","验收标准2"],"effort":"S|M|L","risk":"low|medium|high","evidenceLinks":[{"label":"...","url":"https://github.com/...","path":"..."}]}]}`,
   ].join("\n");
 }

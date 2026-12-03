@@ -7,6 +7,7 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { IndexedRepo, RepoContent } from "../activity-index-types.ts";
 import type { DecisionGateway } from "../kernel/decisions.ts";
+import type { OpcKernel } from "../kernel/index.ts";
 import type { DecisionPacket } from "../kernel/types.ts";
 import type { ProvidersConfig } from "../providers-types.ts";
 import type {
@@ -21,8 +22,14 @@ import type {
   CreateRepoLinkInput,
   ImportGithubListsResult,
   MergeRepoDomainsInput,
+  LaunchConsolidationPlanInput,
+  LaunchConsolidationPlanResult,
   PromoteLinkToOpportunityInput,
   PromoteLinkToOpportunityResult,
+  PromoteLinkToTaskInput,
+  PromoteLinkToTaskResult,
+  RepoEvolutionAutopilotTickOptions,
+  RepoEvolutionAutopilotTickResult,
   RepoAbsorptionEvent,
   RepoAbsorptionLink,
   RepoAbsorptionStatus,
@@ -103,7 +110,9 @@ import type {
   SubmitConsolidationResult,
   UpdateArchitecturePrimitiveInput,
 } from "../repo-evolution-types.ts";
+import type { ReferenceRepoContext } from "../unified-dispatch-types.ts";
 import type { OpportunityStore } from "./autonomy.ts";
+import type { TaskPlanningStore } from "./task-planning.ts";
 import { repoContent, searchRepo } from "./company-repo-content.ts";
 import { ApiError } from "./logic.ts";
 import {
@@ -120,6 +129,7 @@ import {
   buildCodeMapLinkLlmPrompt,
   createGhCodeMapFetcher,
   findUnfetchedHotspotTargets,
+  inferVerifyCommandFromTree,
   scanLocalRepoReadOnly,
   selectCandidateSourceFiles,
   summarizeCodeMapBrief,
@@ -208,6 +218,28 @@ export interface GitHubEvolutionFetcher {
   searchRepoContent(repo: IndexedRepo, term: string): Promise<RepoEvolutionContentSearchResult>;
 }
 
+export interface RepoEvolutionDeepAnalysisInput {
+  linkId: string;
+  source: RepoEvolutionNode;
+  target: RepoEvolutionNode;
+  prompt: string;
+  sourceSnippets: Map<string, string>;
+  targetSnippets: Map<string, string>;
+}
+
+export type RepoEvolutionDeepAnalyzer = (
+  input: RepoEvolutionDeepAnalysisInput,
+) => Promise<{ text?: string | null } | null | void>;
+
+export type RepoEvolutionTaskDispatcher = (
+  taskId: string,
+  opts?: {
+    autoCreatePr?: boolean;
+    referenceRepos?: ReferenceRepoContext[];
+    triggeredBy?: string;
+  },
+) => Promise<{ runId: string; agentName: string }>;
+
 export interface RepoEvolutionServiceOptions {
   pool: PgPoolLike;
   decisions?: DecisionGateway;
@@ -220,6 +252,11 @@ export interface RepoEvolutionServiceOptions {
   llmCaller?: typeof callConfiguredLLM;
   vectorCaller?: typeof computeSemanticVector;
   now?: () => number;
+  taskPlanning?: TaskPlanningStore;
+  kernel?: OpcKernel;
+  taskDispatcher?: RepoEvolutionTaskDispatcher;
+  resolveRepoPath?: (project: string) => string | null;
+  deepAnalyzer?: RepoEvolutionDeepAnalyzer;
 }
 
 interface SeedDomainSpec {
@@ -1604,6 +1641,32 @@ function slugifyDomain(raw: string): string {
     .replace(/^-+|-+$/g, "");
   if (ascii) return ascii.slice(0, 64);
   return `domain-${randomUUID().slice(0, 8)}`;
+}
+
+function pgBool(value: unknown, fallback: boolean): boolean {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  const s = String(value).trim().toLowerCase();
+  if (s === "t" || s === "true" || s === "1" || s === "yes") return true;
+  if (s === "f" || s === "false" || s === "0" || s === "no") return false;
+  return fallback;
+}
+
+function pgInt(value: unknown, fallback: number): number {
+  if (value === undefined || value === null || value === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+function sameRepoRef(a: string, b: string): boolean {
+  const na = a.trim().toLowerCase();
+  const nb = b.trim().toLowerCase();
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const sa = na.split("/").pop() ?? na;
+  const sb = nb.split("/").pop() ?? nb;
+  return sa === sb;
 }
 
 function toIso(value: unknown): string | null {
@@ -3864,6 +3927,39 @@ const updateConfigSchema = z.object({
   minLinkSimilarity: z.number().min(0.05).max(0.95).optional(),
   spotlightBonus: z.number().min(0).max(0.3).optional(),
   allowPrivateLlmByDefault: z.boolean().optional(),
+  autopilotEnabled: z.boolean().optional(),
+  autoSyncIntervalHours: z.number().int().min(1).max(168).optional(),
+  autoAnalyzeTopK: z.number().int().min(0).max(20).optional(),
+  autoDispatchEnabled: z.boolean().optional(),
+  autoCreatePr: z.boolean().optional(),
+  autoMultiRepoUnlock: z.boolean().optional(),
+});
+
+const promoteTaskSchema = z.object({
+  title: z.string().trim().min(1).max(300).optional(),
+  description: z.string().max(8000).optional(),
+  project: z.string().trim().min(1).max(120).optional(),
+  verifyCommand: z.string().max(2000).optional(),
+  priority: z.number().int().min(1).max(10).optional(),
+  dispatchImmediately: z.boolean().optional(),
+  autoCreatePr: z.boolean().optional(),
+});
+
+const launchConsolidationSchema = z.object({
+  itemId: z.string().trim().min(1).max(120),
+  upstreamProject: z.string().trim().min(1).max(160).optional(),
+  upstreamRepoPath: z.string().trim().min(1).max(500).optional(),
+  dispatchImmediately: z.boolean().optional(),
+  autoCreatePr: z.boolean().optional(),
+  note: z.string().trim().max(2000).optional(),
+});
+
+const autopilotTickSchema = z.object({
+  dryRun: z.boolean().optional(),
+  forceSync: z.boolean().optional(),
+  maxAnalyze: z.number().int().min(0).max(20).optional(),
+  maxDispatch: z.number().int().min(0).max(20).optional(),
+  triggeredBy: z.enum(["scheduled", "manual", "toggle", "event"]).optional(),
 });
 
 const generateCodeMapSchema = z.object({
@@ -3942,6 +4038,12 @@ export class RepoEvolutionService {
   private initPromise: Promise<void> | null = null;
   private activeSyncPromise: Promise<RepoEvolutionSyncJob> | null = null;
   private handlersRegistered = false;
+  private taskPlanning?: TaskPlanningStore;
+  private kernel?: OpcKernel;
+  private taskDispatcher?: RepoEvolutionTaskDispatcher;
+  private resolveRepoPath?: (project: string) => string | null;
+  private deepAnalyzer?: RepoEvolutionDeepAnalyzer;
+  private kernelUnsubs: Array<() => void> = [];
 
   constructor(options: RepoEvolutionServiceOptions) {
     this.pool = options.pool;
@@ -3955,9 +4057,14 @@ export class RepoEvolutionService {
     this.llmCaller = options.llmCaller ?? callConfiguredLLM;
     this.vectorCaller = options.vectorCaller ?? computeSemanticVector;
     this.now = options.now ?? (() => Date.now());
+    this.taskPlanning = options.taskPlanning;
+    this.taskDispatcher = options.taskDispatcher;
+    this.resolveRepoPath = options.resolveRepoPath;
+    this.deepAnalyzer = options.deepAnalyzer;
     if (this.decisions) {
       this.registerDecisionHandlers(this.decisions);
     }
+    if (options.kernel) this.attachKernel(options.kernel);
   }
 
   private async computeSafeVector(
@@ -3987,6 +4094,72 @@ export class RepoEvolutionService {
 
   attachCanvasProjector(projector: ArchitectureCanvasProjector): void {
     this.projectToCanvas = projector;
+  }
+
+  attachTaskPlanning(taskPlanning: TaskPlanningStore): void {
+    this.taskPlanning = taskPlanning;
+  }
+
+  attachKernel(kernel: OpcKernel): void {
+    this.clearKernelSubscriptions();
+    this.kernel = kernel;
+    const unsubRelease = kernel.events.subscribe("factory.release_completed", (event) => {
+      const payload = (event.payload ?? {}) as Record<string, unknown>;
+      const taskId = String(payload.taskId ?? "").trim();
+      if (!taskId) return;
+      if (payload.status != null && String(payload.status) !== "succeeded") return;
+      const releaseSha = payload.releaseSha != null ? String(payload.releaseSha) : null;
+      void this.handleTaskCompletion({
+        taskId,
+        status: "published",
+        releaseSha,
+        actor: "factory",
+      });
+    });
+    const unsubVerified = kernel.events.subscribe("factory.run_verified", (event) => {
+      const payload = (event.payload ?? {}) as Record<string, unknown>;
+      const taskId = String(payload.taskId ?? "").trim();
+      if (!taskId) return;
+      const failed = payload.passed === false || String(payload.status ?? "") === "failed";
+      const releaseSha = payload.releaseSha != null ? String(payload.releaseSha) : null;
+      const prUrl = payload.prUrl != null ? String(payload.prUrl) : null;
+      void this.handleTaskCompletion({
+        taskId,
+        status: failed ? "failed" : releaseSha ? "completed" : "pr_open",
+        prUrl,
+        releaseSha,
+        actor: "factory",
+        markAbsorbed: Boolean(releaseSha),
+      });
+    });
+    this.kernelUnsubs.push(unsubRelease, unsubVerified);
+  }
+
+  attachTaskDispatcher(dispatcher: RepoEvolutionTaskDispatcher): void {
+    this.taskDispatcher = dispatcher;
+  }
+
+  attachResolveRepoPath(resolver: (project: string) => string | null): void {
+    this.resolveRepoPath = resolver;
+  }
+
+  attachDeepAnalyzer(analyzer: RepoEvolutionDeepAnalyzer): void {
+    this.deepAnalyzer = analyzer;
+  }
+
+  dispose(): void {
+    this.clearKernelSubscriptions();
+  }
+
+  private clearKernelSubscriptions(): void {
+    for (const unsub of this.kernelUnsubs) {
+      try {
+        unsub();
+      } catch {
+        // 订阅清理失败不影响后续重新挂载
+      }
+    }
+    this.kernelUnsubs = [];
   }
 
   async init(): Promise<void> {
@@ -4101,6 +4274,8 @@ export class RepoEvolutionService {
         analyzed_at TIMESTAMPTZ,
         decision_packet_id TEXT,
         opportunity_id TEXT,
+        planning_task_id TEXT,
+        planning_epic_id TEXT,
         created_by TEXT NOT NULL DEFAULT 'ai' CHECK (created_by IN ('ai', 'manual')),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -4169,6 +4344,12 @@ export class RepoEvolutionService {
         min_link_similarity DOUBLE PRECISION NOT NULL DEFAULT 0.26,
         spotlight_bonus DOUBLE PRECISION NOT NULL DEFAULT 0.08,
         allow_private_llm_by_default BOOLEAN NOT NULL DEFAULT FALSE,
+        autopilot_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        auto_sync_interval_hours INTEGER NOT NULL DEFAULT 12,
+        auto_analyze_top_k INTEGER NOT NULL DEFAULT 3,
+        auto_dispatch_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        auto_create_pr BOOLEAN NOT NULL DEFAULT FALSE,
+        auto_multi_repo_unlock BOOLEAN NOT NULL DEFAULT TRUE,
         seeded_domains BOOLEAN NOT NULL DEFAULT FALSE,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -4246,6 +4427,8 @@ export class RepoEvolutionService {
       CREATE INDEX IF NOT EXISTS idx_arch_distill_runs_primitive ON architecture_distillation_runs(primitive_id, created_at DESC);
     `);
 
+    await this.migrateEvolutionLoopColumns();
+
     const cfgRow = await this.pool.query<{ seeded_domains?: boolean }>(
       `INSERT INTO repo_evolution_config (singleton, spotlight_repos_json, automation_mode)
        VALUES (1, '["ai-agent-node"]'::jsonb, 'mailbox_review')
@@ -4291,6 +4474,44 @@ export class RepoEvolutionService {
     }
   }
 
+  private async migrateEvolutionLoopColumns(): Promise<void> {
+    await this.pool.query(`
+      ALTER TABLE repo_evolution_config ADD COLUMN IF NOT EXISTS autopilot_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE repo_evolution_config ADD COLUMN IF NOT EXISTS auto_sync_interval_hours INTEGER NOT NULL DEFAULT 12;
+      ALTER TABLE repo_evolution_config ADD COLUMN IF NOT EXISTS auto_analyze_top_k INTEGER NOT NULL DEFAULT 3;
+      ALTER TABLE repo_evolution_config ADD COLUMN IF NOT EXISTS auto_dispatch_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE repo_evolution_config ADD COLUMN IF NOT EXISTS auto_create_pr BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE repo_evolution_config ADD COLUMN IF NOT EXISTS auto_multi_repo_unlock BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE repo_absorption_links ADD COLUMN IF NOT EXISTS planning_task_id TEXT;
+      ALTER TABLE repo_absorption_links ADD COLUMN IF NOT EXISTS planning_epic_id TEXT;
+    `);
+    await this.pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_repo_abs_links_planning_task ON repo_absorption_links(planning_task_id);
+    `);
+    try {
+      await this.pool.query(`
+        DO $$
+        DECLARE r record;
+        BEGIN
+          FOR r IN
+            SELECT n.nspname AS nsp, c.relname AS rel, con.conname AS con
+            FROM pg_constraint con
+            JOIN pg_class c ON c.oid = con.conrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relname = 'repo_absorption_events'
+              AND n.nspname = current_schema()
+              AND con.contype = 'c'
+              AND pg_get_constraintdef(con.oid) ILIKE '%event_type%'
+          LOOP
+            EXECUTE format('ALTER TABLE %I.%I DROP CONSTRAINT %I', r.nsp, r.rel, r.con);
+          END LOOP;
+        END $$;
+      `);
+    } catch {
+      // 旧库没有 event_type CHECK 时忽略
+    }
+  }
+
   private registerDecisionHandlers(decisions: DecisionGateway): void {
     if (this.handlersRegistered) return;
     this.handlersRegistered = true;
@@ -4322,9 +4543,22 @@ export class RepoEvolutionService {
 
       const config = await this.getConfig();
       let opportunityId: string | null = link.opportunityId;
-      if (config.automationMode === "auto_opportunity" && this.opportunities && !opportunityId) {
-        const promoted = await this.promoteLinkToOpportunity(linkId, {}, actor);
-        opportunityId = promoted.opportunityId;
+      let taskId: string | null = link.planningTaskId ?? null;
+      if (config.automationMode === "auto_opportunity" || config.automationMode === "full_auto") {
+        if (this.taskPlanning && !link.planningTaskId) {
+          const promoted = await this.promoteLinkToTask(
+            linkId,
+            {
+              dispatchImmediately: Boolean(config.autopilotEnabled && config.autoDispatchEnabled),
+              autoCreatePr: Boolean(config.autoCreatePr),
+            },
+            actor,
+          );
+          taskId = promoted.taskId;
+        } else if (this.opportunities && !opportunityId) {
+          const promoted = await this.promoteLinkToOpportunity(linkId, {}, actor);
+          opportunityId = promoted.opportunityId;
+        }
       }
 
       return {
@@ -4333,6 +4567,7 @@ export class RepoEvolutionService {
         status: "approved",
         automationMode: config.automationMode,
         opportunityId,
+        taskId,
       };
     });
 
@@ -4425,7 +4660,39 @@ export class RepoEvolutionService {
         decisionPacketId: args.packet.id,
         metadata: { primitiveId: primitive.id, itemId, outcomeStatus },
       });
-      return { action: outcomeStatus, primitiveId: primitive.id, itemId, status: outcomeStatus };
+
+      let epicId: string | null = item?.epicId ?? null;
+      let taskIds: string[] = item?.taskIds ?? [];
+      if (outcomeStatus === "approved" && this.taskPlanning) {
+        const config = await this.getConfig();
+        const shouldLaunch =
+          Boolean(config.autopilotEnabled) ||
+          config.automationMode === "auto_opportunity" ||
+          config.automationMode === "full_auto";
+        if (shouldLaunch && !item?.epicId) {
+          const launched = await this.launchConsolidationPlan(
+            primitive.id,
+            {
+              itemId,
+              dispatchImmediately: config.autoDispatchEnabled !== false,
+              autoCreatePr: Boolean(config.autoCreatePr),
+              note: args.note,
+            },
+            args.actor,
+          );
+          epicId = launched.epicId;
+          taskIds = launched.taskIds;
+        }
+      }
+
+      return {
+        action: outcomeStatus,
+        primitiveId: primitive.id,
+        itemId,
+        status: outcomeStatus,
+        epicId,
+        taskIds,
+      };
     };
 
     decisions.registerHandler("product.arch_consolidation_approve", (args) =>
@@ -4457,6 +4724,12 @@ export class RepoEvolutionService {
         minLinkSimilarity: 0.26,
         spotlightBonus: 0.08,
         allowPrivateLlmByDefault: false,
+        autopilotEnabled: false,
+        autoSyncIntervalHours: 12,
+        autoAnalyzeTopK: 3,
+        autoDispatchEnabled: true,
+        autoCreatePr: false,
+        autoMultiRepoUnlock: true,
         updatedAt: new Date(this.now()).toISOString(),
       };
     }
@@ -4468,7 +4741,13 @@ export class RepoEvolutionService {
       minClusterSimilarity: Number(row.min_cluster_similarity ?? 0.24),
       minLinkSimilarity: Number(row.min_link_similarity ?? 0.26),
       spotlightBonus: Number(row.spotlight_bonus ?? 0.08),
-      allowPrivateLlmByDefault: Boolean(row.allow_private_llm_by_default),
+      allowPrivateLlmByDefault: pgBool(row.allow_private_llm_by_default, false),
+      autopilotEnabled: pgBool(row.autopilot_enabled, false),
+      autoSyncIntervalHours: pgInt(row.auto_sync_interval_hours, 12),
+      autoAnalyzeTopK: pgInt(row.auto_analyze_top_k, 3),
+      autoDispatchEnabled: pgBool(row.auto_dispatch_enabled, true),
+      autoCreatePr: pgBool(row.auto_create_pr, false),
+      autoMultiRepoUnlock: pgBool(row.auto_multi_repo_unlock, true),
       updatedAt: toIso(row.updated_at) ?? new Date(this.now()).toISOString(),
     };
   }
@@ -4488,6 +4767,12 @@ export class RepoEvolutionService {
       minLinkSimilarity: patch.minLinkSimilarity ?? cur.minLinkSimilarity,
       spotlightBonus: patch.spotlightBonus ?? cur.spotlightBonus,
       allowPrivateLlmByDefault: patch.allowPrivateLlmByDefault ?? cur.allowPrivateLlmByDefault,
+      autopilotEnabled: patch.autopilotEnabled ?? cur.autopilotEnabled ?? false,
+      autoSyncIntervalHours: patch.autoSyncIntervalHours ?? cur.autoSyncIntervalHours ?? 12,
+      autoAnalyzeTopK: patch.autoAnalyzeTopK ?? cur.autoAnalyzeTopK ?? 3,
+      autoDispatchEnabled: patch.autoDispatchEnabled ?? cur.autoDispatchEnabled ?? true,
+      autoCreatePr: patch.autoCreatePr ?? cur.autoCreatePr ?? false,
+      autoMultiRepoUnlock: patch.autoMultiRepoUnlock ?? cur.autoMultiRepoUnlock ?? true,
       updatedAt: new Date(this.now()).toISOString(),
     };
     if (next.dormantMonths >= next.staleMonths) {
@@ -4504,7 +4789,13 @@ export class RepoEvolutionService {
            min_link_similarity = $6,
            spotlight_bonus = $7,
            allow_private_llm_by_default = $8,
-           updated_at = $9
+           autopilot_enabled = $9,
+           auto_sync_interval_hours = $10,
+           auto_analyze_top_k = $11,
+           auto_dispatch_enabled = $12,
+           auto_create_pr = $13,
+           auto_multi_repo_unlock = $14,
+           updated_at = $15
        WHERE singleton = 1`,
       [
         JSON.stringify(next.spotlightRepos),
@@ -4515,6 +4806,12 @@ export class RepoEvolutionService {
         next.minLinkSimilarity,
         next.spotlightBonus,
         next.allowPrivateLlmByDefault,
+        next.autopilotEnabled ?? false,
+        next.autoSyncIntervalHours ?? 12,
+        next.autoAnalyzeTopK ?? 3,
+        next.autoDispatchEnabled ?? true,
+        next.autoCreatePr ?? false,
+        next.autoMultiRepoUnlock ?? true,
         next.updatedAt,
       ],
     );
@@ -5550,6 +5847,8 @@ export class RepoEvolutionService {
       decisionPacketId,
       decisionStatus: livePacket?.status ?? null,
       opportunityId: row.opportunity_id ? String(row.opportunity_id) : null,
+      planningTaskId: row.planning_task_id ? String(row.planning_task_id) : null,
+      planningEpicId: row.planning_epic_id ? String(row.planning_epic_id) : null,
       createdBy: row.created_by === "manual" ? "manual" : "ai",
       createdAt: toIso(row.created_at) ?? new Date(this.now()).toISOString(),
       updatedAt: toIso(row.updated_at) ?? new Date(this.now()).toISOString(),
@@ -5864,6 +6163,8 @@ export class RepoEvolutionService {
       notice = "检测到私有仓库未开启外部 LLM 分析授权，已自动使用本地零克隆 Code Map 确定性源码分析引擎（代码零外传）。";
     } else {
       const providersCfg: ProvidersConfig | undefined = this.providers?.get();
+      const sourceSnippets = await this.collectHotspotSnippets(source, sourceCodeMap, "source");
+      const targetSnippets = await this.collectHotspotSnippets(target, targetCodeMap, "target");
       const prompt =
         sourceCodeMap || targetCodeMap
           ? buildCodeMapLinkLlmPrompt({
@@ -5873,6 +6174,8 @@ export class RepoEvolutionService {
               targetCodeMap,
               sourceContent,
               targetContent,
+              sourceSnippets,
+              targetSnippets,
             })
           : [
               `请对比开源参考仓库与我方目标仓库，产出 2~4 条具体到模块路径的可吸收架构/能力对比方案。`,
@@ -5886,29 +6189,55 @@ export class RepoEvolutionService {
               `根目录：${(targetContent?.files ?? []).slice(0, 30).map((f) => (f.directory ? `${f.name}/` : f.name)).join(", ") || "(未知)"}`,
               `README 摘录：${(targetContent?.readme?.text ?? "").slice(0, 2200)}`,
               ``,
-              `严格输出 JSON 对象：{"rationale":"一句话核心价值总结","modules":[{"sourceModulePath":"...","targetModulePath":"...","absorbableMechanism":"...","currentGap":"...","adaptationPlan":"...","effort":"S|M|L","risk":"low|medium|high","evidenceLinks":[{"label":"...","url":"https://github.com/...","path":"..."}]}]}`,
+              `严格输出 JSON 对象：{"rationale":"一句话核心价值总结","verifyCommand":"可选","modules":[{"sourceModulePath":"...","targetModulePath":"...","absorbableMechanism":"...","currentGap":"...","adaptationPlan":"...","effort":"S|M|L","risk":"low|medium|high","evidenceLinks":[{"label":"...","url":"https://github.com/...","path":"..."}]}]}`,
             ].join("\n");
 
-      const llmRes = await this.llmCaller(prompt, {
-        system: "你是资深软件架构师，擅长开源仓库源码级模块拆解与吸收评估。只返回合法 JSON。",
-        maxTokens: 2000,
-        config: providersCfg,
-      });
+      const takeParsed = (text: string): RepoModuleAnalysisItem[] | null => {
+        const parsed = parseLlmModuleAnalysis(text, source, target, srcRef, tgtRef);
+        if (!parsed || parsed.items.length === 0) return null;
+        if (parsed.rationale) rationale = parsed.rationale;
+        return parsed.items.map((item) => ({
+          ...item,
+          groundedByCodeMap: Boolean(sourceCodeMap || targetCodeMap),
+        }));
+      };
 
-      if (llmRes.ok) {
-        const parsed = parseLlmModuleAnalysis(llmRes.text, source, target, srcRef, tgtRef);
-        if (parsed && parsed.items.length > 0) {
-          modules = parsed.items.map((item) => ({
-            ...item,
-            groundedByCodeMap: Boolean(sourceCodeMap || targetCodeMap),
-          }));
-          if (parsed.rationale) rationale = parsed.rationale;
-          usedLlm = true;
-        } else {
-          notice = "远端 LLM 输出未通过结构化校验，已自动回退本地零克隆 Code Map 源码分析引擎。";
+      if (this.deepAnalyzer) {
+        try {
+          const deep = await this.deepAnalyzer({
+            linkId: link.id,
+            source,
+            target,
+            prompt,
+            sourceSnippets,
+            targetSnippets,
+          });
+          const deepText = deep && typeof deep.text === "string" ? deep.text : "";
+          if (deepText.trim()) modules = takeParsed(deepText);
+        } catch {
+          // 外挂深度分析失败时回退默认 llmCaller
         }
+      }
+
+      if (modules && modules.length > 0) {
+        usedLlm = true;
       } else {
-        notice = llmRes.reason;
+        const llmRes = await this.llmCaller(prompt, {
+          system: "你是资深软件架构师，擅长开源仓库源码级模块拆解与吸收评估。只返回合法 JSON。",
+          maxTokens: 2000,
+          config: providersCfg,
+        });
+
+        if (llmRes.ok) {
+          modules = takeParsed(llmRes.text);
+          if (modules && modules.length > 0) {
+            usedLlm = true;
+          } else {
+            notice = "远端 LLM 输出未通过结构化校验，已自动回退本地零克隆 Code Map 源码分析引擎。";
+          }
+        } else {
+          notice = llmRes.reason;
+        }
       }
     }
 
@@ -6223,6 +6552,762 @@ export class RepoEvolutionService {
       link: await this.getLink(link.id),
       opportunityId: opportunity.id,
       project,
+    };
+  }
+
+  // ---- TaskPlanning closed loop (promote / absorb / autopilot / consolidation DAG) ----
+
+  private resolveRepoBinding(fullName: string, shortName?: string | null): {
+    project: string;
+    assetId: string | null;
+    mainlineId: string | null;
+    localRepoPath: string | null;
+    verifyCommand: string;
+  } {
+    const fallbackName = (shortName ?? fullName).trim() || fullName;
+    const empty = {
+      project: fullName.slice(0, 120),
+      assetId: null as string | null,
+      mainlineId: null as string | null,
+      localRepoPath: null as string | null,
+      verifyCommand: "",
+    };
+    const pack = (
+      asset: {
+        id: string;
+        mainlineId: string;
+        slug: string;
+        name: string;
+        localRepoPath: string;
+        verifyCommand: string;
+      },
+      productSlug?: string | null,
+    ) => ({
+      project: (productSlug || asset.slug || asset.name || fullName).slice(0, 120),
+      assetId: asset.id,
+      mainlineId: asset.mainlineId || null,
+      localRepoPath: asset.localRepoPath?.trim() || null,
+      verifyCommand: asset.verifyCommand?.trim() || "",
+    });
+
+    if (this.kernel) {
+      const direct = this.kernel.registry.resolveCanonicalRef(fullName);
+      if (direct.asset) return pack(direct.asset, direct.product?.slug || direct.product?.name || null);
+      const needle = fallbackName.toLowerCase();
+      const hit = this.kernel.registry.listAssets().find((asset) => {
+        const repo = asset.repoFullName.toLowerCase();
+        return (
+          repo === fullName.toLowerCase() ||
+          repo.endsWith("/" + needle) ||
+          asset.name.toLowerCase() === needle ||
+          asset.slug.toLowerCase() === needle
+        );
+      });
+      if (hit) {
+        const again = this.kernel.registry.resolveCanonicalRef(hit.id);
+        if (again.asset) return pack(again.asset, again.product?.slug || again.product?.name || null);
+        return pack(hit, null);
+      }
+      if (direct.product) {
+        return {
+          project: (direct.product.slug || direct.product.name || fullName).slice(0, 120),
+          assetId: null,
+          mainlineId: direct.mainline?.id ?? direct.product.mainlineId ?? null,
+          localRepoPath: null,
+          verifyCommand: "",
+        };
+      }
+    }
+
+    const hooked = this.resolveRepoPath?.(fullName) ?? this.resolveRepoPath?.(fallbackName) ?? null;
+    return { ...empty, localRepoPath: hooked?.trim() ? hooked.trim() : null };
+  }
+
+  private async inferVerifyCommandForRepo(localPath: string | null, extraPaths: string[] = []): Promise<string> {
+    try {
+      if (localPath && existsSync(localPath)) {
+        const names = ["package.json", "Cargo.toml", "go.mod", "pyproject.toml", "pytest.ini"];
+        const paths: string[] = [];
+        const blobs = new Map<string, string>();
+        for (const name of names) {
+          const full = join(localPath, name);
+          if (!existsSync(full)) continue;
+          paths.push(name);
+          try {
+            blobs.set(name, readFileSync(full, "utf8"));
+          } catch {
+            // 清单不可读时仍保留路径，交给推断函数降级
+          }
+        }
+        const cmd = inferVerifyCommandFromTree([...paths, ...extraPaths], blobs);
+        if (cmd) return cmd;
+      }
+    } catch {
+      // 本地清单读取失败时静默降级
+    }
+    return inferVerifyCommandFromTree(extraPaths);
+  }
+
+  private async resolveReadableRepoDir(node: RepoEvolutionNode): Promise<string | null> {
+    try {
+      const fromNode = await this.resolveLocalRepoDirectory(node);
+      if (fromNode && existsSync(fromNode)) return fromNode;
+    } catch {
+      // 节点路径解析失败时继续走 registry / resolver
+    }
+    const bound = this.resolveRepoBinding(node.fullName, node.name);
+    if (bound.localRepoPath && existsSync(bound.localRepoPath)) return bound.localRepoPath;
+    return null;
+  }
+
+  private async collectHotspotSnippets(
+    node: RepoEvolutionNode,
+    codeMap: RepoCodeMap | null,
+    side: "source" | "target",
+  ): Promise<Map<string, string>> {
+    const limit = side === "source" ? 3 : 2;
+    const maxChars = side === "source" ? 2200 : 1800;
+    const out = new Map<string, string>();
+    const paths = (codeMap?.hotspots ?? []).slice(0, limit).map((h) => h.path).filter(Boolean);
+    if (paths.length === 0) return out;
+
+    const absorb = (blobs: Map<string, string>) => {
+      for (const path of paths) {
+        const text = blobs.get(path);
+        if (typeof text === "string" && text.trim()) out.set(path, text.slice(0, maxChars));
+      }
+    };
+
+    if (side === "source" && this.codeMapFetcher) {
+      try {
+        const ref = codeMap?.commitSha || node.defaultBranch || "HEAD";
+        absorb(await this.codeMapFetcher.fetchBlobsBatch(node.owner, node.name, ref, paths));
+        if (out.size > 0) return out;
+      } catch {
+        // 远程片段失败时静默降级
+      }
+    }
+
+    try {
+      const localDir = await this.resolveReadableRepoDir(node);
+      if (localDir) {
+        const snap = await scanLocalRepoReadOnly(localDir);
+        const blobs = new Map<string, string>();
+        for (const path of paths) {
+          const text = snap.readFile(path);
+          if (text) blobs.set(path, text);
+        }
+        absorb(blobs);
+      }
+    } catch {
+      // 本地只读扫描失败时静默降级
+    }
+
+    if (out.size === 0 && side === "target" && this.codeMapFetcher) {
+      try {
+        const ref = codeMap?.commitSha || node.defaultBranch || "HEAD";
+        absorb(await this.codeMapFetcher.fetchBlobsBatch(node.owner, node.name, ref, paths));
+      } catch {
+        // 目标仓远程兜底失败时保持空片段
+      }
+    }
+    return out;
+  }
+
+  private buildAbsorptionTaskMarkdown(input: {
+    link: RepoAbsorptionLink;
+    source: RepoEvolutionNode;
+    target: RepoEvolutionNode;
+    preface?: string;
+  }): string {
+    const { link, source, target, preface } = input;
+    const lines: string[] = [];
+    if (preface?.trim()) lines.push(preface.trim(), "");
+    lines.push(`# 吸收 ${source.fullName} → ${target.fullName}`, "");
+    lines.push(`源参考仓：${source.url}`);
+    lines.push(`匹配机制：${link.relationType}（强度 ${(link.strength * 100).toFixed(0)}%）`);
+    if (link.rationale.trim()) lines.push(`评估摘要：${link.rationale.trim()}`);
+    lines.push("", "## 逐模块改造");
+    for (const mod of link.moduleAnalysis) {
+      lines.push(`### ${mod.sourceModulePath} -> ${mod.targetModulePath}`);
+      lines.push(mod.absorbableMechanism);
+      const steps = mod.steps?.length ? mod.steps : mod.adaptationPlan ? [mod.adaptationPlan] : [];
+      if (steps.length) {
+        lines.push("步骤：");
+        steps.forEach((step, idx) => lines.push(`${idx + 1}. ${step}`));
+      }
+      if (mod.acceptanceCriteria?.length) {
+        lines.push("验收标准：");
+        for (const criterion of mod.acceptanceCriteria) lines.push(`- ${criterion}`);
+      }
+      if (mod.evidenceLinks.length) {
+        lines.push(`源码证据：${mod.evidenceLinks.map((e) => `[${e.label}](${e.url})`).join(" ")}`);
+      }
+      lines.push("");
+    }
+    return lines.join("\n").slice(0, 9800);
+  }
+
+  private linkTouchesPrivateRedline(link: RepoAbsorptionLink): boolean {
+    const blocked = (node?: { visibility?: string; allowLlmAnalysis?: boolean } | null) =>
+      node?.visibility === "private" && node.allowLlmAnalysis === false;
+    return blocked(link.sourceNode) || blocked(link.targetNode);
+  }
+
+  private async resolveRepoForPlan(ref: string, pathOverride?: string | null): Promise<{
+    ref: string;
+    project: string;
+    assetId: string | null;
+    mainlineId: string | null;
+    localRepoPath: string | null;
+    verifyCommand: string;
+  }> {
+    const short = ref.includes("/") ? ref.split("/").pop() || ref : ref;
+    const bound = this.resolveRepoBinding(ref, short);
+    const localRepoPath = pathOverride?.trim() || bound.localRepoPath;
+    const verifyCommand = bound.verifyCommand || (await this.inferVerifyCommandForRepo(localRepoPath));
+    return {
+      ref,
+      project: bound.project || ref.slice(0, 120),
+      assetId: bound.assetId,
+      mainlineId: bound.mainlineId,
+      localRepoPath,
+      verifyCommand,
+    };
+  }
+
+  async promoteLinkToTask(
+    linkId: string,
+    raw: PromoteLinkToTaskInput = {},
+    actor = "founder",
+  ): Promise<PromoteLinkToTaskResult> {
+    await this.init();
+    if (!this.taskPlanning) {
+      throw new ApiError(503, "task_planning_unavailable", "TaskPlanning 尚未挂载");
+    }
+    const input = parseInput(promoteTaskSchema, raw);
+    let link = await this.getLink(linkId);
+    if (link.moduleAnalysis.length === 0) {
+      link = (await this.analyzeLink(link.id, {}, actor)).link;
+    }
+    const [source, target] = await Promise.all([
+      this.getNode(link.sourceNodeId),
+      this.getNode(link.targetNodeId),
+    ]);
+    const bound = this.resolveRepoBinding(target.fullName, target.name);
+    const project = (input.project ?? bound.project ?? target.fullName).slice(0, 120);
+    const targetMap = await this.getLatestCachedCodeMap(target.id).catch(() => null);
+    const treePaths = targetMap
+      ? [...targetMap.files.map((f) => f.path), ...targetMap.hotspots.map((h) => h.path)]
+      : [];
+    const inferred = await this.inferVerifyCommandForRepo(bound.localRepoPath, treePaths);
+    const verifyCommand = (input.verifyCommand?.trim() || bound.verifyCommand || inferred).trim();
+    const sourceDir = await this.resolveReadableRepoDir(source).catch(() => null);
+    const referenceRepos: ReferenceRepoContext[] = [
+      {
+        name: source.name,
+        repoPath: sourceDir || source.url,
+        branch: source.defaultBranch,
+        role: "reference",
+        summary: (link.rationale || source.description || "").slice(0, 500),
+      },
+    ];
+    const title = (input.title ?? `吸收 ${source.name} 机制至 ${target.name}`).slice(0, 300);
+    const task = this.taskPlanning.createTask({
+      project,
+      title,
+      description: this.buildAbsorptionTaskMarkdown({ link, source, target, preface: input.description }),
+      priority: input.priority ?? (target.priorityTier === "spotlight" ? 8 : 6),
+      tags: ["repo-evolution", "repo-absorption", `link:${link.id}`],
+      sourceRef: `repo-evolution/link:${link.id}`,
+      verifyCommand: verifyCommand || undefined,
+      mainlineId: bound.mainlineId,
+      assetId: bound.assetId,
+      metadata: {
+        linkId: link.id,
+        sourceRepoFullName: source.fullName,
+        targetRepoFullName: target.fullName,
+        originTrack: "opc_dispatched",
+        referenceRepos,
+      },
+    });
+
+    const nowIso = new Date(this.now()).toISOString();
+    await this.pool.query(
+      `UPDATE repo_absorption_links
+       SET planning_task_id = $1,
+           status = CASE WHEN status IN ('suggested', 'watching', 'in_review', 'approved') THEN 'absorbing' ELSE status END,
+           updated_at = $2
+       WHERE id = $3`,
+      [task.id, nowIso, link.id],
+    );
+
+    const config = await this.getConfig();
+    const shouldDispatch =
+      input.dispatchImmediately === true ||
+      (input.dispatchImmediately !== false && Boolean(config.autopilotEnabled && config.autoDispatchEnabled));
+    let runId: string | null = null;
+    let agentName: string | null = null;
+    let dispatchError: string | null = null;
+    if (shouldDispatch && this.taskDispatcher) {
+      try {
+        const dispatched = await this.taskDispatcher(task.id, {
+          autoCreatePr: input.autoCreatePr ?? Boolean(config.autoCreatePr),
+          referenceRepos,
+          triggeredBy: "repo_evolution_promote",
+        });
+        runId = dispatched.runId;
+        agentName = dispatched.agentName;
+      } catch (err) {
+        dispatchError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    await this.recordEvent({
+      linkId: link.id,
+      sourceNodeId: source.id,
+      targetNodeId: target.id,
+      domainId: source.primaryDomainId,
+      eventType: "promoted_to_task",
+      title: `转为研发任务：${title}`,
+      summary: `已写入 TaskPlanning ${task.id}（project=${project}${runId ? `，run=${runId}` : ""}）。`,
+      actor,
+      metadata: { taskId: task.id, project, runId, agentName, dispatchError, resolvedRepoPath: bound.localRepoPath },
+    });
+
+    return {
+      link: await this.getLink(link.id),
+      taskId: task.id,
+      project,
+      resolvedRepoPath: bound.localRepoPath,
+      runId,
+      agentName,
+    };
+  }
+
+  async handleTaskCompletion(input: {
+    taskId: string;
+    status: "published" | "pr_open" | "completed" | "failed";
+    prUrl?: string | null;
+    releaseSha?: string | null;
+    actor?: string;
+    markAbsorbed?: boolean;
+  }): Promise<{ updatedLinkId: string | null; status: string | null }> {
+    await this.init();
+    const taskId = input.taskId.trim();
+    if (!taskId) return { updatedLinkId: null, status: null };
+    const res = await this.pool.query<{
+      id: string;
+      target_node_id: string;
+      source_node_id: string;
+      status: string;
+    }>(
+      `SELECT id, target_node_id, source_node_id, status
+       FROM repo_absorption_links
+       WHERE planning_task_id = $1
+       LIMIT 1`,
+      [taskId],
+    );
+    const row = res.rows[0];
+    if (!row) return { updatedLinkId: null, status: null };
+
+    const actor = input.actor ?? "system";
+    const releaseSha = input.releaseSha ?? null;
+    const prUrl = input.prUrl ?? null;
+    const shouldAbsorb =
+      input.status === "published" ||
+      (input.status === "completed" && (Boolean(releaseSha) || Boolean(input.markAbsorbed)));
+
+    if (input.status === "failed") {
+      await this.recordEvent({
+        linkId: row.id,
+        sourceNodeId: row.source_node_id,
+        targetNodeId: row.target_node_id,
+        eventType: "status_changed",
+        title: `吸收任务失败，保留实施中状态：${taskId}`,
+        summary: "失败任务不会标记为 absorbed，便于重试。",
+        actor,
+        metadata: { taskId, status: input.status, prUrl, releaseSha },
+      });
+      return { updatedLinkId: row.id, status: row.status };
+    }
+
+    if (!shouldAbsorb) {
+      await this.recordEvent({
+        linkId: row.id,
+        sourceNodeId: row.source_node_id,
+        targetNodeId: row.target_node_id,
+        eventType: "status_changed",
+        title: `吸收任务进展：${input.status}`,
+        summary: `任务 ${taskId} 进入 ${input.status}，尚未落盘 absorbed。`,
+        actor,
+        metadata: { taskId, status: input.status, prUrl, releaseSha },
+      });
+      return { updatedLinkId: row.id, status: row.status };
+    }
+
+    if (row.status !== "absorbed") {
+      const nowIso = new Date(this.now()).toISOString();
+      await this.pool.query(
+        `UPDATE repo_absorption_links SET status = 'absorbed', updated_at = $1 WHERE id = $2`,
+        [nowIso, row.id],
+      );
+      await this.recordEvent({
+        linkId: row.id,
+        sourceNodeId: row.source_node_id,
+        targetNodeId: row.target_node_id,
+        eventType: "absorption_completed",
+        title: `吸收落地完成：${taskId}`,
+        summary: "任务已发布，吸收边回写为 absorbed，并异步刷新目标仓 Code Map。",
+        actor,
+        metadata: { taskId, prUrl, releaseSha },
+      });
+      void this.generateNodeCodeMap(row.target_node_id, { force: true }, "system").catch(() => {});
+    }
+    return { updatedLinkId: row.id, status: "absorbed" };
+  }
+
+  async runAutopilotTick(raw: RepoEvolutionAutopilotTickOptions = {}): Promise<RepoEvolutionAutopilotTickResult> {
+    await this.init();
+    const options = parseInput(autopilotTickSchema, raw);
+    const config = await this.getConfig();
+    const nowIso = new Date(this.now()).toISOString();
+    const dryRun = Boolean(options.dryRun);
+    if (!config.autopilotEnabled && options.triggeredBy === "scheduled") {
+      return {
+        enabled: false,
+        dryRun,
+        synced: false,
+        analyzedLinks: 0,
+        submittedDecisions: 0,
+        dispatchedTasks: 0,
+        absorbedLinks: 0,
+        skippedReason: "autopilot_disabled",
+        notes: ["一键自动演化开关未开启"],
+        at: nowIso,
+      };
+    }
+
+    const notes: string[] = [];
+    let synced = false;
+    let analyzedLinks = 0;
+    let submittedDecisions = 0;
+    let dispatchedTasks = 0;
+
+    const lastSync = await this.pool.query<{ created_at: unknown }>(
+      `SELECT created_at FROM repo_absorption_events
+       WHERE event_type = 'sync_completed'
+       ORDER BY created_at DESC
+       LIMIT 1`,
+    );
+    const lastMs = lastSync.rows[0] ? Date.parse(String(lastSync.rows[0].created_at)) : NaN;
+    const intervalMs = Math.max(1, config.autoSyncIntervalHours ?? 12) * 3_600_000;
+    const syncDue = Boolean(options.forceSync) || !Number.isFinite(lastMs) || this.now() - lastMs >= intervalMs;
+    const { activeJob } = await this.listSyncJobs(5);
+    if (syncDue && !activeJob) {
+      if (dryRun) {
+        notes.push(options.forceSync ? "演练：将强制增量同步" : "演练：将按间隔触发增量同步");
+      } else {
+        await this.triggerSync({ mode: "incremental" });
+        synced = true;
+        notes.push("已触发增量同步");
+      }
+    } else if (syncDue && activeJob) {
+      notes.push("已有同步任务运行中，跳过本轮同步");
+    }
+
+    const maxAnalyze = options.maxAnalyze ?? config.autoAnalyzeTopK ?? 3;
+    if (maxAnalyze > 0) {
+      const pending = await this.pool.query<{ id: string }>(
+        `SELECT l.id
+         FROM repo_absorption_links l
+         JOIN repo_evolution_nodes t ON t.id = l.target_node_id
+         WHERE l.analyzed_at IS NULL AND l.status = 'suggested'
+         ORDER BY CASE WHEN t.priority_tier = 'spotlight' THEN 0 ELSE 1 END ASC, l.strength DESC
+         LIMIT $1`,
+        [maxAnalyze],
+      );
+      for (const row of pending.rows) {
+        if (dryRun) {
+          analyzedLinks += 1;
+          notes.push(`演练：将深度分析 ${row.id}`);
+          continue;
+        }
+        try {
+          await this.analyzeLink(row.id, {}, "autopilot");
+          analyzedLinks += 1;
+        } catch (err) {
+          notes.push(`分析 ${row.id} 失败：${err instanceof Error ? err.message : "unknown"}`);
+        }
+      }
+    }
+
+    if (config.automationMode === "full_auto") {
+      const maxDispatch = options.maxDispatch ?? 2;
+      if (maxDispatch > 0) {
+        const ready = await this.pool.query<{ id: string }>(
+          `SELECT l.id
+           FROM repo_absorption_links l
+           WHERE l.status = 'suggested' AND l.analyzed_at IS NOT NULL
+           ORDER BY l.strength DESC
+           LIMIT $1`,
+          [maxDispatch],
+        );
+        for (const row of ready.rows) {
+          const link = await this.getLink(row.id);
+          const privateRedline = this.linkTouchesPrivateRedline(link);
+          const elevated = link.moduleAnalysis.some((m) => m.risk === "medium" || m.risk === "high");
+          const lowRisk =
+            !privateRedline &&
+            link.moduleAnalysis.length > 0 &&
+            link.moduleAnalysis.every((m) => m.risk === "low");
+          if (privateRedline && !elevated) {
+            notes.push(`跳过 ${link.id}：触碰私有未授权红线`);
+            continue;
+          }
+          if (lowRisk && this.taskPlanning && !link.planningTaskId) {
+            if (dryRun) {
+              dispatchedTasks += 1;
+              notes.push(`演练：低风险直发 ${link.id}`);
+              continue;
+            }
+            try {
+              const promoted = await this.promoteLinkToTask(
+                link.id,
+                {
+                  dispatchImmediately: Boolean(config.autoDispatchEnabled),
+                  autoCreatePr: Boolean(config.autoCreatePr),
+                },
+                "autopilot",
+              );
+              dispatchedTasks += 1;
+              notes.push(`已晋升任务 ${promoted.taskId}${promoted.runId ? ` / ${promoted.agentName ?? promoted.runId}` : ""}`);
+            } catch (err) {
+              notes.push(`晋升 ${link.id} 失败：${err instanceof Error ? err.message : "unknown"}`);
+            }
+          } else if (elevated && this.decisions && !link.decisionPacketId) {
+            if (dryRun) {
+              submittedDecisions += 1;
+              notes.push(`演练：中高风险送审 ${link.id}`);
+              continue;
+            }
+            try {
+              await this.submitLinkToMailbox(link.id, { note: "自动演化节拍推送审批" }, "autopilot");
+              submittedDecisions += 1;
+            } catch (err) {
+              notes.push(`送审 ${link.id} 失败：${err instanceof Error ? err.message : "unknown"}`);
+            }
+          }
+        }
+      }
+    }
+
+    const acted = synced || analyzedLinks > 0 || submittedDecisions > 0 || dispatchedTasks > 0;
+    if (acted && !dryRun) {
+      await this.recordEvent({
+        eventType: "autopilot_tick",
+        title: "自动演化节拍巡检",
+        summary: `同步 ${synced ? 1 : 0}，分析 ${analyzedLinks}，送审 ${submittedDecisions}，派发 ${dispatchedTasks}。`,
+        actor: "autopilot",
+        metadata: {
+          synced,
+          analyzedLinks,
+          submittedDecisions,
+          dispatchedTasks,
+          dryRun,
+          triggeredBy: options.triggeredBy ?? "manual",
+        },
+      });
+    }
+
+    return {
+      enabled: Boolean(config.autopilotEnabled),
+      dryRun,
+      synced,
+      analyzedLinks,
+      submittedDecisions,
+      dispatchedTasks,
+      absorbedLinks: 0,
+      skippedReason: null,
+      notes,
+      at: nowIso,
+    };
+  }
+
+  async launchConsolidationPlan(
+    idOrSlug: string,
+    raw: LaunchConsolidationPlanInput,
+    actor = "founder",
+  ): Promise<LaunchConsolidationPlanResult> {
+    await this.init();
+    if (!this.taskPlanning) {
+      throw new ApiError(503, "task_planning_unavailable", "TaskPlanning 尚未挂载");
+    }
+    const input = parseInput(launchConsolidationSchema, raw);
+    const { primitive } = await this.getArchitecturePrimitive(idOrSlug);
+    const item = primitive.consolidationPlan.find((it) => it.id === input.itemId);
+    if (!item) {
+      throw new ApiError(404, "consolidation_item_not_found", `未找到底座收敛项：${input.itemId}`);
+    }
+    if (item.epicId && (item.taskIds?.length ?? 0) > 0) {
+      const taskIds = item.taskIds ?? [];
+      return {
+        primitive,
+        item,
+        epicId: item.epicId,
+        taskIds,
+        upstreamTaskId: taskIds[0]!,
+        downstreamTaskIds: taskIds.slice(1),
+      };
+    }
+
+    const upstreamRef = (input.upstreamProject || item.targetOwnedRepos[0] || "").trim();
+    if (!upstreamRef) {
+      throw new ApiError(400, "consolidation_repo_missing", "底座收敛项没有可执行的目标仓库");
+    }
+    const downstreamRefs = item.targetOwnedRepos.filter((repo) => !sameRepoRef(repo, upstreamRef));
+    const config = await this.getConfig();
+    const upstream = await this.resolveRepoForPlan(upstreamRef, input.upstreamRepoPath);
+    const downstream = [];
+    for (const ref of downstreamRefs) downstream.push(await this.resolveRepoForPlan(ref));
+    const autoUnlock = config.autoMultiRepoUnlock !== false;
+    const sourceRef = `repo-evolution/consolidation:${primitive.id}:${item.id}`.slice(0, 300);
+    const created = this.taskPlanning.createEpicWithSubtasks({
+      project: upstream.project,
+      title: `[底座收敛] ${item.title}`.slice(0, 300),
+      description: [input.note ?? "", item.currentDuplicationOrGap, item.proposedAction, `共享能力：${item.sharedCapabilityName}`]
+        .filter(Boolean)
+        .join("\n\n")
+        .slice(0, 9800),
+      priority: item.risk === "high" ? 8 : 7,
+      tags: ["repo-evolution", "multi-repo", "consolidation", `primitive:${primitive.slug}`.slice(0, 60)],
+      sourceRef,
+      verifyCommand: upstream.verifyCommand || undefined,
+      mainlineId: upstream.mainlineId,
+      assetId: upstream.assetId,
+      metadata: {
+        primitiveId: primitive.id,
+        itemId: item.id,
+        originTrack: "opc_dispatched",
+        upstreamProject: upstream.project,
+      },
+      subtasks: [
+        {
+          title: `实现共享底座：${item.sharedCapabilityName}`.slice(0, 300),
+          description: [
+            `在 ${upstream.ref} 实现「${item.sharedCapabilityName}」共享底座能力与接口契约，并补齐单测。`,
+            item.proposedAction,
+            upstream.localRepoPath ? `本地路径：${upstream.localRepoPath}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+            .slice(0, 9800),
+          verifyCommand: upstream.verifyCommand || undefined,
+          mainlineId: upstream.mainlineId,
+          assetId: upstream.assetId,
+          priority: 8,
+          metadata: {
+            multiRepoRole: "upstream",
+            primitiveId: primitive.id,
+            itemId: item.id,
+            project: upstream.project,
+            repoRef: upstream.ref,
+            localRepoPath: upstream.localRepoPath,
+            autoUnlockDownstream: autoUnlock,
+            originTrack: "opc_dispatched",
+          },
+        },
+        ...downstream.map((repo) => ({
+          title: `接入底座契约：${repo.ref}`.slice(0, 300),
+          description: `在 ${repo.ref} 接入上游「${item.sharedCapabilityName}」新底座契约并验证回归。上游项目：${upstream.project}。`,
+          dependsOnIndices: [0],
+          verifyCommand: repo.verifyCommand || undefined,
+          mainlineId: repo.mainlineId,
+          assetId: repo.assetId,
+          metadata: {
+            multiRepoRole: "downstream",
+            primitiveId: primitive.id,
+            itemId: item.id,
+            project: repo.project,
+            repoRef: repo.ref,
+            localRepoPath: repo.localRepoPath,
+            upstreamProject: upstream.project,
+            autoUnlockDownstream: autoUnlock,
+            originTrack: "opc_dispatched",
+          },
+        })),
+      ],
+    });
+
+    const taskIds = created.subtasks.map((sub) => sub.id);
+    const upstreamTaskId = taskIds[0];
+    if (!upstreamTaskId) {
+      throw new ApiError(500, "consolidation_task_missing", "多仓 Epic 未生成上游任务");
+    }
+    const downstreamTaskIds = taskIds.slice(1);
+    const nowIso = new Date(this.now()).toISOString();
+    const updatedPlan = primitive.consolidationPlan.map((it) =>
+      it.id === item.id ? { ...it, epicId: created.epic.id, taskIds } : it,
+    );
+    await this.pool.query(
+      `UPDATE architecture_primitives SET consolidation_plan_json = $1::jsonb, updated_at = $2 WHERE id = $3`,
+      [JSON.stringify(updatedPlan), nowIso, primitive.id],
+    );
+
+    let dispatchedRunId: string | null = null;
+    let dispatchedAgentName: string | null = null;
+    let dispatchError: string | null = null;
+    if (input.dispatchImmediately !== false && this.taskDispatcher) {
+      const referenceRepos: ReferenceRepoContext[] = downstream
+        .filter((repo) => repo.localRepoPath)
+        .map((repo) => ({
+          name: repo.ref,
+          repoPath: repo.localRepoPath as string,
+          role: "reference",
+          summary: `下游适配仓 ${repo.ref}`,
+        }));
+      try {
+        const dispatched = await this.taskDispatcher(upstreamTaskId, {
+          autoCreatePr: input.autoCreatePr ?? Boolean(config.autoCreatePr),
+          referenceRepos,
+          triggeredBy: "repo_evolution_consolidation",
+        });
+        dispatchedRunId = dispatched.runId;
+        dispatchedAgentName = dispatched.agentName;
+      } catch (err) {
+        dispatchError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    await this.recordEvent({
+      domainId: primitive.domainId,
+      eventType: "consolidation_launched",
+      title: `启动多仓底座收敛：${item.title}`,
+      summary: `Epic ${created.epic.id}，上游 ${upstreamTaskId}，下游 ${downstreamTaskIds.length} 个。`,
+      actor,
+      metadata: {
+        primitiveId: primitive.id,
+        itemId: item.id,
+        epicId: created.epic.id,
+        taskIds,
+        upstreamTaskId,
+        dispatchError,
+        dispatchedRunId,
+      },
+    });
+
+    const refreshed = (await this.getArchitecturePrimitive(primitive.id)).primitive;
+    const refreshedItem =
+      refreshed.consolidationPlan.find((it) => it.id === item.id) ?? { ...item, epicId: created.epic.id, taskIds };
+    return {
+      primitive: refreshed,
+      item: refreshedItem,
+      epicId: created.epic.id,
+      taskIds,
+      upstreamTaskId,
+      downstreamTaskIds,
+      dispatchedRunId,
+      dispatchedAgentName,
     };
   }
 
@@ -6563,9 +7648,11 @@ export class RepoEvolutionService {
     }
 
     const job = await this.createSyncJobRow(input);
-    this.activeSyncPromise = this.executeSyncJob(job.id, input).finally(() => {
-      this.activeSyncPromise = null;
-    });
+    this.activeSyncPromise = this.executeSyncJob(job.id, input)
+      .catch(() => job)
+      .finally(() => {
+        this.activeSyncPromise = null;
+      });
     return job;
   }
 
@@ -6750,15 +7837,38 @@ export class RepoEvolutionService {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const nowIso = new Date(this.now()).toISOString();
-      await this.pool.query(
-        `UPDATE repo_evolution_sync_jobs
-         SET status = 'failed', phase = 'error', error_message = $1,
-             owned_fetched = $2, starred_fetched = $3, pages_processed = $4, cursor = $5,
-             updated_at = $6, completed_at = $6
-         WHERE id = $7`,
-        [msg, ownedFetched, starredFetched, pagesProcessed, cursor, nowIso, jobId],
-      );
-      return this.getSyncJob(jobId);
+      try {
+        await this.pool.query(
+          `UPDATE repo_evolution_sync_jobs
+           SET status = 'failed', phase = 'error', error_message = $1,
+               owned_fetched = $2, starred_fetched = $3, pages_processed = $4, cursor = $5,
+               updated_at = $6, completed_at = $6
+           WHERE id = $7`,
+          [msg, ownedFetched, starredFetched, pagesProcessed, cursor, nowIso, jobId],
+        );
+        return await this.getSyncJob(jobId);
+      } catch {
+        return {
+          id: jobId,
+          mode: input.mode,
+          status: "failed",
+          phase: "error",
+          githubLogin,
+          ownedFetched,
+          ownedTotal,
+          starredFetched,
+          starredTotal,
+          listsFetched,
+          embeddingsComputed,
+          pagesProcessed,
+          cursor,
+          earlyStopped,
+          errorMessage: msg,
+          startedAt: nowIso,
+          updatedAt: nowIso,
+          completedAt: nowIso,
+        };
+      }
     }
   }
 
@@ -10048,6 +11158,16 @@ export function addRepoEvolutionRoutes(
     }
     return c.json(await service.promoteLinkToOpportunity(c.req.param("id")!, body, actor));
   });
+  app.post(base + "/links/:id/promote-task", async (c) => {
+    const actor = actorName(requireUser(c));
+    let body: PromoteLinkToTaskInput = {};
+    try {
+      body = await c.req.json();
+    } catch {
+      body = {};
+    }
+    return c.json(await service.promoteLinkToTask(c.req.param("id")!, body, actor));
+  });
 
   // Timeline
   app.get(base + "/timeline", async (c) =>
@@ -10160,6 +11280,20 @@ export function addRepoEvolutionRoutes(
   app.post(base + "/architecture/primitives/:id/submit-consolidation", async (c) => {
     const actor = actorName(requireUser(c));
     return c.json(await service.submitArchitectureConsolidation(c.req.param("id")!, await c.req.json(), actor));
+  });
+  app.post(base + "/architecture/primitives/:id/launch-consolidation", async (c) => {
+    const actor = actorName(requireUser(c));
+    return c.json(await service.launchConsolidationPlan(c.req.param("id")!, await c.req.json(), actor));
+  });
+
+  app.post(base + "/autopilot/tick", async (c) => {
+    let body: RepoEvolutionAutopilotTickOptions = {};
+    try {
+      body = await c.req.json();
+    } catch {
+      body = {};
+    }
+    return c.json(await service.runAutopilotTick(body));
   });
 
   // Config

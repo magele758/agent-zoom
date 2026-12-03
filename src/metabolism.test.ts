@@ -14,7 +14,11 @@ import {
   todayDate,
   verifyHupijiaoSignature,
 } from "./server/metabolism.ts";
+import { extractJournalActionableItems, ProductDepartment } from "./domains/product/index.ts";
+import { StrategyDepartment } from "./domains/strategy/index.ts";
+import { OpcKernel } from "./kernel/index.ts";
 import { ProvidersStore, registerProvidersRoutes } from "./server/providers.ts";
+import { TaskPlanningStore } from "./server/task-planning.ts";
 
 function setupEnv() {
   const db = new DatabaseSync(":memory:");
@@ -642,4 +646,192 @@ test("8. Hono HTTP Routes end-to-end verification across all 7 modules + provide
   // 8. Providers health check route works alongside metabolism
   const healthRes = await jsonReq("/api/opc/providers/health", "POST");
   assert.equal(healthRes.status, 200);
+});
+
+const DAILY_REVIEW_SAMPLE = `# 2026-12-03 Daily Review
+
+## GitHub Daily Trending 速览
+- 某开源项目速览，不应被抽成研发任务
+
+## 技术学习补记
+只记录机制，不产生待办。
+
+## 行动项
+- [ ] **启动服务端 PQC 资产盘点**：核查网关 TLS、SSH（\`openssh.org/pq.html\`）与 [OpenSSH PQC](https://www.openssh.org/pq.html)
+- [ ] __为 Learn Agent 补齐验收测试__：运行 \`npm test\` 对照 [文档](https://example.com/docs)，修改 src/learn.ts 并确认回归通过，覆盖空输入与失败重试
+- [ ] 为 Context Graph 增补图谱索引单测，修改 src/graph.ts 后执行 npm test，覆盖空图与增量写入，避免误删已有节点
+- [ ] 为 PageLens 补齐离线字幕导出单测，修改 src/export.ts 并执行 npm test 验收，确认 SRT 时间轴与原文一致
+
+## 11:48 午间增量补记
+### 行动项
+- [ ] 在 agent-chatroom 为 OPC OS 补上日报解析单测，运行 npm test 验收 src/domains/product/index.ts 的标题清洗与资产关联
+
+## 19:48 晚间增量 · Password One
+- [ ] 修复登录脚本 src/login.ts 并补充 npm test 验收，覆盖错误密码锁定与会话过期，不回退已有会话
+
+## 08:00 早报增量
+- [ ] 检查 herdr / hflow 编排脚本的派单断点续传，并跑 npm test 做验收，确认崩溃后只重放缺失轮次
+`;
+
+test("journal daily-review cleans markdown, keeps 4h sections, and admits registered assets", async () => {
+  const extracted = extractJournalActionableItems(DAILY_REVIEW_SAMPLE);
+  const pqc = extracted.find((item) => item.title.includes("PQC"));
+  const learn = extracted.find((item) => item.title.includes("Learn Agent"));
+  const graph = extracted.find((item) => item.title.includes("Context Graph"));
+  const noon = extracted.find((item) => item.title.includes("agent-chatroom"));
+  const evening = extracted.find((item) => item.sectionHeading.includes("19:48"));
+  const morning = extracted.find((item) => item.title.includes("herdr"));
+
+  assert.ok(pqc);
+  assert.equal(pqc.title.includes("**"), false);
+  assert.equal(pqc.title.includes("**："), false);
+  assert.equal(pqc.title.includes("`"), false);
+  assert.match(pqc.title, /^启动服务端 PQC 资产盘点：核查网关 TLS/);
+  assert.match(pqc.title, /OpenSSH PQC/);
+  assert.equal(pqc.tags.includes("4h-digest"), false);
+
+  assert.ok(learn);
+  assert.equal(learn.title.includes("__"), false);
+  assert.equal(learn.title.includes("`"), false);
+  assert.match(learn.title, /^为 Learn Agent 补齐验收测试：运行 npm test 对照 文档/);
+
+  assert.ok(graph);
+  assert.ok(noon);
+  assert.ok(evening);
+  assert.ok(morning);
+  assert.equal(noon.tags.includes("4h-digest"), true);
+  assert.match(noon.body, /11:48 午间增量/);
+  assert.match(noon.sectionHeading, /11:48/);
+  assert.equal(evening.tags.includes("4h-digest"), true);
+  assert.match(evening.body, /19:48 晚间增量/);
+  assert.match(evening.body, /Password One/);
+  assert.equal(evening.title.includes("Password One"), false);
+  assert.equal(morning.tags.includes("4h-digest"), true);
+  assert.equal(graph.tags.includes("4h-digest"), false);
+  assert.equal(new Set(extracted.map((item) => `${item.sectionHeading}\n${item.title}`)).size, extracted.length);
+  assert.equal(
+    extracted.some((item) => item.title.includes("某开源项目")),
+    false,
+  );
+
+  const journalDir = mkdtempSync(join(tmpdir(), "opc-product-journal-"));
+  const db = new DatabaseSync(":memory:");
+  try {
+    writeFileSync(join(journalDir, "2026-12-03.md"), DAILY_REVIEW_SAMPLE, "utf8");
+    const kernel = new OpcKernel(db);
+    kernel.registry.upsertAsset({
+      productId: "prod_opc_os",
+      slug: "context-graph",
+      name: "Context Graph",
+      kind: "repo",
+      repoFullName: "acme/context-graph",
+    });
+    kernel.registry.upsertAsset({
+      productId: "prod_opc_os",
+      slug: "password-one",
+      name: "Password One",
+      kind: "repo",
+      repoFullName: "acme/password-one",
+    });
+    kernel.registry.upsertAsset({
+      productId: "prod_opc_os",
+      slug: "learn-agent",
+      name: "Learn Agent",
+      kind: "repo",
+      repoFullName: "acme/learn-agent",
+    });
+    kernel.registry.upsertAsset({
+      productId: "prod_opc_os",
+      slug: "agent-harness",
+      name: "Agent Harness (herdr / hflow)",
+      kind: "repo",
+      repoFullName: "acme/agent-harness",
+    });
+    const strategy = new StrategyDepartment(kernel);
+    const taskPlanning = new TaskPlanningStore(db);
+    const product = new ProductDepartment({
+      kernel,
+      strategy,
+      taskPlanning,
+      journalDir,
+      autoPromote: false,
+      proposeDecisionIfBorderline: false,
+    });
+
+    const collected = await product.collectFromSources({
+      autoPromote: false,
+      proposeDecisionIfBorderline: false,
+    });
+    assert.equal(collected.journalSignals, extracted.length);
+    const signals = product.listSignals({ limit: 50 });
+    assert.equal(signals.length, extracted.length);
+    assert.equal(new Set(signals.map((signal) => signal.dedupeKey)).size, signals.length);
+
+    const byTitle = (needle: string) => {
+      const signal = signals.find((item) => item.title.includes(needle));
+      assert.ok(signal, `missing signal ${needle}`);
+      return signal;
+    };
+    const dropped = byTitle("PQC");
+    assert.equal(dropped.status, "dropped");
+    assert.match(dropped.scoreSummary, /未关联任何已注册产品/);
+    assert.equal(dropped.title.includes("**"), false);
+    assert.equal(dropped.title.includes("**："), false);
+    assert.deepEqual(dropped.tags, ["journal", "daily-review"]);
+
+    const admitted = [
+      { needle: "Learn Agent", projectRef: "learn-agent" },
+      { needle: "Context Graph", projectRef: "context-graph" },
+      { needle: "PageLens", projectRef: "pagelens" },
+      { needle: "agent-chatroom", projectRef: "opc-os" },
+      { needle: "登录脚本", projectRef: "password-one" },
+      { needle: "herdr", projectRef: "agent-harness" },
+    ];
+    for (const expected of admitted) {
+      const signal = byTitle(expected.needle);
+      assert.equal(signal.projectRef, expected.projectRef, signal.title);
+      assert.notEqual(signal.status, "dropped", signal.scoreSummary);
+      assert.ok(signal.assetId, signal.title);
+      assert.equal(signal.tags.includes("journal"), true);
+      assert.equal(signal.tags.includes("daily-review"), true);
+    }
+    assert.equal(byTitle("agent-chatroom").tags.includes("4h-digest"), true);
+    assert.equal(byTitle("登录脚本").tags.includes("4h-digest"), true);
+    assert.match(byTitle("登录脚本").body, /19:48/);
+    assert.equal(byTitle("Context Graph").tags.includes("4h-digest"), false);
+
+    const again = await product.collectFromSources({
+      autoPromote: false,
+      proposeDecisionIfBorderline: false,
+    });
+    assert.equal(again.journalSignals, 0);
+
+    const hyphen = await product.ingestSignal({
+      source: "journal:2026-12-03.md",
+      projectRef: "default",
+      title: "为 context-graph 增加连字符别名匹配并补充 npm test",
+      body: "修改 src/alias.ts，验收 npm test，覆盖 Context Graph 与 context-graph 两种写法。补充边界用例，避免泛化新闻被误绑到错误资产，并在本地跑通类型检查与回归。",
+      autoPromote: false,
+      proposeDecisionIfBorderline: false,
+    });
+    assert.equal(hyphen.signal.projectRef, "context-graph");
+    assert.notEqual(hyphen.signal.status, "dropped");
+    assert.ok(hyphen.signal.assetId);
+
+    const unrelated = await product.ingestSignal({
+      source: "journal:2026-12-04.md",
+      projectRef: "default",
+      title: "记录一份与仓库无关的行业阅读笔记",
+      body: "仅整理公开新闻出处，不指向任何已注册产品或仓库，也不安排代码改动。",
+      autoPromote: false,
+      proposeDecisionIfBorderline: false,
+    });
+    assert.equal(unrelated.signal.projectRef, "default");
+    assert.equal(unrelated.signal.status, "dropped");
+    assert.match(unrelated.signal.scoreSummary, /未关联任何已注册产品/);
+    assert.equal(unrelated.signal.assetId, null);
+  } finally {
+    db.close();
+    rmSync(journalDir, { recursive: true, force: true });
+  }
 });
