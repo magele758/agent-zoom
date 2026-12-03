@@ -148,6 +148,27 @@ function requiredText(value, max, label) {
   return out;
 }
 
+function optionalIsoTimestamp(value, label) {
+  const out = optionalText(value, 64, label);
+  if (out && !Number.isFinite(Date.parse(out))) throw new Error(`${label} 需为合法 ISO-8601 时间戳`);
+  return out;
+}
+
+function requiredIsoTimestamp(value, label) {
+  const out = requiredText(value, 64, label);
+  if (!Number.isFinite(Date.parse(out))) throw new Error(`${label} 需为合法 ISO-8601 时间戳`);
+  return out;
+}
+
+function compareTimestamps(a, b) {
+  const pa = Date.parse(a);
+  const pb = Date.parse(b);
+  if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) {
+    return pa < pb ? -1 : 1;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function validateEntry(raw, { requireTimestamps = false } = {}) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("条目必须为 JSON 对象");
@@ -182,6 +203,9 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
   }
   let exitCode = null;
   if (raw.failureCase.exitCode !== undefined && raw.failureCase.exitCode !== null && raw.failureCase.exitCode !== "") {
+    if (typeof raw.failureCase.exitCode === "string" && !/^-?\d+$/.test(raw.failureCase.exitCode.trim())) {
+      throw new Error("failureCase.exitCode 必须为整数");
+    }
     const parsedExit = Number(raw.failureCase.exitCode);
     if (!Number.isInteger(parsedExit) || parsedExit < -255 || parsedExit > 65535) {
       throw new Error("failureCase.exitCode 必须为整数");
@@ -210,7 +234,7 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
     verifyCommand: optionalText(raw.evalContext.verifyCommand, 500, "evalContext.verifyCommand"),
     commitSha,
     verifiedAt:
-      optionalText(raw.evalContext.verifiedAt, 64, "evalContext.verifiedAt") ?? (observedOutcome ? now : null),
+      optionalIsoTimestamp(raw.evalContext.verifiedAt, "evalContext.verifiedAt") ?? (observedOutcome ? now : null),
   };
 
   const status = raw.status !== undefined ? requiredText(raw.status, 40, "status") : "active";
@@ -241,16 +265,16 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
       status: vStatus,
       observedOutcome: requiredText(item.observedOutcome, 2000, `modelValidations[${idx}].observedOutcome`),
       verifyCommand: optionalText(item.verifyCommand, 500, `modelValidations[${idx}].verifyCommand`),
-      verifiedAt: requiredText(item.verifiedAt, 64, `modelValidations[${idx}].verifiedAt`),
+      verifiedAt: requiredIsoTimestamp(item.verifiedAt, `modelValidations[${idx}].verifiedAt`),
     };
   });
 
   const createdAt = requireTimestamps
-    ? requiredText(raw.createdAt, 64, "createdAt")
-    : optionalText(raw.createdAt, 64, "createdAt") ?? now;
+    ? requiredIsoTimestamp(raw.createdAt, "createdAt")
+    : optionalIsoTimestamp(raw.createdAt, "createdAt") ?? now;
   const updatedAt = requireTimestamps
-    ? requiredText(raw.updatedAt, 64, "updatedAt")
-    : optionalText(raw.updatedAt, 64, "updatedAt") ?? now;
+    ? requiredIsoTimestamp(raw.updatedAt, "updatedAt")
+    : optionalIsoTimestamp(raw.updatedAt, "updatedAt") ?? now;
   const author = optionalText(raw.author, 120, "author") ?? "agent";
 
   return {
@@ -346,7 +370,7 @@ function latestValidationByModel(entry) {
   for (const rec of entry.modelValidations) {
     const key = normalizeModelKey(rec.model);
     const prev = latest.get(key);
-    if (!prev || rec.verifiedAt >= prev.verifiedAt) latest.set(key, rec);
+    if (!prev || compareTimestamps(rec.verifiedAt, prev.verifiedAt) >= 0) latest.set(key, rec);
   }
   return latest;
 }
@@ -398,7 +422,7 @@ export function analyzeConflicts(entries, options = {}) {
   );
 
   const byRuleKey = new Map();
-  for (const entry of activeEntries) {
+  for (const entry of liveEntries) {
     if (!entry.ruleKey) continue;
     const key = normalizeKey(entry.ruleKey);
     const list = byRuleKey.get(key) ?? [];
@@ -574,17 +598,25 @@ export function checkDiffCoverage(changedPaths, entries, options = {}) {
 }
 
 function sameCorePayload(a, b) {
+  const sorted = (arr) => JSON.stringify([...arr].sort());
   return (
     a.targetKind === b.targetKind &&
-    JSON.stringify(a.targetPaths) === JSON.stringify(b.targetPaths) &&
+    sorted(a.targetPaths) === sorted(b.targetPaths) &&
     a.ruleKey === b.ruleKey &&
     a.problemCluster === b.problemCluster &&
     a.problemDescription === b.problemDescription &&
     a.rationale === b.rationale &&
     a.predictedOutcome === b.predictedOutcome &&
+    a.observedOutcome === b.observedOutcome &&
     JSON.stringify(a.failureCase) === JSON.stringify(b.failureCase) &&
     a.evalContext.model === b.evalContext.model &&
-    JSON.stringify(a.supersedes) === JSON.stringify(b.supersedes)
+    (a.evalContext.provider ?? null) === (b.evalContext.provider ?? null) &&
+    (a.evalContext.benchmarkOrSuite ?? null) === (b.evalContext.benchmarkOrSuite ?? null) &&
+    (a.evalContext.verifyCommand ?? null) === (b.evalContext.verifyCommand ?? null) &&
+    (a.evalContext.commitSha ?? null) === (b.evalContext.commitSha ?? null) &&
+    a.status === b.status &&
+    a.author === b.author &&
+    sorted(a.supersedes) === sorted(b.supersedes)
   );
 }
 
@@ -719,7 +751,7 @@ export function runCli(argv, io = {}) {
             title: values["failure-title"],
             failureTrace: values["failure-trace"],
             reproCommand: values.repro ?? null,
-            exitCode: values["exit-code"] !== undefined ? Number(values["exit-code"]) : null,
+            exitCode: values["exit-code"] !== undefined && values["exit-code"].trim() !== "" ? values["exit-code"].trim() : null,
             sourceRef: values["source-ref"] ?? null,
           },
           evalContext: {
@@ -892,6 +924,12 @@ export function runCli(argv, io = {}) {
         },
       });
       const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      if (values.status && !ENTRY_STATUSES.includes(values.status)) {
+        throw new Error(`无效的 --status 过滤值：${values.status}（支持：${ENTRY_STATUSES.join(", ")}）`);
+      }
+      if (values["target-kind"] && !TARGET_KINDS.includes(values["target-kind"])) {
+        throw new Error(`无效的 --target-kind 过滤值：${values["target-kind"]}（支持：${TARGET_KINDS.join(", ")}）`);
+      }
       const all = loadLedgerFile(ledgerFile);
       const filterPath = values.path?.trim() ? normalizeHarnessPath(values.path) : null;
       const filterRule = values["rule-key"]?.trim() ? normalizeKey(values["rule-key"]) : null;
@@ -953,6 +991,12 @@ export function runCli(argv, io = {}) {
       const id = positionals[0];
       if (!id) throw new Error("用法: show <id>");
       const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      if (values.status && !ENTRY_STATUSES.includes(values.status)) {
+        throw new Error(`无效的 --status 过滤值：${values.status}（支持：${ENTRY_STATUSES.join(", ")}）`);
+      }
+      if (values["target-kind"] && !TARGET_KINDS.includes(values["target-kind"])) {
+        throw new Error(`无效的 --target-kind 过滤值：${values["target-kind"]}（支持：${TARGET_KINDS.join(", ")}）`);
+      }
       const all = loadLedgerFile(ledgerFile);
       const byId = new Map(all.map((item) => [item.id, item]));
       const entry = byId.get(id);
@@ -984,6 +1028,12 @@ export function runCli(argv, io = {}) {
         },
       });
       const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      if (values.status && !ENTRY_STATUSES.includes(values.status)) {
+        throw new Error(`无效的 --status 过滤值：${values.status}（支持：${ENTRY_STATUSES.join(", ")}）`);
+      }
+      if (values["target-kind"] && !TARGET_KINDS.includes(values["target-kind"])) {
+        throw new Error(`无效的 --target-kind 过滤值：${values["target-kind"]}（支持：${TARGET_KINDS.join(", ")}）`);
+      }
       const all = loadLedgerFile(ledgerFile);
       const conflicts = analyzeConflicts(all, { targetModel: values["target-model"], path: values.path });
       const highCount = conflicts.filter((c) => c.severity === "high").length;
@@ -1031,13 +1081,14 @@ export function runCli(argv, io = {}) {
       let entries = loadLedgerFile(ledgerFile);
       let requiredEntryIds;
 
+      const ledgerInRepo = !ledgerRelPath.startsWith("..") && !isAbsolute(ledgerRelPath);
+
       if (values.staged) {
         const diffOut = execFileSync("git", ["diff", "--cached", "--name-only", "--diff-filter=ACMR"], {
           cwd: repoRoot,
           encoding: "utf8",
         });
         changedPaths = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-        const ledgerInRepo = !ledgerRelPath.startsWith("..") && !isAbsolute(ledgerRelPath);
         if (ledgerInRepo) {
           const stagedLedgerText = readGitBlob(repoRoot, `:0:${ledgerRelPath}`);
           entries = stagedLedgerText ? parseLedgerJsonl(stagedLedgerText) : [];
@@ -1063,7 +1114,7 @@ export function runCli(argv, io = {}) {
           .map((s) => s.trim())
           .filter(Boolean);
         if (!values["allow-existing"]) {
-          const baseLedgerText = readGitBlob(repoRoot, `${values.base}:${ledgerRelPath}`);
+          const baseLedgerText = ledgerInRepo ? readGitBlob(repoRoot, `${values.base}:${ledgerRelPath}`) : "";
           const baseEntries = baseLedgerText ? parseLedgerJsonl(baseLedgerText) : [];
           requiredEntryIds = diffAddedOrUpdatedEntryIds(baseEntries, entries);
         }
@@ -1080,7 +1131,7 @@ export function runCli(argv, io = {}) {
           .map((s) => s.trim())
           .filter(Boolean);
         if (!values["allow-existing"]) {
-          const headLedgerText = readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`);
+          const headLedgerText = ledgerInRepo ? readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`) : "";
           const headEntries = headLedgerText ? parseLedgerJsonl(headLedgerText) : [];
           requiredEntryIds = diffAddedOrUpdatedEntryIds(headEntries, entries);
         }

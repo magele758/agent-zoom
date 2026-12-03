@@ -152,6 +152,7 @@ export interface EvolutionSyncFileResult {
   direction: "import" | "export" | "both";
   filePath: string;
   imported: number;
+  updated: number;
   skipped: number;
   exported: number;
   totalInStore: number;

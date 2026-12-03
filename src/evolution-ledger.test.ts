@@ -6,8 +6,10 @@ import test from "node:test";
 import { Hono } from "hono";
 import { openDatabase } from "./server/db.ts";
 import { ApiError } from "./server/logic.ts";
+import { translateSqliteToPgStatements } from "./server/pg-dialect.ts";
 import {
   DEFAULT_LEDGER_RELATIVE_PATH,
+  EVOLUTION_LEDGER_DDL,
   EvolutionLedgerStore,
   analyzeEvolutionConflicts,
   checkGovernedDiffCoverage,
@@ -16,6 +18,7 @@ import {
   normalizeHarnessPath,
   parseLedgerJsonl,
   registerEvolutionLedgerRoutes,
+  saveLedgerFile,
 } from "./server/evolution-ledger.ts";
 import type { EvolutionLedgerEntry } from "./evolution-ledger-types.ts";
 
@@ -295,6 +298,7 @@ test("HTTP routes enforce auth and expose complete SIM evolution ledger lifecycl
   const submitToken = "tok_evolution_ledger_test_0123456789";
   const app = new Hono();
   app.onError((error, c) => {
+    if (error instanceof SyntaxError) return c.json({ error: "bad_json", message: "请求体不是合法 JSON" }, 400);
     if (error instanceof ApiError) return c.json({ error: error.code, message: error.message }, error.status as 400);
     return c.json({ error: "internal", message: String(error) }, 500);
   });
@@ -369,6 +373,52 @@ test("HTTP routes enforce auth and expose complete SIM evolution ledger lifecycl
   assert.equal(syncRes.status, 200);
   const syncBody = (await syncRes.json()) as { exported: number };
   assert.equal(syncBody.exported, 1);
+
+  // Malformed JSON to sync-file must return 400 (not swallowed)
+  const badJsonRes = await app.request("/api/opc/evolution-ledger/sync-file", {
+    method: "POST",
+    headers: { "x-test-user": "founder", "content-type": "application/json" },
+    body: "{not-json",
+  });
+  assert.equal(badJsonRes.status, 400);
+
+  // Empty body defaults cleanly to direction="both"
+  const emptyBodyRes = await app.request("/api/opc/evolution-ledger/sync-file", {
+    method: "POST",
+    headers: { "x-test-user": "founder" },
+  });
+  assert.equal(emptyBodyRes.status, 200);
+});
+
+test("syncFile preserves newer JSONL edits without clobbering and DDL translates cleanly for PostgreSQL", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "opc-evl-sync-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerFile = join(dir, "evolution-ledger.jsonl");
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+
+  const store = new EvolutionLedgerStore(db, {
+    ledgerFilePath: ledgerFile,
+    now: () => "2026-12-03T04:00:00.000Z",
+  });
+  const { entry } = store.record(sampleInput({ observedOutcome: null }));
+  store.syncFile({ direction: "export" });
+
+  // Simulate an external CLI update writing a newer observedOutcome to JSONL
+  const onDisk = loadLedgerFile(ledgerFile);
+  onDisk[0].observedOutcome = "CLI 离线补录的最新实测结论";
+  onDisk[0].updatedAt = "2026-12-03T05:00:00.000Z";
+  saveLedgerFile(ledgerFile, onDisk);
+
+  const synced = store.syncFile({ direction: "both" });
+  assert.equal(synced.updated, 1);
+  assert.equal(synced.imported, 0);
+  assert.equal(store.get(entry.id).entry.observedOutcome, "CLI 离线补录的最新实测结论");
+
+  // Verify SQL DDL translates cleanly through PostgreSQL dialect translator
+  const translated = translateSqliteToPgStatements(EVOLUTION_LEDGER_DDL);
+  assert.equal(translated.length, 4);
+  assert.ok(translated.every((stmt) => stmt.kind === "sql" && stmt.sql.trim().length > 0));
 });
 
 test("repository seeded docs/harness/evolution-ledger.jsonl is valid and free of high-severity conflicts", () => {

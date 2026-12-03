@@ -156,6 +156,11 @@ test("CLI supports record, outcome, validate, query, show, and strict cross-mode
   const showRes = invoke(["show", "evl_cli_rule_1", "--json"], dir);
   assert.equal(showRes.code, 0);
   assert.equal(JSON.parse(showRes.stdout).entry.id, "evl_cli_rule_1");
+
+  // Invalid query filter values fail with exit code 1
+  const badStatus = invoke(["query", "--status", "bogus"], dir);
+  assert.equal(badStatus.code, 1);
+  assert.match(badStatus.stderr, /无效的 --status/);
 });
 
 test("CLI check-diff --staged --strict enforces newly staged SIM entries for governed files only", (t) => {

@@ -40,6 +40,24 @@ const nullableShort = (max: number) =>
     .nullable()
     .optional();
 
+const isoTimestamp = (label: string) =>
+  z
+    .string()
+    .trim()
+    .min(1, `${label} 不能为空`)
+    .max(64)
+    .refine((v) => Number.isFinite(Date.parse(v)), `${label} 需为合法 ISO-8601 时间戳`);
+
+const nullableIsoTimestamp = (label: string) =>
+  z
+    .string()
+    .trim()
+    .max(64)
+    .transform((v) => (v.length > 0 ? v : null))
+    .refine((v) => v === null || Number.isFinite(Date.parse(v)), `${label} 需为合法 ISO-8601 时间戳`)
+    .nullable()
+    .optional();
+
 const failureCaseSchema = z.strictObject({
   title: z.string().trim().min(1, "故障用例标题不能为空").max(200),
   failureTrace: z.string().trim().min(1, "故障日志/复现证据不能为空").max(4000),
@@ -59,7 +77,7 @@ const evalContextSchema = z.strictObject({
     .regex(COMMIT_SHA_RE, "commitSha 需为 7-40 位十六进制 SHA")
     .nullable()
     .optional(),
-  verifiedAt: nullableShort(64),
+  verifiedAt: nullableIsoTimestamp("evalContext.verifiedAt"),
 });
 
 const modelValidationInputSchema = z.strictObject({
@@ -67,7 +85,7 @@ const modelValidationInputSchema = z.strictObject({
   status: z.enum(MODEL_VALIDATION_STATUSES),
   observedOutcome: z.string().trim().min(1, "实测变化不能为空").max(2000),
   verifyCommand: nullableShort(500),
-  verifiedAt: nullableShort(64),
+  verifiedAt: nullableIsoTimestamp("verifiedAt"),
 });
 
 const storedModelValidationSchema = z.strictObject({
@@ -75,7 +93,7 @@ const storedModelValidationSchema = z.strictObject({
   status: z.enum(MODEL_VALIDATION_STATUSES),
   observedOutcome: z.string().trim().min(1).max(2000),
   verifyCommand: z.string().trim().max(500).nullable().optional(),
-  verifiedAt: z.string().trim().min(1).max(64),
+  verifiedAt: isoTimestamp("modelValidations.verifiedAt"),
 });
 
 export function normalizeHarnessPath(raw: string): string {
@@ -145,8 +163,8 @@ const recordEntrySchema = z.strictObject({
   keepSupersededActive: z.boolean().optional(),
   modelValidations: z.array(storedModelValidationSchema).max(50).optional(),
   author: z.string().trim().min(1).max(120).optional(),
-  createdAt: nullableShort(64),
-  updatedAt: nullableShort(64),
+  createdAt: nullableIsoTimestamp("createdAt"),
+  updatedAt: nullableIsoTimestamp("updatedAt"),
 });
 
 const updateOutcomeSchema = z.strictObject({
@@ -157,7 +175,7 @@ const updateOutcomeSchema = z.strictObject({
     .regex(COMMIT_SHA_RE, "commitSha 需为 7-40 位十六进制 SHA")
     .nullable()
     .optional(),
-  verifiedAt: nullableShort(64),
+  verifiedAt: nullableIsoTimestamp("verifiedAt"),
   status: z.enum(EVOLUTION_ENTRY_STATUSES).optional(),
 });
 
@@ -174,8 +192,8 @@ const syncFileSchema = z.strictObject({
 const storedEntrySchema = recordEntrySchema.extend({
   id: z.string().trim().regex(ENTRY_ID_RE),
   status: z.enum(EVOLUTION_ENTRY_STATUSES),
-  createdAt: z.string().trim().min(1).max(64),
-  updatedAt: z.string().trim().min(1).max(64),
+  createdAt: isoTimestamp("createdAt"),
+  updatedAt: isoTimestamp("updatedAt"),
 });
 
 function generateEntryId(): string {
@@ -267,12 +285,21 @@ function hasSupersedesLink(closure: Map<string, Set<string>>, a: string, b: stri
   return Boolean(closure.get(a)?.has(b) || closure.get(b)?.has(a));
 }
 
+function compareTimestamps(a: string, b: string): number {
+  const pa = Date.parse(a);
+  const pb = Date.parse(b);
+  if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) {
+    return pa < pb ? -1 : 1;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function latestValidationByModel(entry: EvolutionLedgerEntry): Map<string, ModelValidationRecord> {
   const latest = new Map<string, ModelValidationRecord>();
   for (const rec of entry.modelValidations) {
     const key = normalizeModelKey(rec.model);
     const prev = latest.get(key);
-    if (!prev || rec.verifiedAt >= prev.verifiedAt) {
+    if (!prev || compareTimestamps(rec.verifiedAt, prev.verifiedAt) >= 0) {
       latest.set(key, rec);
     }
   }
@@ -334,9 +361,9 @@ export function analyzeEvolutionConflicts(
     (e) => (e.status === "active" || e.status === "needs_revalidation") && matchesFilterPath(e),
   );
 
-  // 2. Rule key conflicts among active entries without supersession link
+  // 2. Rule key conflicts among live (active / needs_revalidation) entries without supersession link
   const byRuleKey = new Map<string, EvolutionLedgerEntry[]>();
-  for (const entry of activeEntries) {
+  for (const entry of liveEntries) {
     if (!entry.ruleKey) continue;
     const key = normalizeKey(entry.ruleKey);
     const list = byRuleKey.get(key) ?? [];
@@ -728,17 +755,25 @@ function rowToEntry(row: LedgerRow): EvolutionLedgerEntry {
 }
 
 function sameCorePayload(existing: EvolutionLedgerEntry, next: EvolutionLedgerEntry): boolean {
+  const sorted = (arr: readonly string[]) => JSON.stringify([...arr].sort());
   return (
     existing.targetKind === next.targetKind &&
-    JSON.stringify(existing.targetPaths) === JSON.stringify(next.targetPaths) &&
+    sorted(existing.targetPaths) === sorted(next.targetPaths) &&
     existing.ruleKey === next.ruleKey &&
     existing.problemCluster === next.problemCluster &&
     existing.problemDescription === next.problemDescription &&
     existing.rationale === next.rationale &&
     existing.predictedOutcome === next.predictedOutcome &&
+    existing.observedOutcome === next.observedOutcome &&
     JSON.stringify(existing.failureCase) === JSON.stringify(next.failureCase) &&
     existing.evalContext.model === next.evalContext.model &&
-    JSON.stringify(existing.supersedes) === JSON.stringify(next.supersedes)
+    (existing.evalContext.provider ?? null) === (next.evalContext.provider ?? null) &&
+    (existing.evalContext.benchmarkOrSuite ?? null) === (next.evalContext.benchmarkOrSuite ?? null) &&
+    (existing.evalContext.verifyCommand ?? null) === (next.evalContext.verifyCommand ?? null) &&
+    (existing.evalContext.commitSha ?? null) === (next.evalContext.commitSha ?? null) &&
+    existing.status === next.status &&
+    existing.author === next.author &&
+    sorted(existing.supersedes) === sorted(next.supersedes)
   );
 }
 
@@ -764,6 +799,31 @@ const SELECT_COLUMNS = `
   status, supersedes_json, model_validations_json, author, created_at, updated_at
 `;
 
+export const EVOLUTION_LEDGER_DDL = `
+  CREATE TABLE IF NOT EXISTS opc_evolution_ledger (
+    id TEXT PRIMARY KEY,
+    target_kind TEXT NOT NULL,
+    target_paths_json TEXT NOT NULL,
+    rule_key TEXT,
+    problem_cluster TEXT NOT NULL,
+    problem_description TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    predicted_outcome TEXT NOT NULL,
+    observed_outcome TEXT,
+    failure_case_json TEXT NOT NULL,
+    eval_context_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    supersedes_json TEXT NOT NULL DEFAULT '[]',
+    model_validations_json TEXT NOT NULL DEFAULT '[]',
+    author TEXT NOT NULL DEFAULT 'agent',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_evolution_ledger_status ON opc_evolution_ledger(status, updated_at);
+  CREATE INDEX IF NOT EXISTS idx_evolution_ledger_rule_key ON opc_evolution_ledger(rule_key);
+  CREATE INDEX IF NOT EXISTS idx_evolution_ledger_cluster ON opc_evolution_ledger(problem_cluster);
+`;
+
 export class EvolutionLedgerStore {
   private readonly ledgerFilePath: string;
   private readonly now: () => string;
@@ -771,30 +831,7 @@ export class EvolutionLedgerStore {
   constructor(private readonly db: DatabaseSync, options: EvolutionLedgerStoreOptions = {}) {
     this.ledgerFilePath = resolve(options.ledgerFilePath ?? DEFAULT_LEDGER_RELATIVE_PATH);
     this.now = options.now ?? (() => new Date().toISOString());
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS opc_evolution_ledger (
-        id TEXT PRIMARY KEY,
-        target_kind TEXT NOT NULL,
-        target_paths_json TEXT NOT NULL,
-        rule_key TEXT,
-        problem_cluster TEXT NOT NULL,
-        problem_description TEXT NOT NULL,
-        rationale TEXT NOT NULL,
-        predicted_outcome TEXT NOT NULL,
-        observed_outcome TEXT,
-        failure_case_json TEXT NOT NULL,
-        eval_context_json TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'active',
-        supersedes_json TEXT NOT NULL DEFAULT '[]',
-        model_validations_json TEXT NOT NULL DEFAULT '[]',
-        author TEXT NOT NULL DEFAULT 'agent',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_evolution_ledger_status ON opc_evolution_ledger(status, updated_at);
-      CREATE INDEX IF NOT EXISTS idx_evolution_ledger_rule_key ON opc_evolution_ledger(rule_key);
-      CREATE INDEX IF NOT EXISTS idx_evolution_ledger_cluster ON opc_evolution_ledger(problem_cluster);
-    `);
+    db.exec(EVOLUTION_LEDGER_DDL);
   }
 
   private atomic<T>(fn: () => T): T {
@@ -1109,6 +1146,7 @@ export class EvolutionLedgerStore {
     }
     const { direction } = parsed.data;
     let imported = 0;
+    let updated = 0;
     let skipped = 0;
     let exported = 0;
 
@@ -1118,7 +1156,38 @@ export class EvolutionLedgerStore {
         for (const item of fileEntries) {
           const existing = this.findRaw(item.id);
           if (existing) {
-            skipped += 1;
+            if (compareTimestamps(item.updatedAt, existing.updatedAt) > 0) {
+              this.db
+                .prepare(
+                  `UPDATE opc_evolution_ledger SET
+                    target_kind=?, target_paths_json=?, rule_key=?, problem_cluster=?, problem_description=?,
+                    rationale=?, predicted_outcome=?, observed_outcome=?, failure_case_json=?, eval_context_json=?,
+                    status=?, supersedes_json=?, model_validations_json=?, author=?, created_at=?, updated_at=?
+                  WHERE id=?`,
+                )
+                .run(
+                  item.targetKind,
+                  JSON.stringify(item.targetPaths),
+                  item.ruleKey,
+                  item.problemCluster,
+                  item.problemDescription,
+                  item.rationale,
+                  item.predictedOutcome,
+                  item.observedOutcome,
+                  JSON.stringify(item.failureCase),
+                  JSON.stringify(item.evalContext),
+                  item.status,
+                  JSON.stringify(item.supersedes),
+                  JSON.stringify(item.modelValidations),
+                  item.author,
+                  item.createdAt,
+                  item.updatedAt,
+                  item.id,
+                );
+              updated += 1;
+            } else {
+              skipped += 1;
+            }
             continue;
           }
           this.db
@@ -1164,6 +1233,7 @@ export class EvolutionLedgerStore {
       direction,
       filePath: this.ledgerFilePath,
       imported,
+      updated,
       skipped,
       exported,
       totalInStore: all.length,
@@ -1267,7 +1337,8 @@ export function registerEvolutionLedgerRoutes(
   });
 
   app.post(`${base}/sync-file`, async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const rawText = await c.req.text();
+    const body = rawText.trim() ? JSON.parse(rawText) : {};
     return c.json(store.syncFile(body));
   });
 
