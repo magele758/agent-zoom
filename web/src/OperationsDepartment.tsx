@@ -40,7 +40,133 @@ const sourceLabels: Record<DeployedServiceEntry["source"], string> = {
   registry: "台账登记",
   tmux: "远端 tmux",
   tailscale_serve: "Tailscale Serve",
+  docker: "Docker 容器",
+  systemd: "Systemd 服务",
+  process: "监听进程",
 };
+
+const kindLabels: Record<NonNullable<DeployedServiceEntry["kind"]>, string> = {
+  console: "控制台",
+  api: "API",
+  infra: "基础设施",
+  worker: "后台",
+};
+
+function isHideableInfra(item: DeployedServiceEntry) {
+  return item.kind === "infra" && item.healthy !== false;
+}
+
+function deploymentPriority(item: DeployedServiceEntry) {
+  if (item.healthy === false) return 0;
+  if (deploymentConsoleHref(item)) {
+    if (item.kind === "console") return 1;
+    if (item.kind === "api") return 2;
+  }
+  return item.kind === "infra" ? 4 : 3;
+}
+
+function DeploymentSource({ item }: { item: DeployedServiceEntry }) {
+  return <span className="ops-deploy-source">
+    <span>{sourceLabels[item.source]}</span>
+    {item.kind && <span className="ops-kind-tag">{kindLabels[item.kind]}</span>}
+  </span>;
+}
+
+type RegistrationDraft = { name: string; host?: string; endpoint?: string; consoleUrl?: string };
+
+function parseHttpUrl(raw?: string | null) {
+  const value = raw?.trim();
+  if (!value || !/^https?:\/\//i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.username || url.password ? null : url;
+  } catch {
+    return null;
+  }
+}
+
+function getConsoleHref(consoleUrl?: string | null, publicUrl?: string | null, endpoint?: string | null) {
+  return (parseHttpUrl(consoleUrl) ?? parseHttpUrl(publicUrl) ?? parseHttpUrl(endpoint))?.href;
+}
+
+function deploymentConsoleHref(item: DeployedServiceEntry) {
+  return item.hasConsole === false
+    ? getConsoleHref(item.consoleUrl)
+    : getConsoleHref(item.consoleUrl, item.publicUrl, item.endpoint);
+}
+
+function ConsoleLink({ href, name }: { href?: string; name: string }) {
+  return href ? <a className="ops-console-btn" href={href} target="_blank" rel="noopener noreferrer" aria-label={`打开控制台：${name}（新标签页）`}>打开控制台 ↗</a> : null;
+}
+
+function Endpoint({ value }: { value?: string | null }) {
+  if (!value) return null;
+  const url = parseHttpUrl(value);
+  return url ? <a href={url.href} target="_blank" rel="noopener noreferrer"><code>{value}</code> ↗</a> : <code>{value}</code>;
+}
+
+function MachineServiceList({ deployments }: { deployments: DeployedServiceEntry[] }) {
+  return <ul className="ops-machine-services-list" role="list">
+    {deployments.map(item => {
+      const endpoint = parseHttpUrl(item.endpoint) ?? parseHttpUrl(item.publicUrl);
+      const port = endpoint && (endpoint.port || (endpoint.protocol === "https:" ? "443" : "80"));
+      const ports = item.ports?.length ? item.ports.slice(0, 2) : port ? [port] : [];
+      const status = item.healthy === true ? "running" : item.healthy === false ? "unreachable" : "unknown";
+      return <li key={item.id}>
+        <div>
+          <strong>{item.name}</strong>
+          <span className="ops-machine-service-hint">
+            <span className="ops-machine-service-status" data-status={status} data-tone={item.healthy === false ? "warn" : undefined}>
+              <span className="ops-status-dot" aria-hidden="true"/>
+              {status === "running" ? "运行中" : status === "unreachable" ? "异常/重启" : "未知"}
+            </span>
+            {ports.length > 0 && <code>{ports.map(value => /^\d/.test(value) ? `:${value}` : value).join(" · ")}</code>}
+            <DeploymentSource item={item}/>
+          </span>
+        </div>
+        <ConsoleLink href={deploymentConsoleHref(item)} name={item.name}/>
+      </li>;
+    })}
+  </ul>;
+}
+
+function ConsoleUrlField({ value }: { value?: string }) {
+  return <label>控制台 URL（可选，仅支持 HTTP(S)）
+    <input type="url" name="consoleUrl" defaultValue={value ?? ""} placeholder="例如 https://host/admin" maxLength={500}/>
+  </label>;
+}
+
+const machineServiceLimit = 8;
+
+function MachineServices({ services, onRegister }: { services: DeployedServiceEntry[]; onRegister: () => void }) {
+  const [hideInfra, setHideInfra] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const count = services.length;
+  const consoleCount = services.filter(deploymentConsoleHref).length;
+  const infraCount = services.filter(isHideableInfra).length;
+  const infraHidden = hideInfra ?? count > machineServiceLimit;
+  const visible = (infraHidden ? services.filter(item => !isHideableInfra(item)) : [...services])
+    .sort((a, b) => deploymentPriority(a) - deploymentPriority(b));
+  const hidden = visible.length - machineServiceLimit;
+
+  return <div className="ops-machine-services">
+    <div className="ops-machine-services-head">
+      <h4>本机部署服务 · 共 {count} 项{consoleCount > 0 && ` · ${consoleCount} 个控制台`}</h4>
+      {infraCount > 0 && <button type="button" onClick={() => setHideInfra(!infraHidden)}>
+        {infraHidden ? `显示底层 DB (+${infraCount})` : "隐藏底层 DB"}
+      </button>}
+    </div>
+    {visible.length > 0 ? <>
+      <MachineServiceList deployments={expanded ? visible : visible.slice(0, machineServiceLimit)}/>
+      {hidden > 0 && <button className="ops-machine-expand" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? "收起 ▴" : `展开全部 ${visible.length} 项（+${hidden}） ▾`}
+      </button>}
+    </> : <div className="ops-machine-services-empty">
+      <span>{count > 0 ? "基础设施服务已隐藏" : "未发现已部署服务"}</span>
+      {count === 0 && <button type="button" onClick={onRegister}>登记本机服务</button>}
+    </div>}
+  </div>;
+}
 
 type EditorProps = {
   children: ReactNode;
@@ -84,22 +210,31 @@ function FleetSection({
   selectedMachine: string;
   onSelectMachine: (machineId: string) => void;
   onRefresh: () => void;
-  onRegister: (draft: { name: string; host?: string; endpoint?: string }) => void;
+  onRegister: (draft: RegistrationDraft) => void;
 }) {
   const [showOffline, setShowOffline] = useState(false);
+  const [consoleOnly, setConsoleOnly] = useState(false);
+  const [hideInfra, setHideInfra] = useState(false);
   const machines = topology?.machines ?? [];
   const onlineMachines = machines.filter(m => m.online);
   const visibleMachines = showOffline ? machines : machines.filter(m => m.online || m.ncpu !== null);
   const offlineHidden = machines.length - visibleMachines.length;
   const deployments = topology?.deployments ?? [];
-  const filteredDeployments = selectedMachine
+  const machineDeployments = selectedMachine
     ? deployments.filter(d => d.machineId === selectedMachine)
     : deployments;
-  const serviceCountByMachine = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const d of deployments) map.set(d.machineId, (map.get(d.machineId) ?? 0) + 1);
+  const allServices = hideInfra ? machineDeployments.filter(item => !isHideableInfra(item)) : machineDeployments;
+  const consoleServices = allServices.filter(deploymentConsoleHref);
+  const filteredDeployments = consoleOnly ? consoleServices : allServices;
+  const deploymentsByMachine = useMemo(() => {
+    const map = new Map<string, DeployedServiceEntry[]>();
+    for (const item of topology?.deployments ?? []) {
+      const rows = map.get(item.machineId);
+      if (rows) rows.push(item);
+      else map.set(item.machineId, [item]);
+    }
     return map;
-  }, [deployments]);
+  }, [topology?.deployments]);
 
   return <>
     <section className="ops-block" aria-label="Tailscale 机器集群">
@@ -131,7 +266,8 @@ function FleetSection({
         <div className="ops-fleet-grid">
           {visibleMachines.map(machine => {
             const conn = connectionLabels[machine.connection];
-            const count = serviceCountByMachine.get(machine.id) ?? 0;
+            const services = deploymentsByMachine.get(machine.id) ?? [];
+            const count = services.length;
             const selected = selectedMachine === machine.id;
             return <article key={machine.id + machine.ip} className="ops-machine" data-online={machine.online} data-selected={selected}>
               <div className="ops-machine-head">
@@ -162,13 +298,17 @@ function FleetSection({
               )}
               {machine.serveRoutes.length > 0 && (
                 <div className="ops-machine-tags">
-                  {machine.serveRoutes.map(r => (
-                    <span key={r.httpsPort} className="ops-pill" data-tone={r.healthy ? "good" : "warn"}>
-                      HTTPS :{r.httpsPort} → {r.target.replace(/^https?:\/\/127\.0\.0\.1/, "")}
-                    </span>
-                  ))}
+                  {machine.serveRoutes.map(r => {
+                    const url = parseHttpUrl(r.publicUrl);
+                    const tone = r.healthy === true ? "good" : r.healthy === false ? "warn" : undefined;
+                    const label = <>HTTPS :{r.httpsPort} → {r.target.replace(/^https?:\/\/127\.0\.0\.1/, "")}</>;
+                    return url
+                      ? <a key={r.httpsPort} className="ops-pill ops-serve-link" data-tone={tone} href={url.href} target="_blank" rel="noopener noreferrer">{label} ↗</a>
+                      : <span key={r.httpsPort} className="ops-pill" data-tone={tone}>{label}</span>;
+                  })}
                 </div>
               )}
+              <MachineServices services={services} onRegister={() => onRegister({ name: "", host: machine.name })}/>
               <div className="ops-machine-foot">
                 <span>
                   {machine.online
@@ -191,17 +331,26 @@ function FleetSection({
         {selectedMachine && <button type="button" onClick={() => onSelectMachine("")}>显示全部机器</button>}
       </header>
       {topology && <>
-        <div className="ops-machine-tabs" role="group" aria-label="按机器筛选服务">
-          <button type="button" aria-pressed={selectedMachine === ""} onClick={() => onSelectMachine("")}>
-            全部机器 · {deployments.length}
-          </button>
-          {machines.filter(m => (serviceCountByMachine.get(m.id) ?? 0) > 0).map(m => (
-            <button key={m.id} type="button" aria-pressed={selectedMachine === m.id} onClick={() => onSelectMachine(m.id)}>
-              {m.name} · {serviceCountByMachine.get(m.id) ?? 0}
+        <div className="ops-deploy-toolbar">
+          <div className="ops-machine-tabs" role="group" aria-label="按机器筛选服务">
+            <button type="button" aria-pressed={selectedMachine === ""} onClick={() => onSelectMachine("")}>
+              全部机器 · {deployments.length}
             </button>
-          ))}
+            {machines.filter(m => (deploymentsByMachine.get(m.id)?.length ?? 0) > 0).map(m => (
+              <button key={m.id} type="button" aria-pressed={selectedMachine === m.id} onClick={() => onSelectMachine(m.id)}>
+                {m.name} · {deploymentsByMachine.get(m.id)?.length ?? 0}
+              </button>
+            ))}
+          </div>
+          <div className="ops-table-filters" role="group" aria-label="服务视图">
+            <button type="button" aria-pressed={!consoleOnly} onClick={() => setConsoleOnly(false)}>全部服务（{allServices.length}）</button>
+            <button type="button" aria-pressed={consoleOnly} onClick={() => setConsoleOnly(true)}>仅看有控制台（{consoleServices.length}）</button>
+            <button type="button" aria-pressed={hideInfra} onClick={() => setHideInfra(!hideInfra)}>隐藏基础设施 DB</button>
+          </div>
         </div>
-        {filteredDeployments.length === 0 ? <p>该机器当前未发现已部署服务，可在下方服务台账登记。</p> : (
+        {filteredDeployments.length === 0 ? <p>{machineDeployments.length === 0
+          ? "当前未发现已部署服务，可在下方服务台账登记。"
+          : "没有符合当前筛选条件的服务。"}</p> : (
           <div className="ops-deploy-wrap opc-table-scroll" role="region" aria-label="已部署服务" tabIndex={0}>
             <table className="ops-deploy-table">
               <thead>
@@ -219,7 +368,11 @@ function FleetSection({
                   <tr key={item.id}>
                     <td>
                       <span className="ops-deploy-name">{item.name}</span>
-                      <span className="ops-deploy-sub">{sourceLabels[item.source]} · {item.scope}{item.version ? ` · v${item.version}` : ""}</span>
+                      <span className="ops-deploy-sub">
+                        <DeploymentSource item={item}/>
+                        {item.scope && item.scope !== sourceLabels[item.source] && <> · {item.scope}</>}
+                        {item.version && <> · {/^\d/.test(item.version) ? `v${item.version}` : item.version}</>}
+                      </span>
                     </td>
                     <td>
                       <span className="ops-deploy-name">{item.machineName}</span>
@@ -228,27 +381,33 @@ function FleetSection({
                     <td>
                       <span className="ops-pill" data-tone={item.healthy === true ? "good" : item.healthy === false ? "warn" : ""}>
                         {item.healthy === true ? `运行中${item.latencyMs !== null ? ` · ${item.latencyMs} ms` : ""}`
-                          : item.healthy === false ? "不可达"
+                          : item.healthy === false ? "异常 / 不可达"
                           : "未配置探针"}
                       </span>
                     </td>
                     <td>
-                      {item.endpoint && <code>{item.endpoint}</code>}
-                      {item.publicUrl && <span className="ops-deploy-sub"><a href={item.publicUrl} target="_blank" rel="noreferrer">{item.publicUrl} ↗</a></span>}
+                      <Endpoint value={item.endpoint}/>
+                      {item.publicUrl && <span className="ops-deploy-sub"><Endpoint value={item.publicUrl}/></span>}
                     </td>
                     <td>{item.summary}</td>
-                    <td>
+                    <td><div className="ops-deploy-actions">
+                      <ConsoleLink href={deploymentConsoleHref(item)} name={item.name}/>
                       {item.managedServiceId ? (
                         <a href={`#ops-service-${item.managedServiceId}`} onClick={e => {
                           e.preventDefault();
                           document.getElementById(`ops-service-${item.managedServiceId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
                         }}>定位台账 ↓</a>
                       ) : (
-                        <button type="button" onClick={() => onRegister({ name: item.name, host: item.machineName, endpoint: item.endpoint.startsWith("http") ? item.endpoint : "" })}>
+                        <button type="button" onClick={() => onRegister({
+                          name: item.name,
+                          host: item.machineName,
+                          endpoint: parseHttpUrl(item.endpoint) ? item.endpoint : "",
+                          consoleUrl: parseHttpUrl(item.consoleUrl)?.href,
+                        })}>
                           登记到台账
                         </button>
                       )}
-                    </td>
+                    </div></td>
                   </tr>
                 ))}
               </tbody>
@@ -283,7 +442,7 @@ function ServiceCard({
     if (action === "deployment") {
       const next = await request<ManagedService>(base + "/services/" + service.id + "/deployment", {
         method: "PATCH",
-        body: JSON.stringify({ host: fields.host ?? "", endpoint: fields.endpoint ?? "" }),
+        body: JSON.stringify({ host: fields.host, endpoint: fields.endpoint, consoleUrl: fields.consoleUrl }),
       });
       onChange(next);
       onReload();
@@ -322,6 +481,10 @@ function ServiceCard({
 
   const hostLabel = service.host || live?.machineName || "";
   const endpointLabel = service.endpoint || live?.endpoint || "";
+  const publicHref = parseHttpUrl(live?.publicUrl)?.href;
+  const consoleHref = getConsoleHref(service.consoleUrl) ?? (live?.hasConsole === false
+    ? getConsoleHref(live.consoleUrl)
+    : getConsoleHref(live?.consoleUrl, live?.publicUrl, endpointLabel));
 
   return <article className="ops-service" id={`ops-service-${service.id}`}>
     <header>
@@ -346,13 +509,14 @@ function ServiceCard({
     {(live || endpointLabel) && (
       <div className="ops-live-strip" data-tone={live?.healthy === false ? "warn" : "good"}>
         <span><strong>运行概况：</strong>{live?.summary || (endpointLabel ? "已配置端点" : "等待探针")}</span>
-        {endpointLabel && <span>端点：<code>{endpointLabel}</code></span>}
-        {live?.publicUrl && <a href={live.publicUrl} target="_blank" rel="noreferrer">Tailnet 入口 ↗</a>}
+        {endpointLabel && <span>端点：<Endpoint value={endpointLabel}/></span>}
+        {publicHref && <a href={publicHref} target="_blank" rel="noopener noreferrer">Tailnet 入口 ↗</a>}
       </div>
     )}
     {latest && <p>{latest.note} <small>依据 · {latest.source}</small></p>}
     {plan && <p>计划更新至 <strong>{plan.target}</strong> · {plan.note}</p>}
     {!action && <div className="ops-actions">
+      <ConsoleLink href={consoleHref} name={service.name}/>
       {live && live.healthy !== null && (
         <button type="button" disabled={syncingProbe} onClick={() => void syncLiveProbeToLog()}>
           {syncingProbe ? "写入中…" : "同步实时状态到巡检"}
@@ -360,7 +524,7 @@ function ServiceCard({
       )}
       <button type="button" onClick={() => setAction("observation")}>记录巡检</button>
       <button type="button" onClick={() => { setEditingPlan(plan); setAction(plan ? "result" : "plan"); }}>{plan ? "登记更新结果" : "计划更新"}</button>
-      <button type="button" onClick={() => setAction("deployment")}>部署机器/端点</button>
+      <button type="button" onClick={() => setAction("deployment")}>部署机器/端点/控制台</button>
       {service.scope && <a href={stageLink("operations", service.scope)}>查看运维阶段 ↗</a>}
       <a href={chatRoomLink({ project: service.scope || undefined, draft: `运维跟进「${service.name}」${service.version ? "（" + service.version + "）" : ""}：\n${latest ? "最近巡检：" + serviceHealthLabels[latest.health] + " · " + latest.note : live?.summary ? "实时状态：" + live.summary : "当前待巡检"}` })}>在群聊讨论 ↗</a>
     </div>}
@@ -376,6 +540,7 @@ function ServiceCard({
         <label>健康检查 / 访问端点（可选，支持本机或 Tailscale 100.x IP）
           <input name="endpoint" defaultValue={endpointLabel} placeholder="例如 http://127.0.0.1:8000 或 http://100.x.x.x:8188" maxLength={500}/>
         </label>
+        <ConsoleUrlField value={service.consoleUrl}/>
       </>}
       {action === "observation" && <>
         <label>运行状态<select name="health" required defaultValue=""><option disabled value="">选择状态</option>{Object.entries(serviceHealthLabels).map(([key,text]) => <option value={key} key={key}>{text}</option>)}</select></label>
@@ -412,7 +577,7 @@ export function OperationsDepartment({ nav }: { nav: ReactNode }) {
   const [selectedMachine, setSelectedMachine] = useState("");
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
-  const [draft, setDraft] = useState<{ name: string; host?: string; endpoint?: string } | null>(null);
+  const [draft, setDraft] = useState<RegistrationDraft | null>(null);
   const [watchdog, setWatchdog] = useState<{
     disk?: { freeGb: number; totalGb: number; freePct: number; healthy: boolean };
     sqlite?: { quickCheck: string; journalMode: string; healthy: boolean };
@@ -469,7 +634,7 @@ export function OperationsDepartment({ nav }: { nav: ReactNode }) {
   const update = (next: ManagedService) => setData(old => old && ({
     ...old, services: [...old.services.filter(s => s.id !== next.id), next].sort((a,b) => a.name.localeCompare(b.name, "zh-CN")),
   }));
-  const openDraft = (entry: { name: string; host?: string; endpoint?: string }) => {
+  const openDraft = (entry: RegistrationDraft) => {
     setDraft(entry);
     requestAnimationFrame(() => document.getElementById("ops-register-name")?.focus());
   };
@@ -559,6 +724,7 @@ export function OperationsDepartment({ nav }: { nav: ReactNode }) {
             <label>健康检查 / 访问端点（可选）
               <input name="endpoint" defaultValue={draft.endpoint ?? ""} placeholder="例如 http://127.0.0.1:8000 或 http://100.x.x.x:8188" maxLength={500}/>
             </label>
+            <ConsoleUrlField value={draft.consoleUrl}/>
           </Editor>}
           {services.length === 0 ? <p>当前范围还没有登记服务。</p> :
             <div className="ops-services">{services.map(service => (

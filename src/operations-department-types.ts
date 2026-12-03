@@ -35,6 +35,7 @@ export type ManagedService = {
   version: string;
   host?: string;
   endpoint?: string;
+  consoleUrl?: string;
   revision: number;
   observations: HealthObservation[];
   updates: ServiceUpdate[];
@@ -88,7 +89,19 @@ export type FleetMachine = {
   activeAgents: number;
   serveRoutes: FleetServeRoute[];
   telemetryAt: string | null;
+  sshAlias?: string | null;
 };
+
+export type DeployedServiceSource =
+  | "probe"
+  | "registry"
+  | "tmux"
+  | "tailscale_serve"
+  | "docker"
+  | "systemd"
+  | "process";
+
+export type DeployedServiceKind = "console" | "api" | "infra" | "worker";
 
 export type DeployedServiceEntry = {
   id: string;
@@ -101,7 +114,11 @@ export type DeployedServiceEntry = {
   machineOnline: boolean;
   endpoint: string;
   publicUrl: string | null;
-  source: "probe" | "registry" | "tmux" | "tailscale_serve";
+  consoleUrl?: string | null;
+  hasConsole?: boolean;
+  source: DeployedServiceSource;
+  kind?: DeployedServiceKind;
+  ports?: string[];
   healthy: boolean | null;
   latencyMs: number | null;
   summary: string;

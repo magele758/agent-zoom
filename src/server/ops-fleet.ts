@@ -13,6 +13,7 @@ import type {
   OperationsTopology,
   RichServiceProbe,
 } from "../operations-department-types.ts";
+import { probeRemoteHostServices, synthesizeRemoteDeployments, type RemoteHostSnapshot } from "./ops-remote-discovery.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -78,9 +79,45 @@ export function parseSshHostAliases(configText: string): Map<string, string> {
   return ipToAlias;
 }
 
-function readSshConfigAliases(sshConfigPath: string): Map<string, string> {
+function parseSshHostEntries(configText: string): Map<string, { alias: string; host: string }> {
+  const hosts = new Map<string, { alias: string; host: string }>();
+  let aliases: string[] = [];
+  for (const rawLine of configText.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    const directive = /^(Host|HostName|Match)(?:\s*=\s*|\s+)(.+)$/i.exec(line);
+    if (!directive) continue;
+    const [, keyword, value] = directive;
+    switch (keyword.toLowerCase()) {
+      case "host":
+        aliases = value.split(/\s+/).map(token => token.replace(/^"(.*)"$/, "$1")).filter(alias =>
+          /^[a-z0-9_][a-z0-9_.-]*$/i.test(alias) &&
+          !/^(?:jms|cqjump|cq21|github\.com|git\..*|.*-(?:remote|jump))$/i.test(alias),
+        );
+        break;
+      case "match":
+        aliases = [];
+        break;
+      case "hostname": {
+        const host = value.replace(/^"(.*)"$/, "$1");
+        if (!/^[a-z0-9_.:-]+$/i.test(host)) break;
+        for (const alias of aliases) {
+          const key = norm(alias);
+          if (key && !hosts.has(key)) hosts.set(key, { alias, host });
+        }
+        break;
+      }
+    }
+  }
+  return hosts;
+}
+
+export function parseSshHostsByAlias(configText: string): Map<string, string> {
+  return new Map([...parseSshHostEntries(configText)].map(([key, { host }]) => [key, host]));
+}
+
+function readSshHostEntries(sshConfigPath: string): ReturnType<typeof parseSshHostEntries> {
   try {
-    return parseSshHostAliases(readFileSync(sshConfigPath, "utf8"));
+    return parseSshHostEntries(readFileSync(sshConfigPath, "utf8"));
   } catch {
     return new Map();
   }
@@ -170,34 +207,65 @@ export function readHubMachines(hubDbPath: string): HubMachineTelemetry[] {
   }
 }
 
-export function isAllowedProbeUrl(raw: string): boolean {
+function httpUrl(raw?: string | null): URL | null {
+  if (!raw || !/^https?:\/\//i.test(raw.trim())) return null;
   try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    const host = parsed.hostname.toLowerCase();
-    if (host === "127.0.0.1" || host === "localhost" || host === "::1") return true;
-    // Allow Tailscale CGNAT 100.64.0.0/10 addresses only
-    const m = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-    if (m) {
-      const second = Number(m[1]);
-      return second >= 64 && second <= 127 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
-    }
-    return false;
+    const url = new URL(raw);
+    return url.username || url.password ? null : url;
   } catch {
-    return false;
+    return null;
   }
 }
 
-export async function probeEndpoint(origin: string): Promise<{ healthy: boolean; latencyMs: number | null }> {
+const knownConsoles = [
+  { port: 52328, name: "OPC OS Zoom", hint: /opc(?:os)?zoom|opcos/ },
+  { port: 52334, name: "@opc/gtm-agent", hint: /gtmagent/ },
+  { port: 53798, name: "Plannotator Inbox", hint: /plannotator/ },
+  { port: 8188, name: "ComfyUI", hint: /comfyui/ },
+];
+
+export function resolveConsoleUrl(opts: {
+  explicitConsoleUrl?: string | null; publicUrl?: string | null; endpoint?: string | null; name?: string;
+}): string | null {
+  const explicit = httpUrl(opts.explicitConsoleUrl);
+  if (explicit) return explicit.href;
+  const publicUrl = httpUrl(opts.publicUrl);
+  if (publicUrl?.protocol === "https:" && publicUrl.hostname.endsWith(".ts.net")) return publicUrl.href;
+  const endpoint = httpUrl(opts.endpoint);
+  if (!endpoint) return null;
+  if (knownConsoles.some(c => String(c.port) === endpoint.port || c.hint.test(norm(opts.name ?? ""))) &&
+      /^\/(?:api\/)?health\/?$/.test(endpoint.pathname)) return `${endpoint.origin}/`;
+  return endpoint.href;
+}
+
+function targetKey(raw: string): string {
+  const url = httpUrl(raw);
+  if (!url) return raw;
+  if (["localhost", "[::1]"].includes(url.hostname)) url.hostname = "127.0.0.1";
+  url.hash = "";
+  return url.href.replace(/\/$/, "");
+}
+
+export function isAllowedProbeUrl(raw: string): boolean {
+  const parsed = httpUrl(raw);
+  if (!parsed) return false;
+  const host = parsed.hostname;
+  if (host === "127.0.0.1" || host === "localhost" || host === "[::1]") return true;
+  const m = /^100\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
+  return Boolean(m && Number(m[1]) >= 64 && Number(m[1]) <= 127);
+}
+
+export async function probeEndpoint(origin: string, budgetMs?: number): Promise<{ healthy: boolean; latencyMs: number | null }> {
   if (!isAllowedProbeUrl(origin)) return { healthy: false, latencyMs: null };
   const started = Date.now();
+  const deadline = budgetMs === undefined ? undefined : AbortSignal.timeout(budgetMs);
   const base = origin.replace(/\/+$/, "");
   for (const suffix of ["/health", "/api/health", ""]) {
     try {
       const res = await fetch(base + suffix, {
         method: "GET",
         redirect: "manual",
-        signal: AbortSignal.timeout(1500),
+        signal: deadline ?? AbortSignal.timeout(1500),
       });
       if (res.status < 500 && res.status !== 404) {
         return { healthy: true, latencyMs: Math.max(1, Date.now() - started) };
@@ -206,7 +274,7 @@ export async function probeEndpoint(origin: string): Promise<{ healthy: boolean;
         return { healthy: true, latencyMs: Math.max(1, Date.now() - started) };
       }
     } catch {
-      // try next suffix
+      if (deadline?.aborted) break;
     }
   }
   return { healthy: false, latencyMs: null };
@@ -266,7 +334,49 @@ export type FleetReaderOptions = {
   tailscaleStatus?: TailscaleStatusRaw | null;
   tailscaleServe?: TailscaleServeRaw | null;
   probeFn?: (origin: string) => Promise<{ healthy: boolean; latencyMs: number | null }>;
+  remoteProbeFn?: (hostAlias: string, ip: string) => Promise<RemoteHostSnapshot>;
 };
+
+const remoteProbeTimeoutMs = 8_000;
+
+function findSshHost(
+  sshHosts: Map<string, { alias: string; host: string }>,
+  sshHostsByAddress: Map<string, { alias: string; host: string }>,
+  ...hints: Array<string | undefined | null>
+): { alias: string; host: string } | undefined {
+  for (const raw of hints) {
+    if (!raw) continue;
+    const byAddr = sshHostsByAddress.get(raw.toLowerCase());
+    if (byAddr) return byAddr;
+    const exact = sshHosts.get(norm(raw));
+    if (exact) return exact;
+  }
+  for (const raw of hints) {
+    if (!raw) continue;
+    const h = norm(raw);
+    if (h.length < 4) continue;
+    for (const [key, entry] of sshHosts) {
+      if (key.endsWith(h) || key.includes(h) || (key.length >= 4 && h.includes(key))) return entry;
+    }
+  }
+  return undefined;
+}
+
+async function readRemoteSnapshot(
+  alias: string, ip: string, probe: NonNullable<FleetReaderOptions["remoteProbeFn"]>,
+): Promise<RemoteHostSnapshot | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      new Promise<null>(resolve => { timer = setTimeout(resolve, remoteProbeTimeoutMs, null); }),
+      probe(alias, ip),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export async function buildOperationsTopology(
   managedServices: ManagedService[],
@@ -275,9 +385,14 @@ export async function buildOperationsTopology(
 ): Promise<OperationsTopology> {
   const checkedAt = new Date().toISOString();
   const home = homedir();
-  const sshAliases = options.disableHostProbes
-    ? new Map<string, string>()
-    : readSshConfigAliases(options.sshConfigPath ?? join(home, ".ssh", "config"));
+  const sshHosts = options.disableHostProbes
+    ? new Map<string, { alias: string; host: string }>()
+    : readSshHostEntries(options.sshConfigPath ?? join(home, ".ssh", "config"));
+  const sshHostsByAddress = new Map<string, { alias: string; host: string }>();
+  for (const entry of sshHosts.values()) {
+    const address = entry.host.toLowerCase();
+    if (!sshHostsByAddress.has(address)) sshHostsByAddress.set(address, entry);
+  }
   const hubMachines = options.disableHostProbes
     ? []
     : readHubMachines(options.hubDbPath ?? join(home, ".agent-hub", "hub.db"));
@@ -297,20 +412,37 @@ export async function buildOperationsTopology(
     }
   }
 
-  const probe = options.probeFn ?? probeEndpoint;
+  type Health = { healthy: boolean | null; latencyMs: number | null };
+  const unchecked: Health = { healthy: null, latencyMs: null };
+  const checks = new Map<string, Promise<Health>>();
+  const check = (origin: string): Promise<Health> => {
+    if (options.disableHostProbes || !isAllowedProbeUrl(origin)) return Promise.resolve(unchecked);
+    const key = targetKey(origin);
+    const cached = checks.get(key);
+    if (cached) return cached;
+    const pending = (async (): Promise<Health> => {
+      try {
+        return await (options.probeFn?.(origin) ?? probeEndpoint(origin, 900));
+      } catch {
+        return { healthy: false, latencyMs: null };
+      }
+    })();
+    checks.set(key, pending);
+    return pending;
+  };
   const rawServe = parseServeRoutes(tsServe ?? null);
   const probeByTarget = new Map<string, RichServiceProbe>();
   for (const p of probes) {
-    if (p.origin) probeByTarget.set(p.origin.replace(/\/+$/, ""), p);
+    if (p.origin) probeByTarget.set(targetKey(p.origin), p);
   }
 
   const serveRoutes: FleetServeRoute[] = await Promise.all(
     rawServe.map(async r => {
-      const existing = probeByTarget.get(r.target);
+      const existing = probeByTarget.get(targetKey(r.target));
       if (existing) {
         return { ...r, healthy: existing.healthy, latencyMs: existing.latencyMs };
       }
-      const checked = options.disableHostProbes ? { healthy: null, latencyMs: null } : await probe(r.target);
+      const checked = await check(r.target);
       return { ...r, healthy: checked.healthy, latencyMs: checked.latencyMs };
     }),
   );
@@ -320,16 +452,18 @@ export async function buildOperationsTopology(
   const tailscaleAvailable = Boolean(tsStatus?.Self);
 
   const toMachine = (raw: TailscalePeerRaw, isSelf: boolean): FleetMachine => {
-    const ip = (raw.TailscaleIPs ?? []).find(addr => addr.includes(".")) ?? raw.TailscaleIPs?.[0] ?? "";
+    const tsIp = (raw.TailscaleIPs ?? []).find(addr => addr.includes(".")) ?? raw.TailscaleIPs?.[0] ?? "";
     const dnsName = (raw.DNSName ?? "").replace(/\.$/, "");
     const dnsLabel = dnsName.split(".")[0] ?? "";
+    const ssh = findSshHost(sshHosts, sshHostsByAddress, tsIp, raw.HostName, dnsLabel);
+    const ip = tsIp || ssh?.host || "";
     const hostName = raw.HostName || dnsLabel || (isSelf ? osHostname() : ip || "unknown");
-    const alias = ip ? sshAliases.get(ip) : undefined;
+    const alias = ssh?.alias;
     const telemetry = matchTelemetry({ self: isSelf, alias, hostName, dnsLabel }, hubMachines);
     if (telemetry) usedTelemetryIds.add(telemetry.id);
 
-    const online = isSelf ? true : Boolean(raw.Online);
-    const hasDirect = Boolean(raw.CurAddr && raw.CurAddr.trim());
+    const online = isSelf || Boolean(raw.Online || telemetry?.online);
+    const hasDirect = Boolean(raw.CurAddr?.trim() || (!raw.Online && telemetry?.online));
     const connection: FleetMachine["connection"] = isSelf
       ? "local"
       : !online
@@ -364,6 +498,7 @@ export async function buildOperationsTopology(
       activeAgents: telemetry?.activeAgents ?? 0,
       serveRoutes: isSelf ? serveRoutes : [],
       telemetryAt: telemetry?.telemetryAt ?? null,
+      sshAlias: alias ?? null,
     };
   };
 
@@ -403,13 +538,16 @@ export async function buildOperationsTopology(
   // Append any remaining hub.db fleet machines not yet matched to Tailscale peers
   for (const extra of hubMachines) {
     if (usedTelemetryIds.has(extra.id)) continue;
+    const ssh = findSshHost(sshHosts, sshHostsByAddress, extra.id, extra.label);
+    const isWinWsl = /win|wsl/i.test(`${extra.label} ${ssh?.alias ?? ""}`);
     machines.push({
       id: extra.id.toLowerCase(),
       name: extra.label,
       hostName: extra.id,
       dnsName: "",
-      os: "linux",
-      ip: "",
+      os: isWinWsl ? "windows (WSL)" : "linux",
+      ip: ssh?.host ?? "",
+      sshAlias: ssh?.alias ?? null,
       self: false,
       online: extra.online,
       connection: extra.online ? "direct" : "offline",
@@ -426,6 +564,19 @@ export async function buildOperationsTopology(
       telemetryAt: extra.telemetryAt,
     });
   }
+
+  const remoteSnapshots = new Map<string, RemoteHostSnapshot>();
+  await Promise.all(machines.map(async m => {
+    if (m.self || !m.sshAlias || (!options.remoteProbeFn && (options.disableHostProbes || (!m.online && m.ncpu === null)))) return;
+    const probe = options.remoteProbeFn ?? ((alias: string, ip: string) => probeRemoteHostServices(alias, ip, { os: m.os }));
+    const snapshot = await readRemoteSnapshot(m.sshAlias, m.ip, probe);
+    if (!snapshot?.reachable) return;
+    m.online = true;
+    if (m.connection === "offline") m.connection = "direct";
+    if (snapshot.serveRoutes.length) m.serveRoutes = snapshot.serveRoutes;
+    m.tmuxSessions = [...new Set([...m.tmuxSessions, ...snapshot.tmuxSessions])];
+    remoteSnapshots.set(m.id, snapshot);
+  }));
 
   // Sort: Self first, then Online (direct before relay, higher telemetry richness first), then Offline by lastSeen desc
   machines.sort((a, b) => {
@@ -458,19 +609,27 @@ export async function buildOperationsTopology(
   };
 
   const deployments: DeployedServiceEntry[] = [];
+  const serveByTarget = new Map(serveRoutes.map(r => [targetKey(r.target), r]));
+  const addDeployment = (entry: DeployedServiceEntry, explicitConsoleUrl?: string) => {
+    const consoleUrl = resolveConsoleUrl({ ...entry, explicitConsoleUrl });
+    deployments.push({ ...entry, consoleUrl, hasConsole: consoleUrl !== null });
+  };
   const matchedManagedIds = new Set<string>();
   const seenTargets = new Set<string>();
 
   // 1. OPC OS main console on local machine
   if (options.selfPort) {
     const selfOrigin = `http://127.0.0.1:${options.selfPort}`;
-    seenTargets.add(selfOrigin);
-    const selfRoute = serveRoutes.find(r => r.target === selfOrigin);
-    deployments.push({
+    seenTargets.add(targetKey(selfOrigin));
+    const selfRoute = serveByTarget.get(targetKey(selfOrigin));
+    const managed = managedServices.find(s => s.endpoint && targetKey(s.endpoint) === targetKey(selfOrigin) &&
+      findMachine(s.host, s.endpoint).self);
+    if (managed) matchedManagedIds.add(managed.id);
+    addDeployment({
       id: "opc-os-self",
-      name: "OPC OS Zoom（总控台）",
-      scope: "公司共用",
-      version: "0.1.0",
+      name: managed?.name ?? "OPC OS Zoom（总控台）",
+      scope: managed?.scope || "公司共用",
+      version: managed?.version ?? "0.1.0",
       machineId: localMachine.id,
       machineName: localMachine.name,
       machineIp: localMachine.ip,
@@ -481,19 +640,25 @@ export async function buildOperationsTopology(
       healthy: true,
       latencyMs: 1,
       summary: "当前运行中的 OPC OS 主控服务",
-      managedServiceId: null,
-    });
+      managedServiceId: managed?.id ?? null,
+    }, managed?.consoleUrl);
   }
 
   // 2. Live companion service probes (Commerce, GTM, Ops, Data Analysis, Agent Home, Agent Hub)
   for (const p of probes) {
-    const managed = matchManagedService(p, managedServices);
+    if (p.origin && seenTargets.has(targetKey(p.origin))) continue;
+    const probeMachine = findMachine(undefined, p.origin);
+    const candidates = managedServices.filter(s => !matchedManagedIds.has(s.id) &&
+      findMachine(s.host, s.endpoint || p.origin).id === probeMachine.id &&
+      (!s.endpoint || !p.origin || targetKey(s.endpoint) === targetKey(p.origin)));
+    const exact = p.origin && candidates.find(s => s.endpoint && targetKey(s.endpoint) === targetKey(p.origin!));
+    const managed = exact || matchManagedService(p, candidates);
     if (managed) matchedManagedIds.add(managed.id);
     const origin = (managed?.endpoint || p.origin || "").replace(/\/+$/, "");
-    if (origin) seenTargets.add(origin);
+    if (origin) seenTargets.add(targetKey(origin));
     const hostMachine = findMachine(managed?.host, origin);
-    const serve = serveRoutes.find(r => r.target === origin);
-    deployments.push({
+    const serve = serveByTarget.get(targetKey(origin));
+    addDeployment({
       id: `probe:${p.id}`,
       name: managed?.name ?? p.name.split(/[（(]/)[0],
       scope: managed?.scope || (p.repo ? p.repo : "公司共用"),
@@ -509,23 +674,51 @@ export async function buildOperationsTopology(
       latencyMs: p.latencyMs,
       summary: p.summary || (p.healthy ? "端点健康" : "当前不可达"),
       managedServiceId: managed?.id ?? null,
-    });
+    }, managed?.consoleUrl);
   }
 
   // 3. Remaining manually registered services in 服务台账 (with optional live HTTP probe if endpoint is set)
-  for (const svc of managedServices) {
-    if (matchedManagedIds.has(svc.id)) continue;
-    const hostMachine = findMachine(svc.host, svc.endpoint);
-    let healthy: boolean | null = null;
-    let latencyMs: number | null = null;
-    if (svc.endpoint && !options.disableHostProbes && isAllowedProbeUrl(svc.endpoint)) {
-      const checked = await probe(svc.endpoint);
-      healthy = checked.healthy;
-      latencyMs = checked.latencyMs;
-    } else if (svc.observations[0]) {
-      healthy = svc.observations[0].health === "healthy";
+  const bound = managedServices.map(svc => ({ svc, machine: findMachine(svc.host, svc.endpoint) }));
+  const discovered = new Map<string, { machine: FleetMachine; name: string; endpoint: string; serviceId?: string }>();
+  if (!options.disableHostProbes) {
+    for (const machine of machines) {
+      if (!machine.online || (!machine.self && !machine.ip)) continue;
+      const identity = norm(`${machine.name} ${machine.hostName} ${machine.dnsName}`);
+      const registrations = bound.filter(item => item.machine.id === machine.id);
+      for (const console of knownConsoles) {
+        const registered = registrations.find(({ svc }) => console.hint.test(norm(`${svc.name} ${svc.scope}`)));
+        const localCompanion = machine.self && console.port === 53798;
+        const remoteGtmAgent = !machine.self && console.port === 52334 &&
+          (/ubuntu1/.test(identity) || machine.ip === "100.108.223.41");
+        const hasHint = console.hint.test(identity) || machine.tmuxSessions.some(s => console.hint.test(norm(s))) ||
+          (console.port === 8188 && /gpu|4090/.test(identity));
+        if (!localCompanion && !remoteGtmAgent && !hasHint && !registered) continue;
+        if (registered && (registered.svc.endpoint || matchedManagedIds.has(registered.svc.id))) continue;
+        const host = machine.self ? "127.0.0.1" : machine.ip.includes(":") ? `[${machine.ip}]` : machine.ip;
+        const endpoint = `http://${host}:${console.port}`;
+        const key = targetKey(endpoint);
+        if (!isAllowedProbeUrl(endpoint) || (!machine.self && /^http:\/\/127\.0\.0\.1:/.test(key))) continue;
+        if (seenTargets.has(key) || serveByTarget.has(key) || registrations.some(({ svc }) => svc.endpoint && targetKey(svc.endpoint) === key)) continue;
+        discovered.set(key, { machine, name: console.name, endpoint, serviceId: registered?.svc.id });
+      }
     }
-    deployments.push({
+  }
+  const inferred = new Map([...discovered.values()].filter(d => d.serviceId).map(d => [d.serviceId, d.endpoint]));
+  const [registryEntries, discoveredEntries] = await Promise.all([
+    Promise.all(bound.filter(({ svc }) => !matchedManagedIds.has(svc.id)).map(async ({ svc, machine: hostMachine }) => {
+      const endpoint = svc.endpoint || inferred.get(svc.id) || "";
+      const key = targetKey(endpoint);
+      if (endpoint) seenTargets.add(key);
+      const serve = hostMachine.self ? serveByTarget.get(key) : undefined;
+      const checked = hostMachine.online && endpoint ? probeByTarget.get(key) ?? await check(endpoint) : unchecked;
+      const observed = svc.observations[0];
+      const healthy = checked.healthy ?? (observed ? observed.health === "healthy" : null);
+      return { svc, hostMachine, endpoint, serve, healthy, latencyMs: checked.latencyMs };
+    })),
+    Promise.all([...discovered.values()].filter(d => !d.serviceId).map(async d => ({ ...d, ...(await check(d.endpoint)) }))),
+  ]);
+  for (const { svc, hostMachine, endpoint, serve, healthy, latencyMs } of registryEntries) {
+    addDeployment({
       id: `registry:${svc.id}`,
       name: svc.name,
       scope: svc.scope || "公司共用",
@@ -534,22 +727,33 @@ export async function buildOperationsTopology(
       machineName: hostMachine.name,
       machineIp: hostMachine.ip,
       machineOnline: hostMachine.online,
-      endpoint: svc.endpoint ?? "",
-      publicUrl: null,
+      endpoint,
+      publicUrl: serve?.publicUrl ?? null,
       source: "registry",
       healthy,
       latencyMs,
-      summary: svc.observations[0]?.note || (svc.endpoint ? (healthy ? "自定义端点健康" : "自定义端点不可达") : "台账登记服务"),
+      summary: svc.observations[0]?.note || (healthy === null ? "台账登记服务" : healthy ? "自定义端点健康" : "自定义端点不可达"),
       managedServiceId: svc.id,
+    }, svc.consoleUrl);
+  }
+  for (const { machine, name, endpoint, healthy, latencyMs } of discoveredEntries) {
+    const key = targetKey(endpoint);
+    if (healthy !== true || seenTargets.has(key)) continue;
+    seenTargets.add(key);
+    addDeployment({
+      id: `discovered:${machine.id}:${new URL(endpoint).port}`,
+      name, scope: "公司共用", version: "", machineId: machine.id, machineName: machine.name,
+      machineIp: machine.ip, machineOnline: true, endpoint, publicUrl: null, source: "probe",
+      healthy, latencyMs, summary: "已发现控制台", managedServiceId: null,
     });
   }
 
   // 4. Extra Tailscale Serve proxies not already covered by known companion services
   for (const route of serveRoutes) {
-    if (seenTargets.has(route.target)) continue;
-    seenTargets.add(route.target);
+    if (seenTargets.has(targetKey(route.target))) continue;
+    seenTargets.add(targetKey(route.target));
     const portMatch = /:(\d+)$/.exec(route.target);
-    deployments.push({
+    addDeployment({
       id: `serve:${route.httpsPort}`,
       name: `Tailscale Serve :${route.httpsPort}${portMatch ? ` (→ :${portMatch[1]})` : ""}`,
       scope: "Tailnet 暴露服务",
@@ -563,15 +767,24 @@ export async function buildOperationsTopology(
       source: "tailscale_serve",
       healthy: route.healthy,
       latencyMs: route.latencyMs,
-      summary: route.healthy ? "Tailscale HTTPS 代理在线" : "后端端口当前未响应",
+      summary: route.healthy === null ? "后端端口未探测" : route.healthy ? "Tailscale HTTPS 代理在线" : "后端端口当前未响应",
       managedServiceId: null,
     });
   }
 
+  // 4b. Remote Linux host service discovery (Docker + Systemd + Listening processes + Tailscale Serve + tmux)
+  for (const m of machines) {
+    const snapshot = remoteSnapshots.get(m.id);
+    if (!snapshot) continue;
+    const remoteEntries = synthesizeRemoteDeployments(m, snapshot, seenTargets);
+    deployments.push(...remoteEntries);
+  }
+
   // 5. Remote / local long-running tmux services reported by Agent Hub machine telemetry
   for (const m of machines) {
+    if (remoteSnapshots.has(m.id)) continue;
     for (const sess of m.tmuxSessions) {
-      deployments.push({
+      addDeployment({
         id: `tmux:${m.id}:${sess}`,
         name: sess,
         scope: "远端常驻 tmux 服务",
@@ -583,7 +796,7 @@ export async function buildOperationsTopology(
         endpoint: m.ip ? `ssh ${m.name} · tmux:${sess}` : `tmux:${sess}`,
         publicUrl: null,
         source: "tmux",
-        healthy: m.online ? true : false,
+        healthy: null,
         latencyMs: null,
         summary: m.gpus.length
           ? `${m.gpus[0].name} 常驻会话`
@@ -593,5 +806,24 @@ export async function buildOperationsTopology(
     }
   }
 
-  return { checkedAt, tailscaleAvailable, machines, deployments };
+  const machineOrder = new Map(machines.map((m, idx) => [m.id, { self: m.self, online: m.online, idx }]));
+  const deploymentTier = (entry: DeployedServiceEntry): number => {
+    if (entry.healthy === false) return 0;
+    if (entry.hasConsole === true && entry.kind !== "api" && entry.kind !== "infra" && entry.kind !== "worker") return 1;
+    if (entry.hasConsole === true && entry.kind === "api") return 2;
+    if (entry.kind === "infra") return 4;
+    return 3;
+  };
+  const indexed = deployments.map((entry, idx) => ({ entry, idx }));
+  indexed.sort((a, b) => {
+    const tierDiff = deploymentTier(a.entry) - deploymentTier(b.entry);
+    if (tierDiff !== 0) return tierDiff;
+    const ma = machineOrder.get(a.entry.machineId);
+    const mb = machineOrder.get(b.entry.machineId);
+    if (Boolean(ma?.self) !== Boolean(mb?.self)) return ma?.self ? -1 : 1;
+    if (Boolean(ma?.online) !== Boolean(mb?.online)) return ma?.online ? -1 : 1;
+    return a.idx - b.idx;
+  });
+
+  return { checkedAt, tailscaleAvailable, machines, deployments: indexed.map(item => item.entry) };
 }

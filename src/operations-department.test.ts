@@ -7,6 +7,7 @@ import { ProjectStore } from "./server/projects.ts";
 import { CompanyStore } from "./server/company.ts";
 import { ApiError } from "./server/logic.ts";
 import { OperationsDepartmentStore, registerOperationsDepartmentRoutes } from "./server/operations-department.ts";
+import { buildOperationsTopology } from "./server/ops-fleet.ts";
 
 test("运维记录按项目归属，区分健康、更新计划、回退与已验证版本", t => {
   const db = openDatabase(":memory:"); t.after(() => db.close());
@@ -150,4 +151,40 @@ test("运维拓扑聚合 Tailscale 机器状态、SSH 别名、远端 tmux 与�
   })).json();
   assert.equal(patched.host, "gpu-node");
   assert.equal(patched.endpoint, "http://100.64.0.20:8188");
+});
+
+test("Ops Fleet 探测 Ubuntu1 上的 @opc/gtm-agent，本机只保留 Plannotator", async () => {
+  const probed: string[] = [];
+  const topo = await buildOperationsTopology([], [], {
+    sshConfigPath: "/tmp/opc-gtm-ubuntu1-missing-ssh-config",
+    hubDbPath: "/tmp/opc-gtm-ubuntu1-missing-hub.db",
+    selfPort: 52328,
+    tailscaleStatus: {
+      Self: { HostName: "dev-mac", DNSName: "dev-mac.tail.ts.net.", OS: "macOS", TailscaleIPs: ["100.64.0.10"], Online: true },
+      Peer: {
+        u1: { HostName: "ubuntu1", DNSName: "ubuntu1.tail.ts.net.", OS: "linux", TailscaleIPs: ["100.108.223.41"], Online: true, CurAddr: "1.2.3.4:41641" },
+        decoy: { HostName: "linux-box", DNSName: "linux-box.tail.ts.net.", OS: "linux", TailscaleIPs: ["100.64.0.21"], Online: true, CurAddr: "1.2.3.5:41641" },
+      },
+    },
+    tailscaleServe: { Web: {} },
+    probeFn: async (origin) => {
+      probed.push(origin);
+      return { healthy: true, latencyMs: 4 };
+    },
+  });
+
+  assert.ok(probed.includes("http://100.108.223.41:52334"));
+  assert.ok(probed.includes("http://127.0.0.1:53798"));
+  assert.equal(probed.includes("http://127.0.0.1:52334"), false);
+  assert.equal(probed.includes("http://100.64.0.21:52334"), false);
+
+  const gtm = topo.deployments.find((item) => item.name === "@opc/gtm-agent");
+  assert.ok(gtm);
+  assert.equal(gtm.endpoint, "http://100.108.223.41:52334");
+  assert.equal(gtm.machineIp, "100.108.223.41");
+
+  const plannotator = topo.deployments.find((item) => item.name === "Plannotator Inbox");
+  assert.ok(plannotator);
+  assert.equal(plannotator.endpoint, "http://127.0.0.1:53798");
+  assert.equal(plannotator.machineIp, "100.64.0.10");
 });

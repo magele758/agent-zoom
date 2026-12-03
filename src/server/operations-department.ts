@@ -14,10 +14,12 @@ const register = z.strictObject({
   version: z.string().trim().max(160).default(""),
   host: z.string().trim().max(160).optional().default(""),
   endpoint: z.string().trim().max(500).optional().default(""),
+  consoleUrl: z.string().trim().max(500).optional().default(""),
 });
 const deploymentPatch = z.strictObject({
   host: z.string().trim().max(160).default(""),
   endpoint: z.string().trim().max(500).default(""),
+  consoleUrl: z.string().trim().max(500).optional().default(""),
 });
 const event = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("observation"), health: z.enum(["healthy", "degraded", "outage"]), source: z.string().trim().min(1).max(1000), note }),
@@ -35,7 +37,7 @@ function read<T>(schema: z.ZodType<T>, input: unknown) {
 
 const conflict = (message: string) => new ApiError(409, "operations_conflict", message);
 
-type ServiceRow = { id: string; name: string; scope: string; version: string; host?: string; endpoint?: string };
+type ServiceRow = { id: string; name: string; scope: string; version: string; host?: string; endpoint?: string; console_url: string };
 type EventRow = { service: string; id: string; sequence: number; payload: string; at: string };
 
 function serviceView(row: ServiceRow): ManagedService {
@@ -46,6 +48,7 @@ function serviceView(row: ServiceRow): ManagedService {
     version: row.version,
     ...(row.host ? { host: row.host } : {}),
     ...(row.endpoint ? { endpoint: row.endpoint } : {}),
+    ...(row.console_url ? { consoleUrl: row.console_url } : {}),
     revision: 0,
     observations: [],
     updates: [],
@@ -76,7 +79,8 @@ export class OperationsDepartmentStore {
   constructor(private db: DatabaseSync) {
     db.exec(`CREATE TABLE IF NOT EXISTS opc_ops_services(
       id TEXT PRIMARY KEY, name TEXT NOT NULL, scope TEXT NOT NULL, version TEXT NOT NULL,
-      host TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', UNIQUE(scope,name)
+      host TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '',
+      console_url TEXT NOT NULL DEFAULT '', UNIQUE(scope,name)
     );
     CREATE TABLE IF NOT EXISTS opc_ops_events(
       service TEXT NOT NULL REFERENCES opc_ops_services(id), id TEXT NOT NULL, sequence INTEGER NOT NULL,
@@ -85,6 +89,7 @@ export class OperationsDepartmentStore {
     const cols = new Set(db.prepare("PRAGMA table_info(opc_ops_services)").all().map(c => String(c.name)));
     if (!cols.has("host")) db.exec("ALTER TABLE opc_ops_services ADD COLUMN host TEXT NOT NULL DEFAULT ''");
     if (!cols.has("endpoint")) db.exec("ALTER TABLE opc_ops_services ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''");
+    if (!cols.has("console_url")) db.exec("ALTER TABLE opc_ops_services ADD COLUMN console_url TEXT NOT NULL DEFAULT ''");
   }
 
   private scopes(): string[] {
@@ -115,11 +120,11 @@ export class OperationsDepartmentStore {
   create(input: unknown) {
     const data = read(register, input);
     if (data.scope && !this.scopes().includes(data.scope)) throw new ApiError(400, "operations_scope", "请从目录选择所属产品或项目。");
-    this.db.prepare("INSERT INTO opc_ops_services(id,name,scope,version,host,endpoint) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING")
-      .run(data.id, data.name, data.scope, data.version, data.host, data.endpoint);
+    this.db.prepare("INSERT INTO opc_ops_services(id,name,scope,version,host,endpoint,console_url) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
+      .run(data.id, data.name, data.scope, data.version, data.host, data.endpoint, data.consoleUrl);
     const saved = this.db.prepare("SELECT * FROM opc_ops_services WHERE id=?").get(data.id) as ServiceRow | undefined;
     if (!saved || saved.name !== data.name || saved.scope !== data.scope || saved.version !== data.version ||
-        (saved.host ?? "") !== data.host || (saved.endpoint ?? "") !== data.endpoint) {
+        (saved.host ?? "") !== data.host || (saved.endpoint ?? "") !== data.endpoint || saved.console_url !== data.consoleUrl) {
       throw conflict("该范围内的服务或这条登记记录已存在，请核对后重试。");
     }
     return this.service(data.id);
@@ -127,7 +132,10 @@ export class OperationsDepartmentStore {
 
   updateDeployment(id: string, input: unknown) {
     const data = read(deploymentPatch, input);
-    const updated = this.db.prepare("UPDATE opc_ops_services SET host=?, endpoint=? WHERE id=?").run(data.host, data.endpoint, id);
+    // Older clients omit consoleUrl; an explicit blank clears it.
+    const consoleUrl = Object.hasOwn(input as object, "consoleUrl") ? data.consoleUrl : null;
+    const updated = this.db.prepare("UPDATE opc_ops_services SET host=?, endpoint=?, console_url=COALESCE(?,console_url) WHERE id=?")
+      .run(data.host, data.endpoint, consoleUrl, id);
     if (!updated.changes) throw new ApiError(404, "operations_service_missing", "找不到这项服务。");
     return this.service(id);
   }
@@ -174,12 +182,13 @@ export function registerOperationsDepartmentRoutes(
     const services = (await readHealth()).map(({ id, name, healthy, latencyMs }) => ({ id, name, healthy, latencyMs }));
     return c.json({ checkedAt: new Date().toISOString(), services });
   });
+  const disableHostProbes = fleetOptions.disableHostProbes ?? preview;
   app.get(path + "/topology", async c => {
-    const probes = await readHealth();
+    const probes = disableHostProbes ? [] : await readHealth();
     const topology = await buildOperationsTopology(store.index().services, probes, {
       selfPort: Number(process.env.PORT ?? 0) || undefined,
-      disableHostProbes: preview,
       ...fleetOptions,
+      disableHostProbes,
     });
     return c.json(topology);
   });
