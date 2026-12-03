@@ -30,6 +30,15 @@ const CLUSTER_RE = /^[a-zA-Z0-9\u4e00-\u9fff][a-zA-Z0-9\u4e00-\u9fff._:/ -]{1,11
 const COMMIT_SHA_RE = /^[a-f0-9]{7,40}$/i;
 const ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
+export function nextMonotonicTimestamp(prevUpdatedAt, candidateNow) {
+  const prevMs = Date.parse(prevUpdatedAt);
+  const nowMs = Date.parse(candidateNow);
+  if (Number.isFinite(prevMs) && (!Number.isFinite(nowMs) || nowMs <= prevMs)) {
+    return new Date(prevMs + 1).toISOString();
+  }
+  return candidateNow;
+}
+
 export function isValidIsoTimestamp(raw) {
   const m = ISO_8601_RE.exec(raw);
   if (!m) return false;
@@ -514,12 +523,29 @@ function hasSupersedesLink(closure, a, b) {
   return Boolean(closure.get(a)?.has(b) || closure.get(b)?.has(a));
 }
 
+const VALIDATION_SEVERITY_RANK = { pass: 0, degraded: 1, fail: 2 };
+
+function compareValidationTie(a, b) {
+  const rankDiff = (VALIDATION_SEVERITY_RANK[a.status] ?? 0) - (VALIDATION_SEVERITY_RANK[b.status] ?? 0);
+  if (rankDiff !== 0) return rankDiff;
+  const ka = JSON.stringify([a.status, a.model, a.observedOutcome, a.verifyCommand ?? null]);
+  const kb = JSON.stringify([b.status, b.model, b.observedOutcome, b.verifyCommand ?? null]);
+  return ka < kb ? -1 : ka > kb ? 1 : 0;
+}
+
 export function latestValidationByModel(entry) {
   const latest = new Map();
   for (const rec of entry.modelValidations) {
     const key = normalizeModelKey(rec.model);
     const prev = latest.get(key);
-    if (!prev || compareTimestamps(rec.verifiedAt, prev.verifiedAt) >= 0) latest.set(key, rec);
+    if (!prev) {
+      latest.set(key, rec);
+      continue;
+    }
+    const cmp = compareTimestamps(rec.verifiedAt, prev.verifiedAt);
+    if (cmp > 0 || (cmp === 0 && compareValidationTie(rec, prev) > 0)) {
+      latest.set(key, rec);
+    }
   }
   return latest;
 }
@@ -863,7 +889,7 @@ function substantiveFingerprint(entry) {
     .map(({ verifiedAt: _mv, ...v }) => JSON.stringify(v))
     .sort();
   const latestPerModel = [...latestValidationByModel(entry).entries()]
-    .sort(([ka], [kb]) => ka.localeCompare(kb))
+    .sort(([ka], [kb]) => (ka < kb ? -1 : ka > kb ? 1 : 0))
     .map(([k, v]) => [k, v.status, v.observedOutcome, v.verifyCommand]);
   return JSON.stringify({
     ...rest,
@@ -1032,7 +1058,7 @@ export function runCli(argv, io = {}) {
           throw new Error(`条目 ${entry.id} 的 supersedes 关系形成环路`);
         }
 
-        const now = entry.updatedAt;
+        const wallNow = new Date().toISOString();
         const keepActive = Boolean(values["keep-superseded-active"] || rawInput.keepSupersededActive);
         const isLiveEntry = entry.status === "active" || entry.status === "needs_revalidation";
         const updated = entries.map((item) => {
@@ -1042,7 +1068,7 @@ export function runCli(argv, io = {}) {
             entry.supersedes.includes(item.id) &&
             (item.status === "active" || item.status === "needs_revalidation")
           ) {
-            return { ...item, status: "superseded", updatedAt: now };
+            return { ...item, status: "superseded", updatedAt: nextMonotonicTimestamp(item.updatedAt, wallNow) };
           }
           return item;
         });
@@ -1106,7 +1132,7 @@ export function runCli(argv, io = {}) {
             verifiedAt: now,
           },
           status: nextStatus,
-          updatedAt: now,
+          updatedAt: nextMonotonicTimestamp(current.updatedAt, now),
         };
         entries[idx] = updatedEntry;
         saveLedgerFile(ledgerFile, entries);
@@ -1160,7 +1186,12 @@ export function runCli(argv, io = {}) {
         }
         const latestMap = latestValidationByModel({ modelValidations: nextValidations });
         const nextStatus = [...latestMap.values()].some((v) => v.status !== "pass") ? "needs_revalidation" : "active";
-        const updatedEntry = { ...current, modelValidations: nextValidations, status: nextStatus, updatedAt: now };
+        const updatedEntry = {
+          ...current,
+          modelValidations: nextValidations,
+          status: nextStatus,
+          updatedAt: nextMonotonicTimestamp(current.updatedAt, now),
+        };
         entries[idx] = updatedEntry;
         saveLedgerFile(ledgerFile, entries);
         return { next: updatedEntry, record: validationRecord };
@@ -1235,7 +1266,9 @@ export function runCli(argv, io = {}) {
         }
         return true;
       });
-      const ordered = [...filtered].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+      const ordered = [...filtered].sort(
+        (a, b) => compareTimestamps(b.createdAt, a.createdAt) || (b.id < a.id ? -1 : b.id > a.id ? 1 : 0),
+      );
       const conflicts = analyzeConflicts(all, { targetModel: values["target-model"], path: filterPath ?? undefined });
       const payload = { entries: ordered, total: ordered.length, conflicts, filePath: ledgerFile };
       const human =

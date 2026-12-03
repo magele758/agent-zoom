@@ -35,6 +35,7 @@ import {
   isValidIsoTimestamp,
   latestValidationByModel,
   loadLedgerFile as loadLedgerFileRaw,
+  nextMonotonicTimestamp,
   normalizeHarnessPath as normalizeHarnessPathRaw,
   parseLedgerJsonl as parseLedgerJsonlRaw,
   pathsOverlap as pathsOverlapRaw,
@@ -450,7 +451,8 @@ export class EvolutionLedgerStore {
           "UPDATE opc_evolution_ledger SET status='superseded', updated_at=? WHERE id=? AND status IN ('active','needs_revalidation')",
         );
         for (const depId of entry.supersedes) {
-          updateStmt.run(now, depId);
+          const dep = this.findRaw(depId);
+          updateStmt.run(dep ? nextMonotonicTimestamp(dep.updatedAt, now) : now, depId);
         }
       }
 
@@ -485,18 +487,19 @@ export class EvolutionLedgerStore {
         commitSha: data.commitSha !== undefined ? data.commitSha : current.evalContext.commitSha ?? null,
         verifiedAt: data.verifiedAt ?? now,
       };
+      const nextUpdatedAt = nextMonotonicTimestamp(current.updatedAt, now);
       this.db
         .prepare(
           "UPDATE opc_evolution_ledger SET observed_outcome=?, eval_context_json=?, status=?, updated_at=? WHERE id=?",
         )
-        .run(data.observedOutcome, JSON.stringify(nextEvalContext), nextStatus, now, id);
+        .run(data.observedOutcome, JSON.stringify(nextEvalContext), nextStatus, nextUpdatedAt, id);
 
       return {
         ...current,
         observedOutcome: data.observedOutcome,
         evalContext: nextEvalContext,
         status: nextStatus,
-        updatedAt: now,
+        updatedAt: nextUpdatedAt,
       };
     });
   }
@@ -540,15 +543,16 @@ export class EvolutionLedgerStore {
       const latestMap = latestValidationByModel({ modelValidations: nextValidations });
       const hasRemainingFailure = [...latestMap.values()].some((v) => v.status !== "pass");
       const nextStatus: EvolutionEntryStatus = hasRemainingFailure ? "needs_revalidation" : "active";
+      const nextUpdatedAt = nextMonotonicTimestamp(current.updatedAt, now);
       this.db
         .prepare("UPDATE opc_evolution_ledger SET model_validations_json=?, status=?, updated_at=? WHERE id=?")
-        .run(JSON.stringify(nextValidations), nextStatus, now, id);
+        .run(JSON.stringify(nextValidations), nextStatus, nextUpdatedAt, id);
 
       return {
         ...current,
         modelValidations: nextValidations,
         status: nextStatus,
-        updatedAt: now,
+        updatedAt: nextUpdatedAt,
       };
     });
   }
@@ -775,7 +779,7 @@ export class EvolutionLedgerStore {
           totalInStore = all.length;
           if (direction === "export" || direction === "both") {
             const ordered = [...all].sort(
-              (a, b) => compareTimestamps(a.createdAt, b.createdAt) || a.id.localeCompare(b.id),
+              (a, b) => compareTimestamps(a.createdAt, b.createdAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
             );
             stagedTmpPath = writeTempLedgerFile(this.ledgerFilePath, ordered);
             // Recheck destination hash immediately before rename to narrow un-locked external editor race.

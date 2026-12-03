@@ -342,20 +342,21 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   assert.equal(deletionAndTimestampOnly.code, 2);
   assert.deepEqual(JSON.parse(deletionAndTimestampOnly.stdout).uncoveredPaths, [utf8Path]);
 
-  // Reordering modelValidations (non-substantive change) must ALSO be rejected by --staged --strict
+  // Reordering modelValidations (including Unicode-equivalent model names like NFD vs NFC and equal-timestamp ties)
+  // must ALSO be rejected as non-substantive by --staged --strict
   execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
   const val1 = invoke(
-    ["validate", "evl_utf8_1", "--model", "model-a", "--status", "pass", "--observed", "ok-a"],
+    ["validate", "evl_utf8_1", "--model", "model-a\u0301", "--status", "pass", "--observed", "ok-nfd"],
     dir,
   );
   assert.equal(val1.code, 0, val1.stderr);
   const val2 = invoke(
-    ["validate", "evl_utf8_1", "--model", "model-b", "--status", "pass", "--observed", "ok-b"],
+    ["validate", "evl_utf8_1", "--model", "model-\u00e1", "--status", "pass", "--observed", "ok-nfc"],
     dir,
   );
   assert.equal(val2.code, 0, val2.stderr);
   execFileSync("git", ["add", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
-  execFileSync("git", ["commit", "-q", "-m", "record two model validations"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "record two Unicode-equivalent model validations"], { cwd: dir });
   execFileSync("git", ["rm", "-q", utf8Path], { cwd: dir });
   const valLines = execFileSync("git", ["show", "HEAD:docs/harness/evolution-ledger.jsonl"], { cwd: dir, encoding: "utf8" })
     .trim()
@@ -367,6 +368,46 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   const validationReorderOnly = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
   assert.equal(validationReorderOnly.code, 2);
   assert.deepEqual(JSON.parse(validationReorderOnly.stdout).uncoveredPaths, [utf8Path]);
+
+  // CLI supersession via backdated --json-input must monotonically bump superseded entry's updatedAt
+  execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
+  const futureOld = JSON.parse(
+    execFileSync("git", ["show", "HEAD:docs/harness/evolution-ledger.jsonl"], { cwd: dir, encoding: "utf8" })
+      .trim()
+      .split("\n")
+      .find((line) => JSON.parse(line).id === "evl_runner_2"),
+  );
+  const backdatedPayload = join(dir, "backdated-supersede.json");
+  writeFileSync(
+    backdatedPayload,
+    JSON.stringify({
+      id: "evl_runner_backdated",
+      targetKind: "harness_script",
+      targetPaths: ["scripts/runner.mjs"],
+      problemCluster: "runner-backdated",
+      problemDescription: "验证回填历史时间 supersession 时被替代条目时间戳单调递增",
+      rationale: "防止同步时因旧时间戳覆盖而撤销 supersession",
+      predictedOutcome: "被替代条目 updatedAt 严格大于旧值",
+      observedOutcome: "已校验",
+      failureCase: { title: "backdated supersede", failureTrace: "updatedAt regressed" },
+      evalContext: { model: "gemini-4-neon" },
+      supersedes: ["evl_runner_2"],
+      createdAt: "2020-01-01T00:00:00.000Z",
+      updatedAt: "2020-01-01T00:00:00.000Z",
+    }),
+    "utf8",
+  );
+  const backdatedRec = invoke(["record", "--json-input", backdatedPayload, "--json"], dir);
+  assert.equal(backdatedRec.code, 0, backdatedRec.stderr);
+  const supersededShow = invoke(["show", "evl_runner_2", "--json"], dir);
+  assert.equal(supersededShow.code, 0, supersededShow.stderr);
+  const supersededAfter = JSON.parse(supersededShow.stdout).entry;
+  assert.equal(supersededAfter.status, "superseded");
+  assert.ok(
+    Date.parse(supersededAfter.updatedAt) > Date.parse(futureOld.updatedAt),
+    `expected ${supersededAfter.updatedAt} > ${futureOld.updatedAt}`,
+  );
+  rmSync(backdatedPayload, { force: true });
 
   // --base validates staged paths against the staged index ledger even if the worktree ledger was reverted
   execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });

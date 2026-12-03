@@ -14,6 +14,7 @@ export declare const VALIDATION_STATUSES: readonly string[];
 export declare const USAGE: string;
 
 export declare function isValidIsoTimestamp(raw: string): boolean;
+export declare function nextMonotonicTimestamp(prevUpdatedAt: string, candidateNow: string): string;
 export declare function compareTimestamps(a: string, b: string): number;
 export declare function normalizeHarnessPath(raw: string): string;
 export declare function isGovernedHarnessPath(rawPath: string, options?: { includeTests?: boolean }): boolean;
