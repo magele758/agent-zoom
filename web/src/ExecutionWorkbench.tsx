@@ -73,6 +73,7 @@ interface FourStageBoardResponse {
 const DEFAULT_DELIVERY_SETTINGS: PipelineDeliverySettings = {
   defaultCloseoutMode: "auto_merge",
   qualityGate: "verify_and_audit",
+  defaultExecutorId: null,
   autoSyncFinish: true,
   autoFallbackApply: true,
   fallbackAuditOnError: true,
@@ -605,7 +606,10 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
     }
   }
 
-  async function onUpdateDeliverySettings(patch: Partial<Omit<PipelineDeliverySettings, "updatedAt">>) {
+  async function onUpdateDeliverySettings(
+    patch: Partial<Omit<PipelineDeliverySettings, "updatedAt">>,
+    opts?: { rethrow?: boolean },
+  ) {
     if (savingDeliverySettings) return;
     setSavingDeliverySettings(true);
     setError("");
@@ -614,10 +618,22 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
         method: "PUT",
         body: JSON.stringify(patch),
       });
-      setNotice("已保存全局交付与合并策略（新派发与巡检立即生效）");
+      const keys = Object.keys(patch);
+      if (keys.length === 1 && keys[0] === "defaultExecutorId") {
+        if (patch.defaultExecutorId) {
+          const matched = executors.find((e) => e.id === patch.defaultExecutorId);
+          setNotice(`已将「${matched?.name ?? patch.defaultExecutorId}」设为全局默认执行者（后续派发自动生效）`);
+        } else {
+          setNotice("已恢复默认执行者为按扫描优先级自动选择");
+        }
+      } else {
+        setNotice("已保存全局交付与合并策略（新派发与巡检立即生效）");
+      }
       await loadBoard({ silent: true });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存交付策略失败");
+      const msg = err instanceof Error ? err.message : "保存交付策略失败";
+      setError(msg);
+      if (opts?.rethrow) throw err;
     } finally {
       setSavingDeliverySettings(false);
     }
@@ -1346,7 +1362,41 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
           </div>
 
           <div className="ewb-policy-global">
-            <div className="ewb-grid-2">
+            <div className="ewb-grid-3">
+              <label>
+                全局默认执行者（未单独指定时生效）
+                <select
+                  aria-label="全局默认执行者"
+                  value={deliverySettings.defaultExecutorId ?? ""}
+                  disabled={savingDeliverySettings}
+                  onChange={(e) => void onUpdateDeliverySettings({ defaultExecutorId: e.target.value || null })}
+                >
+                  <option value="">
+                    自动选择（按扫描优先级{executors[0] ? `：${executors[0].name}` : ""}）
+                  </option>
+                  {executors.filter((e) => e.kind === "coding_agent").length > 0 && (
+                    <optgroup label="本机 Coding Agent">
+                      {executors.filter((e) => e.kind === "coding_agent").map((e) => (
+                        <option key={e.id} value={e.id}>{e.name}</option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {executors.filter((e) => e.kind === "bot").length > 0 && (
+                    <optgroup label="常驻 Bot（Agent Home）">
+                      {executors.filter((e) => e.kind === "bot").map((e) => (
+                        <option key={e.id} value={e.id}>{e.name}</option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {deliverySettings.defaultExecutorId &&
+                    !executors.some((e) => e.id === deliverySettings.defaultExecutorId) && (
+                      <option value={deliverySettings.defaultExecutorId}>
+                        {deliverySettings.defaultExecutorId}（当前离线/未检测到）
+                      </option>
+                    )}
+                </select>
+              </label>
+
               <label>
                 全局默认合并策略（未单独配置的仓库生效）
                 <select
@@ -1538,26 +1588,79 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
               任务标题
               <input required value={qfTitle} placeholder="简明任务目标" onChange={(e) => setQfTitle(e.target.value)} />
             </label>
-            <label>
-              执行者（可选，默认自动）
-              <select value={qfExecutor} onChange={(e) => setQfExecutor(e.target.value)}>
-                <option value="auto">自动选择本机默认 Agent</option>
-                {executors.filter((e) => e.kind === "coding_agent").length > 0 && (
-                  <optgroup label="本机 Coding Agent">
-                    {executors.filter((e) => e.kind === "coding_agent").map((e) => (
-                      <option key={e.id} value={e.id}>{e.name}</option>
-                    ))}
-                  </optgroup>
+            <div className="ewb-field">
+              <div className="ewb-field-head">
+                <label htmlFor="ewb-qf-executor">执行者（可选，默认自动）</label>
+                {deliverySettings.defaultExecutorId && (
+                  <span className="ewb-field-default-meta">
+                    <button
+                      type="button"
+                      className="ewb-inline-reset-btn"
+                      disabled={savingDeliverySettings}
+                      onClick={() => void onUpdateDeliverySettings({ defaultExecutorId: null })}
+                    >
+                      恢复自动
+                    </button>
+                  </span>
                 )}
-                {executors.filter((e) => e.kind === "bot").length > 0 && (
-                  <optgroup label="常驻 Bot（Agent Home）">
-                    {executors.filter((e) => e.kind === "bot").map((e) => (
-                      <option key={e.id} value={e.id}>{e.name}</option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
-            </label>
+              </div>
+              <div className="ewb-executor-row">
+                <select id="ewb-qf-executor" value={qfExecutor} onChange={(e) => setQfExecutor(e.target.value)}>
+                  <option value="auto">
+                    自动选择
+                    {(() => {
+                      const defExec =
+                        executors.find((e) => e.id === (defaultExecutorId ?? deliverySettings.defaultExecutorId)) ??
+                        executors[0];
+                      return defExec ? `（默认：${defExec.name}）` : "本机默认 Agent";
+                    })()}
+                  </option>
+                  {executors.filter((e) => e.kind === "coding_agent").length > 0 && (
+                    <optgroup label="本机 Coding Agent">
+                      {executors.filter((e) => e.kind === "coding_agent").map((e) => (
+                        <option key={e.id} value={e.id}>
+                          {e.name}{deliverySettings.defaultExecutorId === e.id ? " · 默认" : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {executors.filter((e) => e.kind === "bot").length > 0 && (
+                    <optgroup label="常驻 Bot（Agent Home）">
+                      {executors.filter((e) => e.kind === "bot").map((e) => (
+                        <option key={e.id} value={e.id}>
+                          {e.name}{deliverySettings.defaultExecutorId === e.id ? " · 默认" : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+                {(() => {
+                  const pinnedId = deliverySettings.defaultExecutorId?.trim() || null;
+                  const isPinned = qfExecutor !== "auto" && pinnedId === qfExecutor;
+                  const pinTarget =
+                    qfExecutor !== "auto"
+                      ? qfExecutor
+                      : (executors.find((e) => e.id === (defaultExecutorId ?? pinnedId)) ?? executors[0])?.id ?? null;
+                  const canPin = Boolean(pinTarget && pinTarget !== pinnedId);
+                  return (
+                    <button
+                      type="button"
+                      className={`ewb-set-default-btn${isPinned || (qfExecutor === "auto" && Boolean(pinnedId)) ? " is-default" : ""}`}
+                      disabled={savingDeliverySettings || !canPin}
+                      onClick={() => pinTarget && void onUpdateDeliverySettings({ defaultExecutorId: pinTarget })}
+                    >
+                      {savingDeliverySettings
+                        ? "保存中…"
+                        : isPinned
+                          ? "✓ 已是默认"
+                          : qfExecutor === "auto" && pinnedId
+                            ? "✓ 跟随默认"
+                            : "设为默认"}
+                    </button>
+                  );
+                })()}
+              </div>
+            </div>
             <label style={{ flex: "1 1 100%" }}>
               需求描述
               <textarea rows={2} value={qfDesc} placeholder="直接说明目标、约束或现象" onChange={(e) => setQfDesc(e.target.value)} />
@@ -1928,6 +2031,9 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
           setFleetOpen(false);
           setPolicyOpen(true);
         }}
+        onSetDefaultExecutor={(nextExecutorId) =>
+          onUpdateDeliverySettings({ defaultExecutorId: nextExecutorId }, { rethrow: true })
+        }
         onRescanExecutors={onRescanExecutors}
         onArchiveTask={(task) => onArchiveTask(task, { rethrow: true })}
         onUnarchiveTask={(task) => onUnarchiveTask(task, { rethrow: true })}

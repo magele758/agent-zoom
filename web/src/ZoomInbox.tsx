@@ -25,6 +25,8 @@ import { StageDesk } from "./StageDesk";
 import { CompanyIdeas } from "./CompanyIdeas";
 import { RepositoryCapabilities } from "./RepositoryCapabilities";
 import { RepoEvolution } from "./RepoEvolution";
+import { ExecutionWorkbench } from "./ExecutionWorkbench";
+import { UnifiedDispatchHub } from "./UnifiedDispatchHub";
 import { KnowledgeCanvas } from "./KnowledgeCanvas";
 import { DarkFactory } from "./DarkFactory";
 import { TaskPlanning } from "./TaskPlanning";
@@ -92,6 +94,7 @@ const icons = {
   planning: "M4 5h4v14H4z M10 5h4v10h-4z M16 5h4v7h-4z",
   factory: "M3 20h18v-8l-5 3v-3l-5 3v-3l-8 4z M6 11V4h3v5",
   evolution: "M5 6a2.5 2.5 0 1 0 0 .01 M5 18a2.5 2.5 0 1 0 0 .01 M19 12a2.5 2.5 0 1 0 0 .01 M7.4 7.2 16.6 11 M7.4 16.8 16.6 13",
+  dispatch: "M13 2 4 14h7l-1 8 10-12h-7z",
 };
 function Icon({ name }: { name: keyof typeof icons }) {
   return <svg className="zo-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65"
@@ -156,6 +159,8 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
   const businessView = !workflowView && routeName === "business-lines";
   const capabilitiesView = !workflowView && routeName === "capabilities";
   const repoEvolutionView = !workflowView && routeName === "repo-evolution";
+  const dispatchLegacyView = !workflowView && routeName === "dispatch-legacy";
+  const dispatchHubView = !workflowView && (routeName === "dispatch-hub" || routeName === "workbench");
   const ideasView = !workflowView && routeName === "ideas";
   const canvasView = !workflowView && routeName === "canvas";
   const metabolismView = !workflowView && routeName === "metabolism";
@@ -175,6 +180,10 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
   const [botMode, setBotMode] = useState<ArbitratorModeView | null>(null);
   const [plannotatorOnline, setPlannotatorOnline] = useState<boolean | null>(null);
   const [plannotatorUrl, setPlannotatorUrl] = useState("http://localhost:53798/");
+  const [autopilotEnabled, setAutopilotEnabled] = useState<boolean | null>(null);
+  const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const [autopilotActiveRuns, setAutopilotActiveRuns] = useState(0);
+  const [autopilotEligibleAgents, setAutopilotEligibleAgents] = useState(0);
   const [workbenchesOpen, setWorkbenchesOpen] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(WORKBENCHES_STORAGE_KEY);
@@ -213,9 +222,10 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
   useEffect(() => {
     let active = true;
     const loadAutomationStrip = async () => {
-      const [arbRes, planRes] = await Promise.allSettled([
+      const [arbRes, planRes, autoRes] = await Promise.allSettled([
         request<{ policy?: { mode?: ArbitratorModeView; arbitrationMode?: ArbitratorModeView } }>("/api/opc/arbitrator/status"),
         request<{ available?: boolean; health?: { available?: boolean; url?: string | null }; config?: { baseUrl?: string } }>("/api/opc/plannotator/status"),
+        request<{ config?: { enabled?: boolean }; activeAutopilotRuns?: number; agentPool?: { eligibleAgents?: number } }>("/api/opc/autopilot"),
       ]);
       if (!active) return;
       if (arbRes.status === "fulfilled") {
@@ -228,21 +238,57 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
         const url = planRes.value.health?.url ?? planRes.value.config?.baseUrl;
         if (url) setPlannotatorUrl(url);
       }
+      if (autoRes.status === "fulfilled" && autoRes.value.config) {
+        setAutopilotEnabled(Boolean(autoRes.value.config.enabled));
+        setAutopilotActiveRuns(Number(autoRes.value.activeAutopilotRuns ?? 0));
+        setAutopilotEligibleAgents(Number(autoRes.value.agentPool?.eligibleAgents ?? 0));
+      }
     };
     const onUpdated = () => void loadAutomationStrip();
-    void loadAutomationStrip();
+    const initialDelay = dispatchHubView ? 250 : 0;
+    const initTimer = window.setTimeout(() => {
+      if (active) void loadAutomationStrip();
+    }, initialDelay);
     const timer = window.setInterval(() => {
       if (!document.hidden) void loadAutomationStrip();
     }, 30_000);
     window.addEventListener("opc:arbitrator-updated", onUpdated);
     window.addEventListener("opc:plannotator-updated", onUpdated);
+    window.addEventListener("opc:autopilot-updated", onUpdated);
     return () => {
       active = false;
+      window.clearTimeout(initTimer);
       window.clearInterval(timer);
       window.removeEventListener("opc:arbitrator-updated", onUpdated);
       window.removeEventListener("opc:plannotator-updated", onUpdated);
+      window.removeEventListener("opc:autopilot-updated", onUpdated);
     };
-  }, []);
+  }, [dispatchHubView]);
+
+  const toggleSidebarAutopilot = async () => {
+    if (autopilotBusy) return;
+    setAutopilotBusy(true);
+    try {
+      const res = await request<{
+        config?: { enabled?: boolean };
+        activeAutopilotRuns?: number;
+        agentPool?: { eligibleAgents?: number };
+      }>("/api/opc/autopilot/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: !autopilotEnabled }),
+      });
+      if (res.config) {
+        setAutopilotEnabled(Boolean(res.config.enabled));
+        setAutopilotActiveRuns(Number(res.activeAutopilotRuns ?? 0));
+        setAutopilotEligibleAgents(Number(res.agentPool?.eligibleAgents ?? 0));
+        window.dispatchEvent(new CustomEvent("opc:autopilot-updated", { detail: res }));
+      }
+    } catch {
+      // ignore; user can open dispatch hub for full error state
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
 
   const switchAutonomyMode = async (mode: AutonomyMode) => {
     if (policyBusy || policy?.autonomyMode === mode) return;
@@ -286,12 +332,15 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
     }
   }, []);
 
+  const needsLiveZoomMessages = homeView || overviewView || mailboxView || routeName === "inbox" || routeName === "channels";
+
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
+    const intervalMs = needsLiveZoomMessages ? 2500 : 30_000;
     const poll = async () => {
       if (!document.hidden) await refresh();
-      if (active) timer = setTimeout(() => void poll(), 2500);
+      if (active) timer = setTimeout(() => void poll(), intervalMs);
     };
     const onVisible = () => {
       if (!document.hidden) {
@@ -300,14 +349,20 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
       }
     };
     document.addEventListener("visibilitychange", onVisible);
-    void poll();
+    if (needsLiveZoomMessages) {
+      void poll();
+    } else {
+      // On independent workbenches (e.g. #dispatch-hub), defer the heavy /api/zoom/messages
+      // sidebar badge sync so primary board data gets uncontested connections first.
+      timer = setTimeout(() => void poll(), 800);
+    }
     return () => {
       active = false;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);
       latest.current++;
     };
-  }, [refresh]);
+  }, [refresh, needsLiveZoomMessages]);
 
   // Redirect legacy #inbox?message=... or #inbox?stage=... links straight to their native pages.
   useEffect(() => {
@@ -335,7 +390,7 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
   const folders = useMemo(() => folderEntries(views.all, projects), [views.all, projects]);
   const productNames = folders.filter(entry => !entry.depth).map(entry => entry.path);
 
-  const openPage = (target: DepartmentPage | "overview" | "company-architecture" | "strategy-hub" | "cli-ledger" | "digital-twin" | "mailbox" | "executive" | "product" | "growth" | "projects" | "opportunities" | "business-lines" | "worklog" | "home-room" | "ideas" | "canvas" | "metabolism" | "planning" | "dark-factory" | "capabilities" | "repo-evolution" | "activity-index" | "delegations") => {
+  const openPage = (target: DepartmentPage | "overview" | "dispatch-hub" | "dispatch-legacy" | "workbench" | "company-architecture" | "strategy-hub" | "cli-ledger" | "digital-twin" | "mailbox" | "executive" | "product" | "growth" | "projects" | "opportunities" | "business-lines" | "worklog" | "home-room" | "ideas" | "canvas" | "metabolism" | "planning" | "dark-factory" | "capabilities" | "repo-evolution" | "activity-index" | "delegations") => {
     setMobileView("list");
     location.hash = target;
   };
@@ -401,8 +456,46 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
             </div>
           </div>
         )}
+        {autopilotEnabled !== null && (
+          <div className="zo-autopilot-strip" data-enabled={autopilotEnabled ? "true" : "false"} data-testid="sidebar-autopilot-strip" role="region" aria-label="自动演化一键总开关与快捷派发">
+            <div className="zo-autopilot-head">
+              <strong>
+                <span className="zo-autopilot-dot" aria-hidden="true" />
+                <span>自动演化</span>
+              </strong>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autopilotEnabled}
+                className="zo-autopilot-switch"
+                data-enabled={autopilotEnabled ? "true" : "false"}
+                data-testid="sidebar-autopilot-toggle"
+                disabled={autopilotBusy}
+                onClick={() => void toggleSidebarAutopilot()}
+                title={autopilotEnabled ? "一键关闭自动演化" : "一键开启自动演化"}
+              >
+                <span className="zo-autopilot-knob" aria-hidden="true" />
+                <span>{autopilotBusy ? "…" : autopilotEnabled ? "开启" : "暂停"}</span>
+              </button>
+            </div>
+            <div className="zo-autopilot-row">
+              <span className="zo-autopilot-meta" title={`${autopilotEligibleAgents} Agent 可用 · ${autopilotActiveRuns} 运行中`}>
+                {autopilotEligibleAgents} 可用 · {autopilotActiveRuns} 运行
+              </span>
+              <button
+                type="button"
+                className="zo-autopilot-dispatch-btn"
+                data-testid="sidebar-quick-dispatch"
+                onClick={() => openPage("dispatch-hub")}
+              >
+                ⚡ 派发
+              </button>
+            </div>
+          </div>
+        )}
         <nav aria-label="主导航" className="zo-views">
           <span className="zo-nav-section" aria-hidden="true">总裁驾驶舱</span>
+          <button type="button" aria-label="统一执行工作台" aria-pressed={dispatchHubView || dispatchLegacyView} onClick={() => openPage("dispatch-hub")}><Icon name="dispatch" /><span>统一执行工作台</span></button>
           <button type="button" aria-label="全局看板" aria-pressed={overviewView} onClick={() => openPage("overview")}><Icon name="board" /><span>全局看板</span></button>
           <button type="button" aria-label="CLI 指令与进度" aria-pressed={cliLedgerView} onClick={() => openPage("cli-ledger")}><Icon name="thread" /><span>CLI 指令与进度</span></button>
           <button type="button" aria-label="公司架构与扩展落位" aria-pressed={companyArchView} onClick={() => openPage("company-architecture")}><Icon name="twin" /><span>来龙去脉与六大部门</span></button>
@@ -478,6 +571,21 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
       : activityView ? <ActivityPage index={activityIndex} params={pageParams} nav={openNav} />
       : opportunitiesView ? <Opportunities nav={openNav} knownProjects={projects} />
       : capabilitiesView ? <RepositoryCapabilities nav={openNav} />
+      : dispatchLegacyView || (dispatchHubView && (pageParams.get("link") || pageParams.get("primitive") || pageParams.get("item"))) ? (
+          <UnifiedDispatchHub
+            nav={openNav}
+            onOpenPage={(target) => openPage(target as Parameters<typeof openPage>[0])}
+            initialLinkId={pageParams.get("link") ?? undefined}
+            initialPrimitiveId={pageParams.get("primitive") ?? undefined}
+            initialItemId={pageParams.get("item") ?? undefined}
+          />
+        )
+      : dispatchHubView ? (
+          <ExecutionWorkbench
+            nav={openNav}
+            onOpenPage={(target) => openPage(target as Parameters<typeof openPage>[0])}
+          />
+        )
       : repoEvolutionView ? (
           <RepoEvolution
             nav={openNav}

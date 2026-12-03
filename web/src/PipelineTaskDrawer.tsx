@@ -25,6 +25,7 @@ import {
   type PipelineExecutorOption,
   type PipelineStage,
   type RepoCloseoutOverride,
+  type RepoMatchSource,
   type RepoQualityGateOverride,
   type TaskPipelineMetadata,
 } from "../../src/execution-pipeline-types";
@@ -57,6 +58,7 @@ export interface PipelineTaskDrawerProps {
   deliverySettings?: PipelineDeliverySettings;
   repoPolicies?: RepoDeliveryPolicyItem[];
   onOpenDeliveryPolicy?: () => void;
+  onSetDefaultExecutor?: (executorId: string | null) => Promise<void> | void;
   onRescanExecutors?: () => Promise<void> | void;
   onArchiveTask?: (task: WorkbenchCardItem) => Promise<void>;
   onUnarchiveTask?: (task: WorkbenchCardItem) => Promise<void>;
@@ -132,6 +134,19 @@ function cleanAnsi(text: string): string {
   return text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, "");
 }
 
+const REPO_MATCH_BADGES: Record<RepoMatchSource, { label: string; className: string }> = {
+  content_match: { label: "自动定位", className: "is-ok" },
+  project_exact: { label: "项目绑定", className: "is-neutral" },
+  explicit: { label: "手动指定", className: "is-explicit" },
+  fallback: { label: "兜底目录", className: "is-fallback" },
+};
+
+function repoChipLabel(name: string, repoPath: string): string {
+  const clean = name.trim();
+  if (clean) return clean;
+  return repoPath.split("/").filter(Boolean).at(-1) ?? repoPath;
+}
+
 export function PipelineTaskDrawer(props: PipelineTaskDrawerProps) {
   return props.task ? <OpenTaskDrawer key={props.task.id} {...props} task={props.task} /> : null;
 }
@@ -145,6 +160,7 @@ function OpenTaskDrawer({
   deliverySettings,
   repoPolicies = [],
   onOpenDeliveryPolicy,
+  onSetDefaultExecutor,
   onRescanExecutors,
   onArchiveTask,
   onUnarchiveTask,
@@ -152,6 +168,7 @@ function OpenTaskDrawer({
   onRefresh,
 }: PipelineTaskDrawerProps & { task: WorkbenchCardItem }) {
   const titleId = useId();
+  const executorSelectId = useId();
   const dialogRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
 
@@ -165,11 +182,13 @@ function OpenTaskDrawer({
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [rescanning, setRescanning] = useState(false);
+  const [savingDefault, setSavingDefault] = useState(false);
   const [graphOpen, setGraphOpen] = useState(true);
 
   // Simplified dispatch state (executor + target dir + optional herdr-flow params)
   const [executorId, setExecutorId] = useState<string>(pipeline.executorId ?? "auto");
   const [cwd, setCwd] = useState<string>(pipeline.herdrFlow?.cwd ?? pipeline.resolvedRepoPath ?? "");
+  const cwdEditedRef = useRef(false);
   const [flowMode, setFlowMode] = useState<FormationMode>(pipeline.herdrFlow?.mode ?? (pipeline.formation !== "auto" ? pipeline.formation : "auto"));
   const [flowIsolation, setFlowIsolation] = useState<HerdrIsolationMode>(pipeline.herdrFlow?.isolation ?? "auto");
   const [flowCloseout, setFlowCloseout] = useState<HerdrCloseoutMode>(pipeline.herdrFlow?.closeout ?? "auto");
@@ -184,6 +203,14 @@ function OpenTaskDrawer({
   const [tail, setTail] = useState(direct?.lastScreen ?? "");
   const [followup, setFollowup] = useState("");
   const [applyPush, setApplyPush] = useState(false);
+  const repoMatchBadge = pipeline.repoMatchSource ? REPO_MATCH_BADGES[pipeline.repoMatchSource] : null;
+  const repoCandidates = (pipeline.repoCandidates ?? []).slice(0, 4);
+  const showRepoMatch = Boolean(repoMatchBadge || pipeline.repoMatchReason || repoCandidates.length > 0);
+
+  useEffect(() => {
+    if (cwdEditedRef.current) return;
+    setCwd(pipeline.herdrFlow?.cwd ?? pipeline.resolvedRepoPath ?? "");
+  }, [task.id, pipeline.resolvedRepoPath, pipeline.herdrFlow?.cwd]);
 
   const delivery = direct?.delivery ?? null;
   const isArchived = isArchivedTaskStatus(task.status);
@@ -274,13 +301,25 @@ function OpenTaskDrawer({
 
   const codingAgents = useMemo(() => executors.filter((e) => e.kind === "coding_agent"), [executors]);
   const bots = useMemo(() => executors.filter((e) => e.kind === "bot"), [executors]);
+  const pinnedDefaultId = deliverySettings?.defaultExecutorId?.trim() || null;
+  const effectiveDefaultExecutor = useMemo(() => {
+    const targetId = defaultExecutorId ?? pinnedDefaultId;
+    return (targetId ? executors.find((e) => e.id === targetId) : null) ?? executors[0] ?? null;
+  }, [executors, defaultExecutorId, pinnedDefaultId]);
+  const pinnedDefaultExecutor = useMemo(
+    () => (pinnedDefaultId ? executors.find((e) => e.id === pinnedDefaultId) ?? null : null),
+    [executors, pinnedDefaultId],
+  );
   const selectedExecutor = useMemo(() => {
     if (executorId === "auto") {
-      return executors.find((e) => e.id === defaultExecutorId) ?? executors[0] ?? null;
+      return effectiveDefaultExecutor;
     }
     return executors.find((e) => e.id === executorId) ?? null;
-  }, [executorId, executors, defaultExecutorId]);
+  }, [executorId, executors, effectiveDefaultExecutor]);
   const isBotSelected = selectedExecutor?.kind === "bot";
+  const isSelectedPinnedDefault = executorId !== "auto" && pinnedDefaultId === executorId;
+  const targetPinId = executorId !== "auto" ? executorId : effectiveDefaultExecutor?.id ?? null;
+  const canPinDefault = Boolean(onSetDefaultExecutor && targetPinId && targetPinId !== pinnedDefaultId);
 
   const hostOptions = useMemo(() => {
     const set = new Set<string>();
@@ -378,6 +417,25 @@ function OpenTaskDrawer({
       setError(cause instanceof Error ? cause.message : "扫描失败");
     } finally {
       setRescanning(false);
+    }
+  };
+
+  const handleSetDefaultExecutor = async (nextDefaultId: string | null) => {
+    if (!onSetDefaultExecutor || savingDefault) return;
+    setSavingDefault(true);
+    setError("");
+    try {
+      await onSetDefaultExecutor(nextDefaultId);
+      if (nextDefaultId) {
+        const matched = executors.find((e) => e.id === nextDefaultId);
+        setNotice(`已将「${matched?.name ?? nextDefaultId}」设为默认执行者，后续新任务将默认使用`);
+      } else {
+        setNotice("已清除固定默认执行者，恢复按扫描顺序自动选择");
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "保存默认执行者失败");
+    } finally {
+      setSavingDefault(false);
     }
   };
 
@@ -572,40 +630,101 @@ function OpenTaskDrawer({
           </div>
 
           <div className="ewb-dispatch-fields">
-            <label>
-              执行者（自动扫描本机 Coding Agent 与 Bot）
-              <select
-                aria-label="executorId"
-                value={executorId}
-                disabled={busy}
-                onChange={(event) => {
-                  const val = event.target.value;
-                  setExecutorId(val);
-                  void persistConfig({ executorId: val });
-                }}
-              >
-                <option value="auto">
-                  自动选择{selectedExecutor && executorId === "auto" ? `（默认：${selectedExecutor.name}）` : ""}
-                </option>
-                {codingAgents.length > 0 && (
-                  <optgroup label={`本机 Coding Agent（已扫描 ${codingAgents.length} 个）`}>
-                    {codingAgents.map((agent) => (
-                      <option key={agent.id} value={agent.id}>{agent.name}</option>
-                    ))}
-                  </optgroup>
+            <div className="ewb-field">
+              <div className="ewb-field-head">
+                <label htmlFor={executorSelectId}>执行者（自动扫描本机 Coding Agent 与 Bot）</label>
+                {pinnedDefaultId && (
+                  <span className="ewb-field-default-meta">
+                    <span
+                      className="ewb-field-default-name"
+                      title={`当前全局默认执行者：${pinnedDefaultExecutor?.name ?? pinnedDefaultId}`}
+                    >
+                      默认：{pinnedDefaultExecutor?.name ?? pinnedDefaultId}
+                    </span>
+                    {onSetDefaultExecutor && (
+                      <button
+                        type="button"
+                        className="ewb-inline-reset-btn"
+                        disabled={busy || savingDefault}
+                        onClick={() => void handleSetDefaultExecutor(null)}
+                      >
+                        恢复自动
+                      </button>
+                    )}
+                  </span>
                 )}
-                {bots.length > 0 && (
-                  <optgroup label={`常驻 Bot（Agent Home · ${bots.length} 个在线）`}>
-                    {bots.map((bot) => (
-                      <option key={bot.id} value={bot.id}>{bot.name}</option>
-                    ))}
-                  </optgroup>
+              </div>
+              <div className="ewb-executor-row">
+                <select
+                  id={executorSelectId}
+                  aria-label="executorId"
+                  value={executorId}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const val = event.target.value;
+                    setExecutorId(val);
+                    void persistConfig({ executorId: val });
+                  }}
+                >
+                  <option value="auto">
+                    自动选择{effectiveDefaultExecutor ? `（默认：${effectiveDefaultExecutor.name}）` : ""}
+                  </option>
+                  {codingAgents.length > 0 && (
+                    <optgroup label={`本机 Coding Agent（已扫描 ${codingAgents.length} 个）`}>
+                      {codingAgents.map((agent) => (
+                        <option key={agent.id} value={agent.id}>
+                          {agent.name}{pinnedDefaultId === agent.id ? " · 默认" : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {bots.length > 0 && (
+                    <optgroup label={`常驻 Bot（Agent Home · ${bots.length} 个在线）`}>
+                      {bots.map((bot) => (
+                        <option key={bot.id} value={bot.id}>
+                          {bot.name}{pinnedDefaultId === bot.id ? " · 默认" : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {executorId !== "auto" && !executors.some((e) => e.id === executorId) && (
+                    <option value={executorId}>
+                      {executorId}（已保存{pinnedDefaultId === executorId ? " · 默认" : ""}）
+                    </option>
+                  )}
+                </select>
+                {onSetDefaultExecutor && (
+                  <button
+                    type="button"
+                    className={`ewb-set-default-btn${isSelectedPinnedDefault || (executorId === "auto" && Boolean(pinnedDefaultId)) ? " is-default" : ""}`}
+                    disabled={busy || savingDefault || !canPinDefault}
+                    title={
+                      isSelectedPinnedDefault
+                        ? "当前已是全局默认执行者"
+                        : executorId === "auto" && pinnedDefaultId
+                          ? `自动选择将使用已设定的全局默认：${pinnedDefaultExecutor?.name ?? pinnedDefaultId}`
+                          : targetPinId
+                            ? `将「${executors.find((e) => e.id === targetPinId)?.name ?? targetPinId}」设为全局默认执行者，后续免重复选择`
+                            : "暂无可设定的执行者"
+                    }
+                    onClick={() => targetPinId && void handleSetDefaultExecutor(targetPinId)}
+                  >
+                    {savingDefault
+                      ? "保存中…"
+                      : isSelectedPinnedDefault
+                        ? "✓ 已是默认"
+                        : executorId === "auto" && pinnedDefaultId
+                          ? "✓ 跟随默认"
+                          : "设为默认"}
+                  </button>
                 )}
-                {executorId !== "auto" && !executors.some((e) => e.id === executorId) && (
-                  <option value={executorId}>{executorId}（已保存）</option>
-                )}
-              </select>
-            </label>
+              </div>
+            </div>
+            {selectedExecutor?.kind === "coding_agent" && selectedExecutor.trustStrategy && (
+              <p className="ewb-executor-trust-hint">
+                Herdr 目录信任适配：{selectedExecutor.trustStrategy}
+              </p>
+            )}
 
             <label>
               目标工作目录{isBotSelected ? "（可选，供 Bot 参考）" : "（Herdr 将在此目录启动）"}
@@ -615,10 +734,48 @@ function OpenTaskDrawer({
                 value={cwd}
                 disabled={busy}
                 placeholder="自动识别项目路径，也可直接粘贴目录绝对路径"
-                onChange={(event) => setCwd(event.target.value)}
+                onChange={(event) => {
+                  cwdEditedRef.current = true;
+                  setCwd(event.target.value);
+                }}
                 onBlur={() => void persistConfig()}
               />
             </label>
+            {showRepoMatch && (
+              <div className="ewb-repo-match-bar">
+                {repoMatchBadge && (
+                  <span className={`ewb-badge ${repoMatchBadge.className}`}>{repoMatchBadge.label}</span>
+                )}
+                {pipeline.repoMatchReason && (
+                  <span className="ewb-repo-match-reason">{pipeline.repoMatchReason}</span>
+                )}
+                {repoCandidates.length > 0 && (
+                  <div className="ewb-repo-candidates">
+                    {repoCandidates.map((cand) => {
+                      const active = cwd.trim() === cand.repoPath;
+                      return (
+                        <button
+                          key={cand.repoPath}
+                          type="button"
+                          className={`ewb-repo-chip${active ? " is-active" : ""}`}
+                          aria-pressed={active}
+                          disabled={busy}
+                          title={cand.reason || cand.repoPath}
+                          onClick={() => {
+                            setCwd(cand.repoPath);
+                            void persistConfig({
+                              herdrFlow: { ...buildHerdrFlowPayload(), cwd: cand.repoPath },
+                            });
+                          }}
+                        >
+                          {repoChipLabel(cand.name, cand.repoPath)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="ewb-policy-strip">
               <div className="ewb-policy-strip-text">
@@ -792,6 +949,11 @@ function OpenTaskDrawer({
                 <span className="ewb-badge is-formation">{direct.executorName}</span>
                 {direct.herdrSpaceName && <span className="ewb-badge is-node">Herdr 空间：{direct.herdrSpaceName}</span>}
                 {direct.herdrTerminal && <span className="ewb-badge">终端 {direct.herdrTerminal}</span>}
+                {direct.launchAdapterMode === "print_session" && (
+                  <span className="ewb-badge is-ok" title={direct.cliSessionId ? `会话 ID: ${direct.cliSessionId}` : undefined}>
+                    免信任弹窗会话
+                  </span>
+                )}
                 {direct.herdrTabCleaned && <span className="ewb-badge is-ok">Herdr Tab 已清</span>}
                 {direct.botTaskId && <span className="ewb-badge">Bot 任务 {direct.botTaskId.slice(0, 10)}</span>}
                 {delivery?.branch && <span className="ewb-badge">分支 {delivery.branch}</span>}
@@ -804,8 +966,10 @@ function OpenTaskDrawer({
 
               {direct.status === "blocked" && (
                 <p className="ewb-banner is-error" role="status">
-                  终端正在等待交互确认（例如首次进入新目录时的工作区信任提示，每个目录确认一次即可）。
-                  {direct.herdrTerminal ? "请点下方「切到 Herdr 终端 ↗」完成确认。" : ""}
+                  {delivery?.summary
+                    ? `${delivery.summary}`
+                    : "终端正在等待交互确认（例如首次进入新目录时的工作区信任提示）。"}
+                  {direct.herdrTerminal ? " 可点下方「切到 Herdr 终端 ↗」确认，或点击「重新派发」使用新版 Coding Agent 官方免弹窗适配。" : ""}
                 </p>
               )}
 
