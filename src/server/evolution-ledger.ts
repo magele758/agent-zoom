@@ -244,6 +244,7 @@ function rowToEntry(row: LedgerRow): EvolutionLedgerEntry {
 export interface EvolutionLedgerStoreOptions {
   ledgerFilePath?: string;
   now?: () => string;
+  renameFile?: (oldPath: string, newPath: string) => void;
 }
 
 export interface EvolutionLedgerQueryFilters {
@@ -291,10 +292,12 @@ export const EVOLUTION_LEDGER_DDL = `
 export class EvolutionLedgerStore {
   private readonly ledgerFilePath: string;
   private readonly now: () => string;
+  private readonly renameFile: (oldPath: string, newPath: string) => void;
 
   constructor(private readonly db: DatabaseSync, options: EvolutionLedgerStoreOptions = {}) {
     this.ledgerFilePath = resolve(options.ledgerFilePath ?? DEFAULT_LEDGER_RELATIVE_PATH);
     this.now = options.now ?? (() => new Date().toISOString());
+    this.renameFile = options.renameFile ?? renameSync;
     db.exec(EVOLUTION_LEDGER_DDL);
   }
 
@@ -627,6 +630,8 @@ export class EvolutionLedgerStore {
 
     withLedgerFileLock(this.ledgerFilePath, () => {
       let stagedTmpPath: string | null = null;
+      const insertedIds: string[] = [];
+      const overwrittenEntries: EvolutionLedgerEntry[] = [];
       try {
         this.atomic(() => {
           const snapshot = readLedgerSnapshot(this.ledgerFilePath);
@@ -699,6 +704,7 @@ export class EvolutionLedgerStore {
               const existing = existingMap.get(item.id);
               if (existing) {
                 if (compareTimestamps(item.updatedAt, existing.updatedAt) > 0) {
+                  overwrittenEntries.push(existing);
                   this.db
                     .prepare(
                       `UPDATE opc_evolution_ledger SET
@@ -732,6 +738,7 @@ export class EvolutionLedgerStore {
                 }
                 continue;
               }
+              insertedIds.push(item.id);
               this.db
                 .prepare(
                   `INSERT INTO opc_evolution_ledger (
@@ -783,9 +790,48 @@ export class EvolutionLedgerStore {
         });
 
         // Under exclusive lockfile, atomically publish pre-staged temp file immediately after DB COMMIT.
+        // If rename fails for any OS reason, run a compensating DB restore so DB and JSONL never diverge.
         if (stagedTmpPath) {
-          renameSync(stagedTmpPath, this.ledgerFilePath);
-          stagedTmpPath = null;
+          try {
+            this.renameFile(stagedTmpPath, this.ledgerFilePath);
+            stagedTmpPath = null;
+          } catch (renameError) {
+            if (insertedIds.length > 0 || overwrittenEntries.length > 0) {
+              this.atomic(() => {
+                const delStmt = this.db.prepare("DELETE FROM opc_evolution_ledger WHERE id=?");
+                for (const id of insertedIds) delStmt.run(id);
+                const restoreStmt = this.db.prepare(
+                  `UPDATE opc_evolution_ledger SET
+                    target_kind=?, target_paths_json=?, rule_key=?, problem_cluster=?, problem_description=?,
+                    rationale=?, predicted_outcome=?, observed_outcome=?, failure_case_json=?, eval_context_json=?,
+                    status=?, supersedes_json=?, model_validations_json=?, author=?, created_at=?, updated_at=?
+                  WHERE id=?`,
+                );
+                for (const prev of overwrittenEntries) {
+                  restoreStmt.run(
+                    prev.targetKind,
+                    JSON.stringify(prev.targetPaths),
+                    prev.ruleKey,
+                    prev.problemCluster,
+                    prev.problemDescription,
+                    prev.rationale,
+                    prev.predictedOutcome,
+                    prev.observedOutcome,
+                    JSON.stringify(prev.failureCase),
+                    JSON.stringify(prev.evalContext),
+                    prev.status,
+                    JSON.stringify(prev.supersedes),
+                    JSON.stringify(prev.modelValidations),
+                    prev.author,
+                    prev.createdAt,
+                    prev.updatedAt,
+                    prev.id,
+                  );
+                }
+              });
+            }
+            throw renameError;
+          }
         }
       } finally {
         if (stagedTmpPath) rmSync(stagedTmpPath, { force: true });

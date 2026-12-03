@@ -473,6 +473,26 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
     ],
   });
   assert.throws(() => parseLedgerJsonl(corruptActiveLine), fails(422, "evolution_ledger_corrupt"));
+
+  // Compensating DB restore ensures rename failure after COMMIT never leaves DB and JSONL diverged
+  const rollbackDb = openDatabase(":memory:");
+  t.after(() => rollbackDb.close());
+  const rollbackFile = join(dir, "rollback-ledger.jsonl");
+  const failingRenameStore = new EvolutionLedgerStore(rollbackDb, {
+    ledgerFilePath: rollbackFile,
+    now: () => "2026-12-03T04:00:00.000Z",
+    renameFile: () => {
+      throw new Error("simulated rename failure");
+    },
+  });
+  const baseEntry = failingRenameStore.record(sampleInput({ id: "evl_rb_1", observedOutcome: "db-v1" })).entry;
+  saveLedgerFile(rollbackFile, [
+    { ...baseEntry, observedOutcome: "file-v2", updatedAt: "2026-12-03T05:00:00.000Z" },
+    { ...baseEntry, id: "evl_rb_new", observedOutcome: "file-new", updatedAt: "2026-12-03T05:00:00.000Z" },
+  ]);
+  assert.throws(() => failingRenameStore.syncFile({ direction: "both" }), /simulated rename failure/);
+  assert.equal(failingRenameStore.allEntries().length, 1);
+  assert.equal(failingRenameStore.get("evl_rb_1").entry.observedOutcome, "db-v1");
 });
 
 test("strict ISO timestamps, backdated revalidations, non-live supersession, and active-only diff coverage", (t) => {
