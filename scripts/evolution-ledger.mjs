@@ -14,7 +14,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, parse as parsePath, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -1316,19 +1316,42 @@ export function runCli(argv, io = {}) {
           strict: { type: "boolean", default: false },
         },
       });
-      const canonicalizePath = (targetPath) => {
-        let cur = resolve(targetPath);
-        const tail = [];
-        while (!existsSync(cur)) {
-          const parent = dirname(cur);
-          if (parent === cur) return resolve(targetPath);
-          tail.unshift(relative(parent, cur));
-          cur = parent;
+      const resolveRepoRelativePath = (rootDir, workDir, rawFilePath) => {
+        const canonicalRepoRoot = existsSync(rootDir) ? realpathSync(rootDir) : resolve(rootDir);
+        if (!rawFilePath) {
+          return {
+            ledgerFile: resolve(canonicalRepoRoot, DEFAULT_LEDGER_RELATIVE_PATH),
+            ledgerRelPath: DEFAULT_LEDGER_RELATIVE_PATH,
+            ledgerInRepo: true,
+          };
         }
-        return tail.length ? resolve(realpathSync(cur), ...tail) : realpathSync(cur);
+        const absPath = isAbsolute(rawFilePath) ? resolve(rawFilePath) : resolve(workDir, rawFilePath);
+        const { root } = parsePath(absPath);
+        const parts = absPath
+          .slice(root.length)
+          .split(/[\\/]+/)
+          .filter(Boolean);
+        let prefix = root;
+        for (let i = 0; i < parts.length; i += 1) {
+          prefix = resolve(prefix, parts[i]);
+          if (existsSync(prefix) && realpathSync(prefix) === canonicalRepoRoot) {
+            const relParts = parts.slice(i + 1);
+            const relPath = relParts.join("/");
+            return {
+              ledgerFile: resolve(canonicalRepoRoot, relPath),
+              ledgerRelPath: relPath,
+              ledgerInRepo: relParts.length > 0 && !relParts.includes(".."),
+            };
+          }
+        }
+        const fallbackRel = relative(canonicalRepoRoot, absPath).replaceAll("\\", "/");
+        return {
+          ledgerFile: absPath,
+          ledgerRelPath: fallbackRel,
+          ledgerInRepo: Boolean(fallbackRel) && !fallbackRel.startsWith("..") && !isAbsolute(fallbackRel),
+        };
       };
-      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
-      const ledgerRelPath = relative(canonicalizePath(repoRoot), canonicalizePath(ledgerFile)).replaceAll("\\", "/");
+      const { ledgerFile, ledgerRelPath, ledgerInRepo } = resolveRepoRelativePath(repoRoot, cwd, values.file);
       const explicitPaths = [...parseListOption(values.paths), ...parsePathOption(values.path)];
       const modeCount = Number(Boolean(values.staged)) + Number(Boolean(values.base)) + Number(explicitPaths.length > 0);
       if (modeCount > 1) throw new Error("--staged、--base、--paths/--path 不能同时混用");
@@ -1336,8 +1359,6 @@ export function runCli(argv, io = {}) {
       let changedPaths = explicitPaths;
       let entries;
       let requiredEntryIds;
-
-      const ledgerInRepo = !ledgerRelPath.startsWith("..") && !isAbsolute(ledgerRelPath);
 
       if (values.staged) {
         if (!ledgerInRepo && !values["allow-existing"]) {

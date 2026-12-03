@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -504,6 +504,41 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
   assert.equal(failingRenameStore.allEntries().length, 1);
   assert.equal(failingRenameStore.get("evl_rb_1").entry.observedOutcome, "db-v1");
   assert.equal(readFileSync(rollbackFile, "utf8"), diskBeforeFail);
+
+  // If DB COMMIT fails after file publish, restore original file only when unchanged; never discard concurrent edits
+  const commitDb = openDatabase(":memory:");
+  t.after(() => commitDb.close());
+  const commitFile = join(dir, "commit-fail-ledger.jsonl");
+  const commitStore = new EvolutionLedgerStore(commitDb, {
+    ledgerFilePath: commitFile,
+    now: () => "2026-12-03T04:00:00.000Z",
+  });
+  const commitEntry = commitStore.record(sampleInput({ id: "evl_cf_1", observedOutcome: "db-v1" })).entry;
+  saveLedgerFile(commitFile, [{ ...commitEntry, observedOutcome: "file-v2", updatedAt: "2026-12-03T05:00:00.000Z" }]);
+  const beforeCommitFail = readFileSync(commitFile, "utf8");
+
+  const origExec = commitDb.exec.bind(commitDb);
+  let commitBehavior: "normal" | "fail_clean" | "fail_concurrent" = "fail_clean";
+  const concurrentContent = `${JSON.stringify({ ...commitEntry, observedOutcome: "external-concurrent-edit", updatedAt: "2026-12-03T06:00:00.000Z" })}\n`;
+  commitDb.exec = ((sql: string) => {
+    if (sql === "COMMIT" && commitBehavior !== "normal") {
+      if (commitBehavior === "fail_concurrent") {
+        writeFileSync(commitFile, concurrentContent, "utf8");
+      }
+      throw new Error("simulated commit failure");
+    }
+    return origExec(sql);
+  }) as typeof commitDb.exec;
+
+  assert.throws(() => commitStore.syncFile({ direction: "both" }), /simulated commit failure/);
+  assert.equal(commitStore.get("evl_cf_1").entry.observedOutcome, "db-v1");
+  assert.equal(readFileSync(commitFile, "utf8"), beforeCommitFail);
+
+  commitBehavior = "fail_concurrent";
+  assert.throws(() => commitStore.syncFile({ direction: "both" }), fails(409, "evolution_sync_conflict"));
+  assert.equal(commitStore.get("evl_cf_1").entry.observedOutcome, "db-v1");
+  assert.equal(readFileSync(commitFile, "utf8"), concurrentContent);
+  commitBehavior = "normal";
 });
 
 test("strict ISO timestamps, backdated revalidations, non-live supersession, and active-only diff coverage", (t) => {

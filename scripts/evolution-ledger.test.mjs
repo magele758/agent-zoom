@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -310,6 +310,19 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   const stagedIgnoresCorruptWorktree = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
   assert.equal(stagedIgnoresCorruptWorktree.code, 0, stagedIgnoresCorruptWorktree.stderr);
   assert.deepEqual(JSON.parse(stagedIgnoresCorruptWorktree.stdout).coveredBy, { [utf8Path]: ["evl_utf8_1"] });
+
+  // Unstaged working-tree symlink replacing the ledger path must NOT redirect --staged away from the Git index path
+  const outsideFile = join(dir, "..", `outside-ledger-${Date.now()}.jsonl`);
+  writeFileSync(outsideFile, "{outside corrupt\n", "utf8");
+  t.after(() => rmSync(outsideFile, { force: true }));
+  rmSync(join(dir, "docs/harness/evolution-ledger.jsonl"), { force: true });
+  symlinkSync(outsideFile, join(dir, "docs/harness/evolution-ledger.jsonl"));
+  const stagedIgnoresSymlink = invoke(
+    ["check-diff", "--staged", "--strict", "--json", "--file", "docs/harness/evolution-ledger.jsonl"],
+    dir,
+  );
+  assert.equal(stagedIgnoresSymlink.code, 0, stagedIgnoresSymlink.stderr);
+  assert.deepEqual(JSON.parse(stagedIgnoresSymlink.stdout).coveredBy, { [utf8Path]: ["evl_utf8_1"] });
 
   // Restore clean worktree & commit, then verify: (1) timestamp-only edit cannot satisfy staged coverage,
   // and (2) deleting a governed file ALSO requires ledger coverage!
