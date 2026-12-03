@@ -474,6 +474,18 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   execFileSync("git", ["checkout", "-q", mainBranch], { cwd: dir });
   execFileSync("git", ["branch", "-q", "-D", "feature/diverged-pr"], { cwd: dir });
 
+  // Missing common ancestor (e.g., shallow clone / orphan history) fails explicitly instead of falling back to target tip
+  execFileSync("git", ["checkout", "-q", "--orphan", "feature/orphan-branch"], { cwd: dir });
+  execFileSync("git", ["rm", "-rf", "-q", "."], { cwd: dir });
+  writeFileSync(join(dir, "README.md"), "orphan\n", "utf8");
+  execFileSync("git", ["add", "README.md"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "orphan root"], { cwd: dir });
+  const orphanBaseErr = invoke(["check-diff", "--base", mainBranch, "--strict", "--json"], dir);
+  assert.equal(orphanBaseErr.code, 1);
+  assert.match(orphanBaseErr.stderr, /merge-base/);
+  execFileSync("git", ["checkout", "-q", mainBranch], { cwd: dir });
+  execFileSync("git", ["branch", "-q", "-D", "feature/orphan-branch"], { cwd: dir });
+
   // Renaming a governed file into a non-governed directory still flags the governed source removal via --no-renames
   execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
   execFileSync("git", ["mv", "scripts/runner.mjs", "src/moved-runner.mjs"], { cwd: dir });

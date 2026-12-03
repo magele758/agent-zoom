@@ -79,6 +79,7 @@ npm run evolution-ledger -- validate <entry_id> \
 npm run evolution-ledger -- check-diff --staged --strict
 
 # CI / PR 流水线：自动解析与目标分支（如 origin/main）的 merge-base，仅校验当前分支变更
+# 注：CI checkout 需配置 fetch-depth: 0（完整历史），若缺少共同祖先门禁会显式报错而不静默回退
 npm run evolution-ledger -- check-diff --base origin/main --strict
 
 # 检查并行规则冲突及指定目标模型的跨模型漂移

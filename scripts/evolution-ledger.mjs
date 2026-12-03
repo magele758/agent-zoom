@@ -880,16 +880,33 @@ function hasGitHead(repoRoot) {
 }
 
 function resolveMergeBase(repoRoot, baseRef) {
-  if (!hasGitHead(repoRoot)) return baseRef;
+  let resolvedBase;
   try {
-    const mb = execFileSync("git", ["merge-base", baseRef, "HEAD"], {
+    resolvedBase = execFileSync("git", ["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], {
       cwd: repoRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    return mb || baseRef;
   } catch {
-    return baseRef;
+    throw new Error(`无效的 --base Git 提交引用：${baseRef}`);
+  }
+  if (!hasGitHead(repoRoot)) {
+    throw new Error(`当前仓库尚无 HEAD 提交，无法计算与 ${baseRef} 的 merge-base（请改用 --staged）`);
+  }
+  try {
+    const mb = execFileSync("git", ["merge-base", resolvedBase, "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!mb) {
+      throw new Error("empty merge-base");
+    }
+    return mb;
+  } catch {
+    throw new Error(
+      `无法解析 ${baseRef} 与 HEAD 的共同祖先（merge-base）；若为浅克隆（shallow clone），请先确保 CI 拉取完整历史（fetch-depth: 0）。`,
+    );
   }
 }
 
