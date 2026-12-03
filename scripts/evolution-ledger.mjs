@@ -848,9 +848,25 @@ function readGitBlob(repoRoot, spec) {
 }
 
 function substantiveFingerprint(entry) {
-  const { createdAt: _c, updatedAt: _u, evalContext, ...rest } = entry;
+  const {
+    createdAt: _c,
+    updatedAt: _u,
+    author: _a,
+    evalContext,
+    targetPaths,
+    supersedes,
+    modelValidations,
+    ...rest
+  } = entry;
   const { verifiedAt: _v, ...restEval } = evalContext;
-  return JSON.stringify({ ...rest, evalContext: restEval });
+  const normalizedValidations = modelValidations.map(({ verifiedAt: _mv, ...v }) => v);
+  return JSON.stringify({
+    ...rest,
+    targetPaths: [...targetPaths].sort(),
+    supersedes: [...supersedes].sort(),
+    evalContext: restEval,
+    modelValidations: normalizedValidations,
+  });
 }
 
 function diffAddedOrUpdatedEntryIds(beforeEntries, afterEntries) {
@@ -1356,68 +1372,111 @@ export function runCli(argv, io = {}) {
       const modeCount = Number(Boolean(values.staged)) + Number(Boolean(values.base)) + Number(explicitPaths.length > 0);
       if (modeCount > 1) throw new Error("--staged、--base、--paths/--path 不能同时混用");
 
-      let changedPaths = explicitPaths;
-      let entries;
-      let requiredEntryIds;
+      const mergeCoverageResults = (a, b) => {
+        const governedPaths = [...new Set([...a.governedPaths, ...b.governedPaths])];
+        const ignoredPaths = [...new Set([...a.ignoredPaths, ...b.ignoredPaths])];
+        const coveredBy = { ...a.coveredBy };
+        for (const [p, ids] of Object.entries(b.coveredBy)) {
+          coveredBy[p] = [...new Set([...(coveredBy[p] ?? []), ...ids])];
+        }
+        const uncoveredPaths = [...new Set([...a.uncoveredPaths, ...b.uncoveredPaths])];
+        const ok = uncoveredPaths.length === 0;
+        const message = !governedPaths.length
+          ? "本次变更未涉及受治理的 Skill / Harness / AGENTS 规则文件。"
+          : ok
+            ? `已校验 ${governedPaths.length} 个受治理 Skill/Harness 文件，均已关联 SIM 演化原因账本条目。`
+            : `有 ${uncoveredPaths.length} 个受治理文件缺少 SIM 演化原因账本记录：${uncoveredPaths.join(", ")}`;
+        return {
+          ok,
+          governedPaths,
+          ignoredPaths,
+          uncoveredPaths,
+          coveredBy,
+          requiredNewEntryMode: Boolean(a.requiredNewEntryMode || b.requiredNewEntryMode),
+          message,
+        };
+      };
+
+      let result;
 
       if (values.staged) {
         if (!ledgerInRepo && !values["allow-existing"]) {
           throw new Error("使用 --staged 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
         }
-        changedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"]);
-        if (ledgerInRepo) {
-          const stagedLedgerText = readGitBlob(repoRoot, `:0:${ledgerRelPath}`);
-          entries = stagedLedgerText ? parseLedgerJsonl(stagedLedgerText) : [];
-        } else {
-          entries = loadLedgerFile(ledgerFile);
-        }
+        const changedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"]);
+        const entries = ledgerInRepo
+          ? (() => {
+              const stagedLedgerText = readGitBlob(repoRoot, `:0:${ledgerRelPath}`);
+              return stagedLedgerText ? parseLedgerJsonl(stagedLedgerText) : [];
+            })()
+          : loadLedgerFile(ledgerFile);
+        let requiredEntryIds;
         if (!values["allow-existing"]) {
           const headLedgerText = ledgerInRepo ? readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`) : "";
           const headEntries = headLedgerText ? parseLedgerJsonl(headLedgerText) : [];
           requiredEntryIds = diffAddedOrUpdatedEntryIds(headEntries, entries);
         }
-      } else if (values.base) {
-        if (values.base.startsWith("-")) {
+        result = checkDiffCoverage(changedPaths, entries, {
+          requiredEntryIds,
+          includeTests: values["include-tests"],
+        });
+      } else if (values.base || explicitPaths.length === 0) {
+        const baseRef = values.base ?? (hasGitHead(repoRoot) ? "HEAD" : null);
+        if (values.base && values.base.startsWith("-")) {
           throw new Error(`无效的 --base Git 引用：${values.base}`);
         }
         if (!ledgerInRepo && !values["allow-existing"]) {
-          throw new Error("使用 --base 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
+          throw new Error(
+            values.base
+              ? "使用 --base 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）"
+              : "默认按 HEAD 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）",
+          );
         }
-        entries = loadLedgerFile(ledgerFile);
-        const worktreePaths = readGitNullDelimited(repoRoot, ["diff", "--no-renames", "--name-only", "-z", values.base, "--"]);
-        const stagedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z", values.base, "--"]);
+        const stagedPaths = baseRef
+          ? readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z", baseRef, "--"])
+          : readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"]);
+        const unstagedPaths = readGitNullDelimited(repoRoot, ["diff", "--no-renames", "--name-only", "-z", "--"]);
         const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
-        changedPaths = [...worktreePaths, ...stagedPaths, ...untrackedPaths];
-        if (!values["allow-existing"]) {
-          const baseLedgerText = ledgerInRepo ? readGitBlob(repoRoot, `${values.base}:${ledgerRelPath}`) : "";
-          const baseEntries = baseLedgerText ? parseLedgerJsonl(baseLedgerText) : [];
-          requiredEntryIds = diffAddedOrUpdatedEntryIds(baseEntries, entries);
-        }
-      } else if (explicitPaths.length === 0) {
-        if (!ledgerInRepo && !values["allow-existing"]) {
-          throw new Error("默认按 HEAD 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
-        }
-        entries = loadLedgerFile(ledgerFile);
-        const hasHead = hasGitHead(repoRoot);
-        const worktreePaths = hasHead
-          ? readGitNullDelimited(repoRoot, ["diff", "--no-renames", "--name-only", "-z", "HEAD", "--"])
-          : [];
-        const stagedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"]);
-        const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
-        changedPaths = [...worktreePaths, ...stagedPaths, ...untrackedPaths];
-        if (!values["allow-existing"]) {
-          const headLedgerText = hasHead && ledgerInRepo ? readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`) : "";
-          const headEntries = headLedgerText ? parseLedgerJsonl(headLedgerText) : [];
-          requiredEntryIds = diffAddedOrUpdatedEntryIds(headEntries, entries);
+        const worktreePaths = [...unstagedPaths, ...untrackedPaths];
+
+        const baseLedgerText = baseRef && ledgerInRepo ? readGitBlob(repoRoot, `${baseRef}:${ledgerRelPath}`) : "";
+        const baseEntries = baseLedgerText ? parseLedgerJsonl(baseLedgerText) : [];
+
+        // Validate staged paths (base -> index) against the index ledger and unstaged/untracked paths
+        // (index -> worktree) against the working-tree ledger, each diffed against baseEntries.
+        const stagedEntries = ledgerInRepo
+          ? (() => {
+              const stagedLedgerText = readGitBlob(repoRoot, `:0:${ledgerRelPath}`);
+              return stagedLedgerText ? parseLedgerJsonl(stagedLedgerText) : [];
+            })()
+          : loadLedgerFile(ledgerFile);
+        const stagedRequiredIds = values["allow-existing"]
+          ? undefined
+          : diffAddedOrUpdatedEntryIds(baseEntries, stagedEntries);
+        const stagedRes = checkDiffCoverage(stagedPaths, stagedEntries, {
+          requiredEntryIds: stagedRequiredIds,
+          includeTests: values["include-tests"],
+        });
+
+        if (worktreePaths.length === 0) {
+          result = stagedRes;
+        } else {
+          const worktreeEntries = loadLedgerFile(ledgerFile);
+          const worktreeRequiredIds = values["allow-existing"]
+            ? undefined
+            : diffAddedOrUpdatedEntryIds(baseEntries, worktreeEntries);
+          const worktreeRes = checkDiffCoverage(worktreePaths, worktreeEntries, {
+            requiredEntryIds: worktreeRequiredIds,
+            includeTests: values["include-tests"],
+          });
+          result = mergeCoverageResults(stagedRes, worktreeRes);
         }
       } else {
-        entries = loadLedgerFile(ledgerFile);
+        const entries = loadLedgerFile(ledgerFile);
+        result = checkDiffCoverage(explicitPaths, entries, {
+          includeTests: values["include-tests"],
+        });
       }
-
-      const result = checkDiffCoverage(changedPaths, entries, {
-        requiredEntryIds,
-        includeTests: values["include-tests"],
-      });
       const exitCode = values.strict && !result.ok ? 2 : 0;
       const lines = [result.message];
       if (result.uncoveredPaths.length) {

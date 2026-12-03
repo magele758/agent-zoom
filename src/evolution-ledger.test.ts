@@ -505,7 +505,8 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
   assert.equal(failingRenameStore.get("evl_rb_1").entry.observedOutcome, "db-v1");
   assert.equal(readFileSync(rollbackFile, "utf8"), diskBeforeFail);
 
-  // If DB COMMIT fails after file publish, restore original file only when unchanged; never discard concurrent edits
+  // If DB COMMIT fails after file publish, SQLite rolls back and the published file is left intact
+  // (never overwritten or deleted, so a concurrent external edit can never be discarded).
   const commitDb = openDatabase(":memory:");
   t.after(() => commitDb.close());
   const commitFile = join(dir, "commit-fail-ledger.jsonl");
@@ -515,7 +516,6 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
   });
   const commitEntry = commitStore.record(sampleInput({ id: "evl_cf_1", observedOutcome: "db-v1" })).entry;
   saveLedgerFile(commitFile, [{ ...commitEntry, observedOutcome: "file-v2", updatedAt: "2026-12-03T05:00:00.000Z" }]);
-  const beforeCommitFail = readFileSync(commitFile, "utf8");
 
   const origExec = commitDb.exec.bind(commitDb);
   let commitBehavior: "normal" | "fail_clean" | "fail_concurrent" = "fail_clean";
@@ -530,12 +530,12 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
     return origExec(sql);
   }) as typeof commitDb.exec;
 
-  assert.throws(() => commitStore.syncFile({ direction: "both" }), /simulated commit failure/);
+  assert.throws(() => commitStore.syncFile({ direction: "both" }), fails(500, "evolution_sync_commit_failed"));
   assert.equal(commitStore.get("evl_cf_1").entry.observedOutcome, "db-v1");
-  assert.equal(readFileSync(commitFile, "utf8"), beforeCommitFail);
+  assert.equal(parseLedgerJsonl(readFileSync(commitFile, "utf8"))[0].observedOutcome, "file-v2");
 
   commitBehavior = "fail_concurrent";
-  assert.throws(() => commitStore.syncFile({ direction: "both" }), fails(409, "evolution_sync_conflict"));
+  assert.throws(() => commitStore.syncFile({ direction: "both" }), fails(500, "evolution_sync_commit_failed"));
   assert.equal(commitStore.get("evl_cf_1").entry.observedOutcome, "db-v1");
   assert.equal(readFileSync(commitFile, "utf8"), concurrentContent);
   commitBehavior = "normal";

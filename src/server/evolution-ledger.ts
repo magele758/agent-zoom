@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { renameSync, rmSync, writeFileSync } from "node:fs";
+import { renameSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -635,7 +635,6 @@ export class EvolutionLedgerStore {
     withLedgerFileLock(this.ledgerFilePath, () => {
       let stagedTmpPath: string | null = null;
       let filePublished = false;
-      let publishedHash: string | null = null;
       const initialSnapshot = readLedgerSnapshot(this.ledgerFilePath);
       const initialHash = initialSnapshot.hash;
       const fileEntries = initialSnapshot.entries;
@@ -779,7 +778,6 @@ export class EvolutionLedgerStore {
               (a, b) => compareTimestamps(a.createdAt, b.createdAt) || a.id.localeCompare(b.id),
             );
             stagedTmpPath = writeTempLedgerFile(this.ledgerFilePath, ordered);
-            const nextHash = fileContentHash(stagedTmpPath);
             // Recheck destination hash immediately before rename to narrow un-locked external editor race.
             if (fileContentHash(this.ledgerFilePath) !== initialHash) {
               throw new ApiError(
@@ -792,47 +790,20 @@ export class EvolutionLedgerStore {
             // rolls back SQLite atomically without a post-COMMIT concurrent-write window.
             this.renameFile(stagedTmpPath, this.ledgerFilePath);
             stagedTmpPath = null;
-            publishedHash = nextHash;
             filePublished = true;
             exported = ordered.length;
           }
         });
       } catch (error) {
-        if (filePublished && initialSnapshot) {
-          // Only revert the published file if it still matches what we just wrote; never discard a concurrent edit.
-          if (fileContentHash(this.ledgerFilePath) !== publishedHash) {
-            throw new ApiError(
-              409,
-              "evolution_sync_conflict",
-              `数据库提交失败且账本文件在发布后已被外部并发修改，为防丢弃外部改动已中止自动恢复：${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
-          try {
-            if (initialSnapshot.exists && initialSnapshot.rawBytes !== null) {
-              const restoreTmp = `${this.ledgerFilePath}.restore.${process.pid}.${randomBytes(4).toString("hex")}`;
-              try {
-                writeFileSync(restoreTmp, initialSnapshot.rawBytes);
-                if (fileContentHash(this.ledgerFilePath) !== publishedHash) {
-                  throw new ApiError(
-                    409,
-                    "evolution_sync_conflict",
-                    "恢复原账本文件前检测到外部并发修改，已保留外部改动。",
-                  );
-                }
-                this.renameFile(restoreTmp, this.ledgerFilePath);
-              } catch (restoreErr) {
-                rmSync(restoreTmp, { force: true });
-                throw restoreErr;
-              }
-            } else {
-              rmSync(this.ledgerFilePath, { force: true });
-            }
-          } catch (restoreError) {
-            if (restoreError instanceof ApiError) throw restoreError;
-            throw new Error(
-              `同步提交失败且恢复原账本文件失败：${error instanceof Error ? error.message : String(error)}（恢复错误：${restoreError instanceof Error ? restoreError.message : String(restoreError)}）`,
-            );
-          }
+        if (filePublished) {
+          // Never overwrite or delete an already-published JSONL file on DB COMMIT failure:
+          // an un-locked external writer could edit the file before any rollback runs, and the
+          // published file is already a valid merged snapshot that can be re-imported cleanly.
+          throw new ApiError(
+            500,
+            "evolution_sync_commit_failed",
+            `账本 JSONL 已发布但数据库提交失败；为防覆盖外部并发编辑已保留当前文件，请重跑 sync-file (import/both) 对齐数据库：${error instanceof Error ? error.message : String(error)}`,
+          );
         }
         throw error;
       } finally {

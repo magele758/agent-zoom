@@ -335,11 +335,59 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
     .split("\n")
     .map((line) => JSON.parse(line));
   lines[lines.length - 1].updatedAt = "2026-12-03T11:59:59.000Z";
+  lines[lines.length - 1].author = "different-author-only";
   writeFileSync(ledgerPath, lines.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
   execFileSync("git", ["add", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
   const deletionAndTimestampOnly = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
   assert.equal(deletionAndTimestampOnly.code, 2);
   assert.deepEqual(JSON.parse(deletionAndTimestampOnly.stdout).uncoveredPaths, [utf8Path]);
+
+  // --base validates staged paths against the staged index ledger even if the worktree ledger was reverted
+  execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
+  const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+  writeFileSync(join(dir, "scripts/runner.mjs"), "console.log('hi v3');\n", "utf8");
+  execFileSync("git", ["add", "scripts/runner.mjs"], { cwd: dir });
+  const recV3 = invoke(
+    [
+      "record",
+      "--id",
+      "evl_runner_3",
+      "--target-kind",
+      "harness_script",
+      "--path",
+      "scripts/runner.mjs",
+      "--cluster",
+      "runner-v3",
+      "--problem",
+      "v3 迭代验证 staged ledger",
+      "--rationale",
+      "验证 --base 按索引校验暂存改动",
+      "--predicted",
+      "通过 --base 校验",
+      "--observed",
+      "已覆盖",
+      "--failure-title",
+      "reverted worktree ledger",
+      "--failure-trace",
+      "base missed staged ledger",
+      "--model",
+      "gemini-4-neon",
+      "--supersedes",
+      "evl_runner_2",
+    ],
+    dir,
+  );
+  assert.equal(recV3.code, 0, recV3.stderr);
+  execFileSync("git", ["add", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
+  // Revert ONLY the working-tree ledger file while preserving the staged index ledger (:0:)
+  writeFileSync(
+    ledgerPath,
+    execFileSync("git", ["show", "HEAD:docs/harness/evolution-ledger.jsonl"], { cwd: dir, encoding: "utf8" }),
+    "utf8",
+  );
+  const baseStagedLedgerPass = invoke(["check-diff", "--base", baseSha, "--strict", "--json"], dir);
+  assert.equal(baseStagedLedgerPass.code, 0, baseStagedLedgerPass.stderr);
+  assert.deepEqual(JSON.parse(baseStagedLedgerPass.stdout).coveredBy, { "scripts/runner.mjs": ["evl_runner_3"] });
 
   // Renaming a governed file into a non-governed directory still flags the governed source removal via --no-renames
   execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
