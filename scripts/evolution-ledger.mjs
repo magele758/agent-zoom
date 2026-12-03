@@ -859,13 +859,19 @@ function substantiveFingerprint(entry) {
     ...rest
   } = entry;
   const { verifiedAt: _v, ...restEval } = evalContext;
-  const normalizedValidations = modelValidations.map(({ verifiedAt: _mv, ...v }) => v);
+  const normalizedValidations = modelValidations
+    .map(({ verifiedAt: _mv, ...v }) => JSON.stringify(v))
+    .sort();
+  const latestPerModel = [...latestValidationByModel(entry).entries()]
+    .sort(([ka], [kb]) => ka.localeCompare(kb))
+    .map(([k, v]) => [k, v.status, v.observedOutcome, v.verifyCommand]);
   return JSON.stringify({
     ...rest,
     targetPaths: [...targetPaths].sort(),
     supersedes: [...supersedes].sort(),
     evalContext: restEval,
     modelValidations: normalizedValidations,
+    latestPerModel,
   });
 }
 

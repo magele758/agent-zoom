@@ -342,6 +342,32 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   assert.equal(deletionAndTimestampOnly.code, 2);
   assert.deepEqual(JSON.parse(deletionAndTimestampOnly.stdout).uncoveredPaths, [utf8Path]);
 
+  // Reordering modelValidations (non-substantive change) must ALSO be rejected by --staged --strict
+  execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
+  const val1 = invoke(
+    ["validate", "evl_utf8_1", "--model", "model-a", "--status", "pass", "--observed", "ok-a"],
+    dir,
+  );
+  assert.equal(val1.code, 0, val1.stderr);
+  const val2 = invoke(
+    ["validate", "evl_utf8_1", "--model", "model-b", "--status", "pass", "--observed", "ok-b"],
+    dir,
+  );
+  assert.equal(val2.code, 0, val2.stderr);
+  execFileSync("git", ["add", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "record two model validations"], { cwd: dir });
+  execFileSync("git", ["rm", "-q", utf8Path], { cwd: dir });
+  const valLines = execFileSync("git", ["show", "HEAD:docs/harness/evolution-ledger.jsonl"], { cwd: dir, encoding: "utf8" })
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  valLines[valLines.length - 1].modelValidations.reverse();
+  writeFileSync(ledgerPath, valLines.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  execFileSync("git", ["add", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
+  const validationReorderOnly = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(validationReorderOnly.code, 2);
+  assert.deepEqual(JSON.parse(validationReorderOnly.stdout).uncoveredPaths, [utf8Path]);
+
   // --base validates staged paths against the staged index ledger even if the worktree ledger was reverted
   execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
   const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
