@@ -1,0 +1,1939 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import {
+  DELIVERY_CLOSEOUT_LABELS,
+  DELIVERY_CLOSEOUT_MODES,
+  DELIVERY_QUALITY_GATES,
+  DELIVERY_QUALITY_GATE_LABELS,
+  FINISH_LIST_VIEW_LABELS,
+  FORMATION_MODES,
+  FORMATION_MODE_LABELS,
+  HERDR_ISOLATION_LABELS,
+  HERDR_ISOLATION_MODES,
+  PIPELINE_STAGES,
+  PIPELINE_STAGE_LABELS,
+  REPO_CLOSEOUT_OVERRIDES,
+  REPO_CLOSEOUT_OVERRIDE_LABELS,
+  TASK_ORIGIN_SOURCES,
+  TASK_ORIGIN_SOURCE_LABELS,
+  WORKING_SUBPHASE_LABELS,
+  extractTaskPipelineMetadata,
+  isArchivedTaskStatus,
+  type DeliveryCloseoutMode,
+  type DeliveryQualityGate,
+  type FinishListView,
+  type FleetNodeSummary,
+  type FormationMode,
+  type GtmDiscoverySyncResult,
+  type HerdrFlowDispatchParams,
+  type HerdrIsolationMode,
+  type PipelineDeliverySettings,
+  type PipelineExecutorOption,
+  type PipelineStage,
+  type RepoCloseoutOverride,
+  type RepoQualityGateOverride,
+  type TaskOriginSource,
+} from "../../src/execution-pipeline-types";
+import type { PlanningTask } from "../../src/task-planning-types";
+import type { AutopilotStatusResponse } from "../../src/unified-dispatch-types";
+import { request } from "./api";
+import { IntakeChatBar } from "./IntakeChatBar";
+import { PipelineTaskDrawer, type RepoDeliveryPolicyItem, type WorkbenchCardItem } from "./PipelineTaskDrawer";
+import "./execution-workbench.css";
+
+interface GtmStatusSnapshot {
+  gtmAgentUrl?: string;
+  reachable?: boolean | null;
+  lastSyncedAt?: string | null;
+  receiptCount?: number;
+}
+
+interface FourStageBoardResponse {
+  stages: Record<PipelineStage, WorkbenchCardItem[]>;
+  archived?: WorkbenchCardItem[];
+  counts: { total: number; todo: number; design: number; working: number; finish: number; archived?: number };
+  finishLimit: number | null;
+  finishCapped: boolean;
+  projects: string[];
+  deliverySettings?: PipelineDeliverySettings;
+  repoPolicies: RepoDeliveryPolicyItem[];
+  fleetNodes: FleetNodeSummary[];
+  executors?: PipelineExecutorOption[];
+  defaultExecutorId?: string | null;
+  herdrMachines?: string[];
+  gtmStatus: GtmStatusSnapshot | null;
+  autopilot: {
+    enabled: boolean;
+    summary: {
+      config?: AutopilotStatusResponse["config"];
+      agentPool?: AutopilotStatusResponse["agentPool"];
+    } | null;
+  };
+}
+
+const DEFAULT_DELIVERY_SETTINGS: PipelineDeliverySettings = {
+  defaultCloseoutMode: "auto_merge",
+  qualityGate: "verify_and_audit",
+  autoSyncFinish: true,
+  autoFallbackApply: true,
+  fallbackAuditOnError: true,
+  autoCleanupHerdrTab: true,
+  updatedAt: "",
+};
+
+function shortCloseoutSummary(settings: PipelineDeliverySettings): string {
+  const gate = settings.qualityGate === "verify_and_audit" ? "双把关" : "硬验收";
+  switch (settings.defaultCloseoutMode) {
+    case "auto_merge": return `${gate}→自动合并`;
+    case "auto_merge_push": return `${gate}→合并+push`;
+    case "open_pr": return `${gate}→自动提PR`;
+    case "manual": return "仅出计划";
+  }
+}
+
+function effectiveRepoBadge(
+  pol: RepoDeliveryPolicyItem | undefined,
+  globalSettings: PipelineDeliverySettings,
+): { label: string; cls: string } {
+  const mode: DeliveryCloseoutMode =
+    pol && pol.closeoutMode && pol.closeoutMode !== "inherit"
+      ? pol.closeoutMode
+      : pol?.protectedRepo
+        ? "open_pr"
+        : pol?.autoPush && globalSettings.defaultCloseoutMode === "auto_merge"
+          ? "auto_merge_push"
+          : globalSettings.defaultCloseoutMode;
+  switch (mode) {
+    case "auto_merge": return { label: "自动合并", cls: "is-ok" };
+    case "auto_merge_push": return { label: "自动合并 + push", cls: "is-ok" };
+    case "open_pr": return { label: "受保护 · PR", cls: "is-warn" };
+    case "manual": return { label: "人工确认", cls: "" };
+  }
+}
+
+export interface ExecutionWorkbenchProps {
+  nav?: ReactNode;
+  onOpenPage?: (page: string) => void;
+}
+
+const ORIGIN_FILTER_OPTIONS: Array<{ key: "" | TaskOriginSource; label: string }> = [
+  { key: "", label: "全部来源" },
+  { key: "intake_chat", label: TASK_ORIGIN_SOURCE_LABELS.intake_chat },
+  { key: "gtm_agent", label: TASK_ORIGIN_SOURCE_LABELS.gtm_agent },
+  { key: "repo_evolution", label: TASK_ORIGIN_SOURCE_LABELS.repo_evolution },
+  { key: "source_discovery", label: TASK_ORIGIN_SOURCE_LABELS.source_discovery },
+  { key: "manual", label: TASK_ORIGIN_SOURCE_LABELS.manual },
+];
+
+const DESIGN_STATUS_TEXT: Record<string, string> = {
+  idle: "待启动调研",
+  researching: "Design Agent 调研中",
+  grilling: "待 grill-me 问答",
+  await_signoff: "设计稿待拍板",
+  approved: "已拍板",
+};
+
+type PriorityFilterKey = "all" | "p10" | "p9" | "p7_8" | "p4_6" | "p1_3";
+type TimeFilterKey = "all" | "today" | "3d" | "7d" | "30d" | "stale7d";
+type SortKey = "default" | "priority_desc" | "priority_asc" | "updated_desc" | "updated_asc" | "created_desc";
+type PriorityTier = "p10" | "p9" | "high" | "mid" | "low";
+
+interface ColumnFilterState {
+  search: string;
+  priority: PriorityFilterKey;
+  time: TimeFilterKey;
+  sort: SortKey;
+}
+
+const DEFAULT_COL_FILTER: ColumnFilterState = {
+  search: "",
+  priority: "all",
+  time: "all",
+  sort: "default",
+};
+
+const PRIORITY_FILTER_OPTIONS: Array<{ key: PriorityFilterKey; label: string; short: string }> = [
+  { key: "all", label: "全部优先级", short: "全优" },
+  { key: "p10", label: "P10 · 最高", short: "P10" },
+  { key: "p9", label: "P9 · 紧急", short: "P9" },
+  { key: "p7_8", label: "P7–P8 · 高优", short: "P7-8" },
+  { key: "p4_6", label: "P4–P6 · 中优", short: "P4-6" },
+  { key: "p1_3", label: "P1–P3 · 低优", short: "P1-3" },
+];
+
+const TIME_FILTER_OPTIONS: Array<{ key: TimeFilterKey; label: string; short: string }> = [
+  { key: "all", label: "全部时间", short: "全时" },
+  { key: "today", label: "今天更新", short: "今天" },
+  { key: "3d", label: "近 3 天", short: "3天" },
+  { key: "7d", label: "近 7 天", short: "7天" },
+  { key: "30d", label: "近 30 天", short: "30天" },
+  { key: "stale7d", label: "超 7 天未更", short: ">7天" },
+];
+
+const SORT_OPTIONS: Array<{ key: SortKey; label: string; short: string }> = [
+  { key: "default", label: "排序：默认（优+新）", short: "默认" },
+  { key: "priority_desc", label: "优先级：高 → 低", short: "优↓" },
+  { key: "priority_asc", label: "优先级：低 → 高", short: "优↑" },
+  { key: "updated_desc", label: "更新时间：新 → 旧", short: "更↓" },
+  { key: "updated_asc", label: "更新时间：旧 → 新", short: "更↑" },
+  { key: "created_desc", label: "创建时间：新 → 旧", short: "建↓" },
+];
+
+function priorityTierOf(priority: number): PriorityTier {
+  if (priority >= 10) return "p10";
+  if (priority === 9) return "p9";
+  if (priority >= 7) return "high";
+  if (priority >= 4) return "mid";
+  return "low";
+}
+
+function matchesPriorityFilter(priority: number, key: PriorityFilterKey): boolean {
+  switch (key) {
+    case "p10": return priority >= 10;
+    case "p9": return priority === 9;
+    case "p7_8": return priority >= 7 && priority <= 8;
+    case "p4_6": return priority >= 4 && priority <= 6;
+    case "p1_3": return priority <= 3;
+    default: return true;
+  }
+}
+
+function matchesTimeFilter(updatedAt: string, key: TimeFilterKey, nowMs: number): boolean {
+  if (key === "all") return true;
+  const ts = Date.parse(updatedAt);
+  if (!Number.isFinite(ts)) return true;
+  const diffMs = nowMs - ts;
+  const dayMs = 24 * 60 * 60 * 1000;
+  if (key === "today") {
+    const startOfToday = new Date(nowMs);
+    startOfToday.setHours(0, 0, 0, 0);
+    return ts >= startOfToday.getTime();
+  }
+  if (key === "3d") return diffMs <= 3 * dayMs;
+  if (key === "7d") return diffMs <= 7 * dayMs;
+  if (key === "30d") return diffMs <= 30 * dayMs;
+  if (key === "stale7d") return diffMs > 7 * dayMs;
+  return true;
+}
+
+function sortCards(cards: WorkbenchCardItem[], sortKey: SortKey): WorkbenchCardItem[] {
+  if (sortKey === "default") return cards;
+  const copy = [...cards];
+  copy.sort((a, b) => {
+    if (sortKey === "priority_desc") {
+      if (a.priority !== b.priority) return b.priority - a.priority;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    }
+    if (sortKey === "priority_asc") {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    }
+    if (sortKey === "updated_desc") return b.updatedAt.localeCompare(a.updatedAt);
+    if (sortKey === "updated_asc") return a.updatedAt.localeCompare(b.updatedAt);
+    if (sortKey === "created_desc") return b.createdAt.localeCompare(a.createdAt);
+    return 0;
+  });
+  return copy;
+}
+
+function formatUpdatedDate(iso: string): { short: string; full: string } {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { short: "—", full: iso || "—" };
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const now = new Date();
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const full = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return { short: `今天 ${hhmm}`, full };
+  const yest = new Date(now);
+  yest.setDate(now.getDate() - 1);
+  const isYesterday =
+    d.getFullYear() === yest.getFullYear() &&
+    d.getMonth() === yest.getMonth() &&
+    d.getDate() === yest.getDate();
+  if (isYesterday) return { short: `昨天 ${hhmm}`, full };
+  if (d.getFullYear() === now.getFullYear()) {
+    return { short: `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`, full };
+  }
+  return { short: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, full };
+}
+
+function shortFormation(mode: FormationMode | null | undefined): string {
+  switch (mode) {
+    case "solo": return "单兵";
+    case "decompose": return "拆解";
+    case "race": return "赛马";
+    case "relay": return "接力";
+    case "pair": return "结对";
+    case "audit": return "审计";
+    default: return "自动";
+  }
+}
+
+export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps) {
+  const [board, setBoard] = useState<FourStageBoardResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  // Filters & per-column view controls
+  const [originFilter, setOriginFilter] = useState<"" | TaskOriginSource>("");
+  const [projectFilter, setProjectFilter] = useState("");
+  const [search, setSearch] = useState("");
+  const [globalPriorityFilter, setGlobalPriorityFilter] = useState<PriorityFilterKey>("all");
+  const [globalTimeFilter, setGlobalTimeFilter] = useState<TimeFilterKey>("all");
+  const [globalSort, setGlobalSort] = useState<SortKey>("default");
+  const [colFilters, setColFilters] = useState<Record<PipelineStage, ColumnFilterState>>({
+    todo: { ...DEFAULT_COL_FILTER },
+    design: { ...DEFAULT_COL_FILTER },
+    working: { ...DEFAULT_COL_FILTER },
+    finish: { ...DEFAULT_COL_FILTER },
+  });
+  const [finishView, setFinishView] = useState<FinishListView>("completed");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [intakeCollapsed, setIntakeCollapsed] = useState(false);
+
+  // Popovers & overlays
+  const [fleetOpen, setFleetOpen] = useState(false);
+  const [policyOpen, setPolicyOpen] = useState(false);
+  const [quickFormOpen, setQuickFormOpen] = useState(false);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+
+  // Action busy flags
+  const [togglingAutopilot, setTogglingAutopilot] = useState(false);
+  const [ticking, setTicking] = useState(false);
+  const [syncingGtm, setSyncingGtm] = useState(false);
+  const [probingFleet, setProbingFleet] = useState(false);
+  const [syncingHflow, setSyncingHflow] = useState(false);
+  const [advancingId, setAdvancingId] = useState<string | null>(null);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [savingPolicyRepo, setSavingPolicyRepo] = useState<string | null>(null);
+  const [savingDeliverySettings, setSavingDeliverySettings] = useState(false);
+  const [reconcilingDirect, setReconcilingDirect] = useState(false);
+  const [policySearch, setPolicySearch] = useState("");
+  const [verifyDrafts, setVerifyDrafts] = useState<Record<string, string>>({});
+
+  // Quick-form state (minimal + optional herdr-flow params)
+  const [qfProject, setQfProject] = useState("");
+  const [qfTitle, setQfTitle] = useState("");
+  const [qfDesc, setQfDesc] = useState("");
+  const [qfExecutor, setQfExecutor] = useState("auto");
+  const [qfCwd, setQfCwd] = useState("");
+  const [qfFormation, setQfFormation] = useState<FormationMode>("auto");
+  const [qfIsolation, setQfIsolation] = useState<HerdrIsolationMode>("auto");
+  const [qfHost, setQfHost] = useState("auto");
+  const [qfVerify, setQfVerify] = useState("");
+  const [qfBusy, setQfBusy] = useState(false);
+
+  // New repo policy form
+  const [newPolicyRepo, setNewPolicyRepo] = useState("");
+
+  const seqRef = useRef(0);
+  const filterKey = `${projectFilter}\0${originFilter}\0${search.trim()}`;
+  const filterKeyRef = useRef(filterKey);
+  filterKeyRef.current = filterKey;
+  const finishCompletedTabRef = useRef<HTMLButtonElement>(null);
+  const finishArchivedTabRef = useRef<HTMLButtonElement>(null);
+
+  const loadBoard = useCallback(async (opts?: { silent?: boolean }) => {
+    const seq = ++seqRef.current;
+    if (!opts?.silent) setLoading((prev) => prev && !board);
+    const params = new URLSearchParams();
+    if (projectFilter) params.set("project", projectFilter);
+    if (originFilter) params.set("originSource", originFilter);
+    if (search.trim()) params.set("search", search.trim());
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    try {
+      const data = await request<FourStageBoardResponse>(`/api/opc/pipeline/board${qs}`);
+      if (seq !== seqRef.current) return;
+      setBoard(data);
+      setError("");
+    } catch (err) {
+      if (seq !== seqRef.current) return;
+      setError(err instanceof Error ? err.message : "加载统一执行工作台失败");
+    } finally {
+      if (seq === seqRef.current) setLoading(false);
+    }
+  }, [projectFilter, originFilter, search]);
+
+  const latestLoadBoardRef = useRef(loadBoard);
+  latestLoadBoardRef.current = loadBoard;
+
+  useEffect(() => {
+    void loadBoard();
+  }, [loadBoard]);
+
+  // Listen to sidebar Autopilot toggle updates
+  useEffect(() => {
+    const onUpdated = () => {
+      void loadBoard({ silent: true });
+    };
+    window.addEventListener("opc:autopilot-updated", onUpdated);
+    return () => window.removeEventListener("opc:autopilot-updated", onUpdated);
+  }, [loadBoard]);
+
+  // Poll every 8s while design or working tasks are active
+  const hasActiveWork = Boolean(
+    board && ((board.counts.design ?? 0) > 0 || (board.counts.working ?? 0) > 0),
+  );
+  useEffect(() => {
+    if (!hasActiveWork) return;
+    const timer = setInterval(() => {
+      void loadBoard({ silent: true });
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [hasActiveWork, loadBoard]);
+
+  const completedFinishCards = useMemo(
+    () => (board?.stages.finish ?? []).filter((card) => !isArchivedTaskStatus(card.status)),
+    [board?.stages.finish],
+  );
+  const archivedFinishCards = useMemo(
+    () => (board?.archived ?? []).filter((card) => isArchivedTaskStatus(card.status)),
+    [board?.archived],
+  );
+  const completedFinishCount = board?.counts.finish ?? completedFinishCards.length;
+  const archivedFinishCount = board?.counts.archived ?? archivedFinishCards.length;
+
+  const activeStageCards = useMemo<Record<PipelineStage, WorkbenchCardItem[]>>(
+    () => ({
+      todo: board?.stages.todo ?? [],
+      design: board?.stages.design ?? [],
+      working: board?.stages.working ?? [],
+      finish: finishView === "archived" ? archivedFinishCards : completedFinishCards,
+    }),
+    [board?.stages.todo, board?.stages.design, board?.stages.working, finishView, archivedFinishCards, completedFinishCards],
+  );
+
+  const allCards = useMemo(() => {
+    if (!board) return [];
+    return [
+      ...board.stages.todo,
+      ...board.stages.design,
+      ...board.stages.working,
+      ...completedFinishCards,
+      ...archivedFinishCards,
+    ];
+  }, [board, completedFinishCards, archivedFinishCards]);
+
+  const selectedTask = useMemo(
+    () => (selectedTaskId ? allCards.find((c) => c.id === selectedTaskId) ?? null : null),
+    [allCards, selectedTaskId],
+  );
+
+  const autopilotEnabled = Boolean(board?.autopilot?.enabled);
+  const agentPool = board?.autopilot?.summary?.agentPool ?? null;
+  const fleetNodes = board?.fleetNodes ?? [];
+  const executors = board?.executors ?? [];
+  const defaultExecutorId = board?.defaultExecutorId ?? null;
+  const herdrMachines = board?.herdrMachines ?? [];
+  const onlineNodes = fleetNodes.filter((n) => n.online);
+  const projects = board?.projects ?? [];
+
+  async function onRescanExecutors() {
+    await request("/api/opc/pipeline/executors?refresh=1");
+    await loadBoard({ silent: true });
+  }
+
+  async function onToggleAutopilot() {
+    if (togglingAutopilot) return;
+    setTogglingAutopilot(true);
+    setError("");
+    setNotice("");
+    try {
+      const next = !autopilotEnabled;
+      await request("/api/opc/autopilot/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
+      });
+      window.dispatchEvent(new CustomEvent("opc:autopilot-updated", { detail: { enabled: next } }));
+      setNotice(next ? "自动演化总开关已开启" : "自动演化已暂停（对话与手动派发不受影响）");
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "切换总开关失败");
+    } finally {
+      setTogglingAutopilot(false);
+    }
+  }
+
+  async function onRunAutopilotTick() {
+    if (ticking) return;
+    setTicking(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request<{ cycle?: { dispatchedTasks?: number; analyzedLinks?: number; skippedReason?: string | null } }>(
+        "/api/opc/autopilot/tick",
+        { method: "POST", body: JSON.stringify({ dryRun: false }) },
+      );
+      const c = res.cycle;
+      setNotice(
+        c?.skippedReason
+          ? `本轮巡检跳过：${c.skippedReason}`
+          : `本轮演化巡检完成：深析 ${c?.analyzedLinks ?? 0} 边 · 派发 ${c?.dispatchedTasks ?? 0} 任务`,
+      );
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "运行演化巡检失败");
+    } finally {
+      setTicking(false);
+    }
+  }
+
+  async function onSyncGtm() {
+    if (syncingGtm) return;
+    setSyncingGtm(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request<GtmDiscoverySyncResult>("/api/opc/discovery/gtm/sync", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (!res.reachable) {
+        const endpoint = res.gtmAgentUrl || board?.gtmStatus?.gtmAgentUrl || "http://100.108.223.41:52334";
+        setNotice(`GTM 需求雷达 (${endpoint}) 当前未启动，已静默跳过`);
+      } else {
+        setNotice(
+          `GTM 雷达已同步：新增 ${res.createdTaskIds.length} 项待办（去重 ${res.dedupedCount} · 过滤外呼草稿 ${res.skippedDraftsCount} · Focus Gate 暂缓 ${res.deferredByFocusGateIds.length}）`,
+        );
+      }
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "同步 GTM 雷达失败");
+    } finally {
+      setSyncingGtm(false);
+    }
+  }
+
+  async function onProbeFleet() {
+    if (probingFleet) return;
+    setProbingFleet(true);
+    setError("");
+    try {
+      await request("/api/opc/fleet/nodes?refresh=1");
+      await loadBoard({ silent: true });
+      setNotice("已刷新全机池负载与 CLI 状态");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "刷新机器节点失败");
+    } finally {
+      setProbingFleet(false);
+    }
+  }
+
+  async function onSyncHflowNodes() {
+    if (syncingHflow) return;
+    setSyncingHflow(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request<{ ok?: boolean; results?: Record<string, { ok?: boolean }> }>(
+        "/api/opc/fleet/sync-hflow",
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      const count = Object.values(res.results ?? {}).filter((v) => v?.ok).length;
+      setNotice(`已同步单文件 hflow v2 到 ${count} 台在线纳管机器`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "同步 hflow v2 失败");
+    } finally {
+      setSyncingHflow(false);
+    }
+  }
+
+  async function onAdvanceTask(taskId: string, targetStage: "design" | "working") {
+    if (advancingId) return;
+    setAdvancingId(taskId);
+    setError("");
+    setNotice("");
+    try {
+      await request(`/api/opc/pipeline/tasks/${encodeURIComponent(taskId)}/advance`, {
+        method: "POST",
+        body: JSON.stringify({ targetStage }),
+      });
+      setNotice(targetStage === "design" ? "已推入 Design 方案设计并启动调研" : "已跳过设计直接推入 Working 执行");
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "推进任务失败");
+    } finally {
+      setAdvancingId(null);
+    }
+  }
+
+  async function onQuickAdmit(event: FormEvent) {
+    event.preventDefault();
+    if (qfBusy || !qfTitle.trim()) return;
+    setQfBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const herdrFlow: HerdrFlowDispatchParams = {};
+      if (qfFormation !== "auto") herdrFlow.mode = qfFormation;
+      if (qfIsolation !== "auto") herdrFlow.isolation = qfIsolation;
+      if (qfHost !== "auto") herdrFlow.host = qfHost;
+      if (qfVerify.trim()) herdrFlow.verify = qfVerify.trim();
+      if (qfCwd.trim()) herdrFlow.cwd = qfCwd.trim();
+      const res = await request<{ stage?: PipelineStage; autoAdvanced?: boolean }>("/api/opc/pipeline/admit", {
+        method: "POST",
+        body: JSON.stringify({
+          project: qfProject.trim() || "default",
+          title: qfTitle.trim(),
+          description: qfDesc.trim(),
+          verifyCommand: qfVerify.trim() || undefined,
+          originSource: "manual",
+          executorId: qfExecutor === "auto" ? null : qfExecutor,
+          herdrFlow: Object.keys(herdrFlow).length > 0 ? herdrFlow : null,
+          formation: qfFormation,
+          targetHost: qfHost,
+          autoAdvance: false,
+        }),
+      });
+      setQfTitle("");
+      setQfDesc("");
+      setQfVerify("");
+      setQfCwd("");
+      setQuickFormOpen(false);
+      setNotice(`已写入 ${PIPELINE_STAGE_LABELS[res.stage ?? "todo"]}`);
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "快捷建卡失败");
+    } finally {
+      setQfBusy(false);
+    }
+  }
+
+  async function onUpdateDeliverySettings(patch: Partial<Omit<PipelineDeliverySettings, "updatedAt">>) {
+    if (savingDeliverySettings) return;
+    setSavingDeliverySettings(true);
+    setError("");
+    try {
+      await request("/api/opc/pipeline/delivery-settings", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
+      setNotice("已保存全局交付与合并策略（新派发与巡检立即生效）");
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存交付策略失败");
+    } finally {
+      setSavingDeliverySettings(false);
+    }
+  }
+
+  async function onToggleRepoPolicy(
+    repo: string,
+    patch: {
+      protectedRepo?: boolean;
+      autoPush?: boolean;
+      closeoutMode?: RepoCloseoutOverride;
+      qualityGate?: RepoQualityGateOverride;
+      defaultVerifyCommand?: string | null;
+    },
+  ) {
+    if (!repo.trim() || savingPolicyRepo) return;
+    setSavingPolicyRepo(repo);
+    setError("");
+    try {
+      await request("/api/opc/pipeline/repo-policies", {
+        method: "PUT",
+        body: JSON.stringify({ repo: repo.trim(), ...patch }),
+      });
+      setNewPolicyRepo("");
+      setNotice(`已更新仓库「${repo.trim()}」的合并策略`);
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "更新仓库策略失败");
+    } finally {
+      setSavingPolicyRepo(null);
+    }
+  }
+
+  async function onReconcileDirect() {
+    if (reconcilingDirect) return;
+    setReconcilingDirect(true);
+    setError("");
+    try {
+      const res = await request<{
+        checked: number;
+        autoFinished: string[];
+        awaitingCloseout: string[];
+        prOpened: string[];
+      }>("/api/opc/pipeline/reconcile-direct", { method: "POST", body: JSON.stringify({}) });
+      setNotice(
+        `交付巡检完成：核查 ${res.checked} 项 · 自动落 Finish ${res.autoFinished.length} · 待落盘 ${res.awaitingCloseout.length} · PR ${res.prOpened.length}`,
+      );
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "巡检 Herdr 交付状态失败");
+    } finally {
+      setReconcilingDirect(false);
+    }
+  }
+
+  const deliverySettings = board?.deliverySettings ?? DEFAULT_DELIVERY_SETTINGS;
+  const repoPolicyMap = useMemo(
+    () => new Map((board?.repoPolicies ?? []).map((pol) => [pol.repo, pol])),
+    [board?.repoPolicies],
+  );
+  const allPolicyRepos = useMemo(() => {
+    const names = new Set<string>([...(board?.projects ?? []), ...(board?.repoPolicies ?? []).map((p) => p.repo)]);
+    const needle = policySearch.trim().toLowerCase();
+    return [...names]
+      .filter((name) => !needle || name.toLowerCase().includes(needle))
+      .sort((a, b) => {
+        const pa = repoPolicyMap.get(a);
+        const pb = repoPolicyMap.get(b);
+        const aCustomized = Boolean(pa && (pa.closeoutMode !== "inherit" || pa.protectedRepo || pa.autoPush || pa.defaultVerifyCommand));
+        const bCustomized = Boolean(pb && (pb.closeoutMode !== "inherit" || pb.protectedRepo || pb.autoPush || pb.defaultVerifyCommand));
+        if (aCustomized !== bCustomized) return aCustomized ? -1 : 1;
+        return a.localeCompare(b);
+      });
+  }, [board?.projects, board?.repoPolicies, policySearch, repoPolicyMap]);
+
+  // Prune selectedIds when tasks disappear after delete/archive/view-switch/filter/refresh
+  const allLoadedTaskIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!board) return ids;
+    for (const stage of PIPELINE_STAGES) {
+      for (const card of activeStageCards[stage]) ids.add(card.id);
+    }
+    return ids;
+  }, [board, activeStageCards]);
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (allLoadedTaskIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [allLoadedTaskIds]);
+
+  const filteredStages = useMemo(() => {
+    const nowMs = Date.now();
+    const out: Record<PipelineStage, WorkbenchCardItem[]> = {
+      todo: [],
+      design: [],
+      working: [],
+      finish: [],
+    };
+    for (const stage of PIPELINE_STAGES) {
+      const raw = activeStageCards[stage];
+      const cf = colFilters[stage];
+      const needle = cf.search.trim().toLowerCase();
+      const filtered = raw.filter((card) => {
+        if (globalPriorityFilter !== "all" && !matchesPriorityFilter(card.priority, globalPriorityFilter)) return false;
+        if (cf.priority !== "all" && !matchesPriorityFilter(card.priority, cf.priority)) return false;
+        if (globalTimeFilter !== "all" && !matchesTimeFilter(card.updatedAt, globalTimeFilter, nowMs)) return false;
+        if (cf.time !== "all" && !matchesTimeFilter(card.updatedAt, cf.time, nowMs)) return false;
+        if (needle) {
+          const hay = `${card.title}\n${card.project}\n${card.description ?? ""}\n${card.id}`.toLowerCase();
+          if (!hay.includes(needle)) return false;
+        }
+        return true;
+      });
+      const effectiveSort = cf.sort !== "default" ? cf.sort : globalSort;
+      out[stage] = sortCards(filtered, effectiveSort);
+    }
+    return out;
+  }, [activeStageCards, colFilters, globalPriorityFilter, globalTimeFilter, globalSort]);
+
+  const allVisibleIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const stage of PIPELINE_STAGES) {
+      for (const c of filteredStages[stage]) ids.push(c.id);
+    }
+    return ids;
+  }, [filteredStages]);
+
+  function updateColFilter(stage: PipelineStage, patch: Partial<ColumnFilterState>) {
+    setColFilters((prev) => ({ ...prev, [stage]: { ...prev[stage], ...patch } }));
+  }
+
+  function toggleSelectTask(taskId: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+  }
+
+  function toggleSelectColumn(stage: PipelineStage) {
+    const ids = filteredStages[stage].map((c) => c.id);
+    if (ids.length === 0) return;
+    setSelectedIds((prev) => {
+      const allSelected = ids.every((id) => prev.has(id));
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (allSelected) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }
+
+  async function onArchiveTask(card: WorkbenchCardItem, opts?: { rethrow?: boolean }) {
+    if (archivingId || deletingId || batchBusy) return;
+    const startedFilterKey = filterKeyRef.current;
+    setArchivingId(card.id);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request<{ task: PlanningTask; archived: boolean; stage: "finish" }>(
+        `/api/opc/pipeline/tasks/${encodeURIComponent(card.id)}/archive`,
+        { method: "POST" },
+      );
+      if (filterKeyRef.current === startedFilterKey) {
+        seqRef.current += 1;
+        const parsedMeta = extractTaskPipelineMetadata(res.task.metadata, res.task.sourceRef);
+        const archivedCard: WorkbenchCardItem = {
+          ...card,
+          ...res.task,
+          status: "archived",
+          stage: "finish",
+          pipeline: {
+            ...parsedMeta,
+            resolvedRepoPath: card.pipeline.resolvedRepoPath ?? null,
+          },
+        };
+        setBoard((prev) => {
+          if (!prev) return prev;
+          const wasInFinish = prev.stages.finish.some((item) => item.id === card.id);
+          const alreadyArchived = (prev.archived ?? []).some((item) => item.id === card.id);
+          const nextFinish = prev.stages.finish.filter((item) => item.id !== card.id);
+          const nextArchived = [archivedCard, ...(prev.archived ?? []).filter((item) => item.id !== card.id)];
+          return {
+            ...prev,
+            stages: { ...prev.stages, finish: nextFinish },
+            archived: nextArchived,
+            counts: {
+              ...prev.counts,
+              finish: Math.max(0, prev.counts.finish - (wasInFinish ? 1 : 0)),
+              archived: (prev.counts.archived ?? (prev.archived?.length ?? 0)) + (alreadyArchived ? 0 : 1),
+            },
+          };
+        });
+      }
+      setSelectedIds((prev) => {
+        if (!prev.has(card.id)) return prev;
+        const next = new Set(prev);
+        next.delete(card.id);
+        return next;
+      });
+      setNotice(`已归档任务：${card.title.slice(0, 40)}`);
+      await latestLoadBoardRef.current({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "归档任务失败");
+      if (opts?.rethrow) throw err;
+    } finally {
+      setArchivingId(null);
+    }
+  }
+
+  async function onUnarchiveTask(card: WorkbenchCardItem, opts?: { rethrow?: boolean }) {
+    if (archivingId || deletingId || batchBusy) return;
+    const startedFilterKey = filterKeyRef.current;
+    setArchivingId(card.id);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request<{ task: PlanningTask; archived: boolean; stage: "finish" }>(
+        `/api/opc/pipeline/tasks/${encodeURIComponent(card.id)}/unarchive`,
+        { method: "POST" },
+      );
+      if (filterKeyRef.current === startedFilterKey) {
+        seqRef.current += 1;
+        const parsedMeta = extractTaskPipelineMetadata(res.task.metadata, res.task.sourceRef);
+        const restoredCard: WorkbenchCardItem = {
+          ...card,
+          ...res.task,
+          stage: "finish",
+          pipeline: {
+            ...parsedMeta,
+            resolvedRepoPath: card.pipeline.resolvedRepoPath ?? null,
+          },
+        };
+        setBoard((prev) => {
+          if (!prev) return prev;
+          const wasArchived = (prev.archived ?? []).some((item) => item.id === card.id);
+          const alreadyInFinish = prev.stages.finish.some((item) => item.id === card.id);
+          const nextArchived = (prev.archived ?? []).filter((item) => item.id !== card.id);
+          const nextFinish = [restoredCard, ...prev.stages.finish.filter((item) => item.id !== card.id)];
+          return {
+            ...prev,
+            stages: { ...prev.stages, finish: nextFinish },
+            archived: nextArchived,
+            counts: {
+              ...prev.counts,
+              finish: prev.counts.finish + (alreadyInFinish ? 0 : 1),
+              archived: Math.max(0, (prev.counts.archived ?? (prev.archived?.length ?? 0)) - (wasArchived ? 1 : 0)),
+            },
+          };
+        });
+      }
+      setSelectedIds((prev) => {
+        if (!prev.has(card.id)) return prev;
+        const next = new Set(prev);
+        next.delete(card.id);
+        return next;
+      });
+      setNotice(`已恢复到已完成：${card.title.slice(0, 40)}`);
+      await latestLoadBoardRef.current({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "取消归档失败");
+      if (opts?.rethrow) throw err;
+    } finally {
+      setArchivingId(null);
+    }
+  }
+
+  async function onDeleteSingleTask(card: WorkbenchCardItem) {
+    if (deletingId || batchBusy) return;
+    if (!window.confirm(`确定删除任务「${card.title.slice(0, 60)}」？此操作不可恢复。`)) return;
+    setDeletingId(card.id);
+    setError("");
+    setNotice("");
+    try {
+      await request(`/api/opc/pipeline/tasks/${encodeURIComponent(card.id)}`, { method: "DELETE" });
+      setSelectedIds((prev) => {
+        if (!prev.has(card.id)) return prev;
+        const next = new Set(prev);
+        next.delete(card.id);
+        return next;
+      });
+      if (selectedTaskId === card.id) setSelectedTaskId(null);
+      setNotice(`已删除任务：${card.title.slice(0, 40)}`);
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "删除任务失败");
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  async function onBatchDelete() {
+    if (batchBusy || selectedIds.size === 0) return;
+    const ids = [...selectedIds];
+    if (!window.confirm(`确定批量删除已选中的 ${ids.length} 个任务？此操作不可恢复。`)) return;
+    setBatchBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request<{ deletedIds: string[]; failedIds: Array<{ id: string; message: string }> }>(
+        "/api/opc/pipeline/tasks/batch-delete",
+        { method: "POST", body: JSON.stringify({ taskIds: ids }) },
+      );
+      setSelectedIds(new Set());
+      if (selectedTaskId && res.deletedIds.includes(selectedTaskId)) setSelectedTaskId(null);
+      setNotice(
+        `批量删除完成：已删 ${res.deletedIds.length} 项${res.failedIds.length > 0 ? `，失败 ${res.failedIds.length} 项` : ""}`,
+      );
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "批量删除失败");
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  async function onBatchMoveStage(targetStage: PipelineStage) {
+    if (batchBusy || selectedIds.size === 0) return;
+    const ids = [...selectedIds];
+    setBatchBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request<{ updatedIds: string[]; failedIds: Array<{ id: string; message: string }> }>(
+        "/api/opc/pipeline/tasks/batch-stage",
+        { method: "POST", body: JSON.stringify({ taskIds: ids, targetStage }) },
+      );
+      setSelectedIds(new Set());
+      setNotice(
+        `已批量移入 ${PIPELINE_STAGE_LABELS[targetStage]}：${res.updatedIds.length} 项${res.failedIds.length > 0 ? `，失败 ${res.failedIds.length} 项` : ""}`,
+      );
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "批量流转状态失败");
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  function renderCard(card: WorkbenchCardItem) {
+    const p = card.pipeline;
+    const design = p.design;
+    const exec = p.execution;
+    const direct = p.directDispatch;
+    const isBlocked = exec?.subphase === "blocked" || direct?.status === "blocked" || card.status === "failed";
+    const isArchived = isArchivedTaskStatus(card.status);
+    const isSelected = selectedIds.has(card.id);
+    const prioTier = priorityTierOf(card.priority);
+    const updatedFmt = formatUpdatedDate(card.updatedAt);
+    const timeLabel = isArchived && p.archivedAt
+      ? { prefix: "归档", titlePrefix: "归档时间", fmt: formatUpdatedDate(p.archivedAt) }
+      : { prefix: "更新", titlePrefix: "最后更新", fmt: updatedFmt };
+    const unansweredCount = (design?.questions ?? []).filter((q) => !q.answer).length;
+    const qaMax = Math.max(1, exec?.qa?.maxRounds ?? 10);
+    const qaRound = exec?.qa?.round ?? 0;
+    const qaPct = Math.min(100, Math.round((qaRound / qaMax) * 100));
+    const configuredMode = exec?.resolvedMode ?? p.herdrFlow?.mode ?? (p.formation !== "auto" ? p.formation : null);
+    const executorBadge =
+      direct?.executorName ??
+      (p.executorId ? executors.find((e) => e.id === p.executorId)?.name ?? p.executorId : null);
+
+    return (
+      <article
+        key={card.id}
+        className={`ewb-card is-prio-${prioTier}${isBlocked ? " is-blocked" : ""}${isSelected ? " is-selected" : ""}${isArchived ? " is-archived" : ""}`}
+        data-task-id={card.id}
+        data-priority-tier={prioTier}
+        data-blocked={isBlocked ? "true" : undefined}
+        data-archived={isArchived ? "true" : undefined}
+        data-selected={isSelected ? "true" : undefined}
+        onClick={() => setSelectedTaskId(card.id)}
+        style={{ cursor: "pointer" }}
+      >
+        <div className="ewb-card-top">
+          <input
+            type="checkbox"
+            className="ewb-card-check"
+            aria-label={`选中任务 ${card.title}`}
+            checked={isSelected}
+            onClick={(e) => e.stopPropagation()}
+            onChange={() => toggleSelectTask(card.id)}
+          />
+          <span className="ewb-card-title" title={card.title}>{card.title}</span>
+          <button
+            type="button"
+            className="ewb-card-del"
+            aria-label={`删除任务 ${card.title}`}
+            title="删除此任务"
+            disabled={deletingId === card.id || archivingId === card.id || batchBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              void onDeleteSingleTask(card);
+            }}
+          >
+            {deletingId === card.id ? "…" : "×"}
+          </button>
+        </div>
+
+        <div className="ewb-card-meta">
+          <span className={`ewb-prio-pill is-${prioTier}`}>P{card.priority}</span>
+          <span className="ewb-card-project" title={card.project}>{card.project}</span>
+          <span className="ewb-card-date" title={`${timeLabel.titlePrefix}：${timeLabel.fmt.full}`}>
+            {timeLabel.prefix} {timeLabel.fmt.short}
+          </span>
+        </div>
+
+        <div className="ewb-card-badges">
+          <span className="ewb-badge is-origin">{TASK_ORIGIN_SOURCE_LABELS[p.originSource]}</span>
+          {p.protectedRepo ? <span className="ewb-badge is-warn">受保护仓 · PR</span> : null}
+          {executorBadge && <span className="ewb-badge is-node">{executorBadge}</span>}
+          {configuredMode && configuredMode !== "auto" && (
+            <span className="ewb-badge is-formation">{shortFormation(configuredMode)}</span>
+          )}
+          {card.stage === "todo" && p.focusGateStatus === "deferred" && (
+            <span className="ewb-badge is-focus-deferred" title={p.focusGateReason ?? undefined}>
+              Focus Gate 暂缓
+            </span>
+          )}
+          {card.stage === "todo" && p.focusGateStatus === "allowed" && (
+            <span className="ewb-badge is-ok">主攻矛头</span>
+          )}
+
+          {card.stage === "design" && (
+            <>
+              <span className="ewb-badge is-design">
+                {DESIGN_STATUS_TEXT[design?.status ?? "researching"] ?? "方案设计中"}
+              </span>
+              {unansweredCount > 0 && (
+                <span className="ewb-badge is-warn">待答 {unansweredCount} 题</span>
+              )}
+              {design?.plannotatorUrl && (
+                <span className="ewb-badge is-node">Plannotator 已同步</span>
+              )}
+            </>
+          )}
+
+          {card.stage === "working" && direct && (
+            <>
+              <span
+                className={`ewb-badge ${
+                  direct.delivery?.state === "verify_failed" || direct.status === "failed"
+                    ? "is-bad"
+                    : direct.delivery?.state === "awaiting_closeout" || direct.status === "blocked"
+                      ? "is-warn"
+                      : direct.delivery?.state === "pr_open"
+                        ? "is-node"
+                        : direct.status === "done"
+                          ? "is-ok"
+                          : "is-qa"
+                }`}
+              >
+                {direct.delivery?.state === "verify_failed"
+                  ? "复验未通过"
+                  : direct.delivery?.state === "awaiting_closeout"
+                    ? "待落盘合并"
+                    : direct.delivery?.state === "pr_open"
+                      ? "PR 待合"
+                      : direct.status === "blocked"
+                        ? "需确认"
+                        : direct.status === "failed"
+                          ? "异常"
+                          : direct.status === "done"
+                            ? "已完成"
+                            : "Herdr 运行中"}
+              </span>
+              {direct.delivery?.pendingRunId && <span className="ewb-badge is-warn">{direct.delivery.pendingRunId}</span>}
+              {direct.herdrTerminal && <span className="ewb-badge">终端 {direct.herdrTerminal}</span>}
+              {direct.herdrSpaceName && <span className="ewb-badge is-node">{direct.herdrSpaceName}</span>}
+            </>
+          )}
+
+          {card.stage === "working" && !direct && (
+            <>
+              <span className={`ewb-badge ${isBlocked ? "is-bad" : exec?.subphase === "awaiting_pr" ? "is-warn" : "is-qa"}`}>
+                {WORKING_SUBPHASE_LABELS[exec?.subphase ?? (card.status === "pr_open" ? "awaiting_pr" : card.status === "failed" ? "blocked" : "executing")]}
+              </span>
+              {(exec?.activeNodes ?? []).slice(0, 3).map((node) => (
+                <span key={node} className="ewb-badge is-node">{node}</span>
+              ))}
+              {exec && (
+                <span className="ewb-badge is-qa">
+                  把关 {qaRound}/{qaMax} 轮
+                </span>
+              )}
+              {(exec?.qa?.escalations?.length ?? 0) > 0 && (
+                <span className="ewb-badge is-warn">已升档 ×{exec?.qa.escalations.length}</span>
+              )}
+            </>
+          )}
+
+          {card.stage === "finish" && isArchived && (
+            <>
+              <span className="ewb-badge is-archived">已归档</span>
+              {(exec?.closeout?.commitSha ?? direct?.delivery?.commitSha) && (
+                <span className="ewb-badge">{(exec?.closeout?.commitSha ?? direct?.delivery?.commitSha)!.slice(0, 7)}</span>
+              )}
+            </>
+          )}
+
+          {card.stage === "finish" && !isArchived && (
+            <>
+              <span className="ewb-badge is-ok">
+                {direct?.delivery?.state === "merged"
+                  ? "已自动合并"
+                  : direct
+                    ? "已完成"
+                    : exec?.closeout?.policy === "open_pr" || card.prUrl
+                      ? "PR 已交付"
+                      : "已直合主分支"}
+              </span>
+              {exec?.closeout &&
+                exec.closeout.cleanedWorktrees &&
+                exec.closeout.cleanedBranches &&
+                exec.closeout.cleanedTempDirs &&
+                exec.closeout.cleanedTerminals && (
+                  <span className="ewb-badge is-ok">已清场</span>
+                )}
+              {(exec?.closeout?.commitSha ?? direct?.delivery?.commitSha) && (
+                <span className="ewb-badge">{(exec?.closeout?.commitSha ?? direct?.delivery?.commitSha)!.slice(0, 7)}</span>
+              )}
+            </>
+          )}
+        </div>
+
+        {card.stage === "working" && exec && qaRound > 0 && (
+          <div className="ewb-meter" title={`QA/Audit 自动把关第 ${qaRound} / ${qaMax} 轮`}>
+            <span style={{ "--progress": `${qaPct}%` } as CSSProperties} />
+          </div>
+        )}
+
+        {card.stage === "todo" && (
+          <div className="ewb-card-actions" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="ewb-btn-forest"
+              disabled={advancingId === card.id}
+              onClick={() => void onAdvanceTask(card.id, "working")}
+            >
+              {advancingId === card.id ? "发送中…" : "发到 Herdr"}
+            </button>
+            <button
+              type="button"
+              disabled={advancingId === card.id}
+              onClick={() => void onAdvanceTask(card.id, "design")}
+            >
+              先做 Design
+            </button>
+          </div>
+        )}
+
+        {card.stage === "design" && (
+          <div className="ewb-card-actions" onClick={(e) => e.stopPropagation()}>
+            <button type="button" className="ewb-btn-primary" onClick={() => setSelectedTaskId(card.id)}>
+              {unansweredCount > 0 ? `回答 grill-me (${unansweredCount})` : "审阅设计稿并拍板"}
+            </button>
+          </div>
+        )}
+
+        {card.stage === "finish" && !isArchived && (
+          <div className="ewb-card-actions" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="ewb-btn-archive"
+              aria-label={`归档任务 ${card.title}`}
+              disabled={archivingId === card.id || deletingId === card.id || batchBusy}
+              onClick={() => void onArchiveTask(card)}
+            >
+              {archivingId === card.id ? "归档中…" : "归档"}
+            </button>
+          </div>
+        )}
+
+        {card.stage === "finish" && isArchived && (
+          <div className="ewb-card-actions" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="ewb-btn-unarchive"
+              aria-label={`恢复任务 ${card.title} 到已完成`}
+              disabled={archivingId === card.id || deletingId === card.id || batchBusy}
+              onClick={() => void onUnarchiveTask(card)}
+            >
+              {archivingId === card.id ? "恢复中…" : "恢复到已完成"}
+            </button>
+          </div>
+        )}
+      </article>
+    );
+  }
+
+  return (
+    <section className="zo-product ewb-page" data-testid="execution-workbench">
+      {/* Pinned Top Dock: Topbar + Intake Dialog + Filters + Contextual Bulk Bar */}
+      <div className="ewb-pinned-top">
+      {/* Compact Top Control Strip */}
+      <header className="ewb-topbar">
+        <div className="ewb-topbar-main">
+          {nav}
+          <div>
+            <p className="ewb-kicker">OPC · Execution Workbench v2</p>
+            <h1>统一执行工作台</h1>
+          </div>
+        </div>
+        <div className="ewb-pills">
+          <button
+            type="button"
+            className={`ewb-switch${autopilotEnabled ? " is-on" : ""}`}
+            role="switch"
+            aria-checked={autopilotEnabled}
+            aria-label={autopilotEnabled ? "关闭自动演化" : "开启自动演化"}
+            disabled={togglingAutopilot}
+            onClick={() => void onToggleAutopilot()}
+            title={autopilotEnabled ? "自动演化已开启（点击暂停）" : "自动演化已暂停（点击开启）"}
+          >
+            <span className="ewb-switch-knob" />
+          </button>
+          <button type="button" className="ewb-pill-btn ewb-btn-forest" disabled={ticking} onClick={() => void onRunAutopilotTick()}>
+            {ticking ? "巡检中…" : "⚡ 跑一轮"}
+          </button>
+          <button
+            type="button"
+            className="ewb-pill-btn"
+            aria-pressed={fleetOpen}
+            onClick={() => { setFleetOpen((v) => !v); setPolicyOpen(false); }}
+          >
+            机器池 {onlineNodes.length}/{fleetNodes.length || 1} 在线
+          </button>
+          <span className="ewb-badge is-ok">
+            {executors.length > 0
+              ? `本机 Agent ${executors.filter((e) => e.kind === "coding_agent").length} · Bot ${executors.filter((e) => e.kind === "bot").length}`
+              : agentPool ? `Agent ${agentPool.eligibleAgents}/${agentPool.totalAgents} 可用` : "就绪"}
+          </span>
+          <button type="button" className="ewb-pill-btn" disabled={syncingGtm} onClick={() => void onSyncGtm()}>
+            {syncingGtm ? "同步中…" : "GTM 雷达同步"}
+          </button>
+          <button
+            type="button"
+            className="ewb-pill-btn"
+            aria-pressed={policyOpen}
+            onClick={() => { setPolicyOpen((v) => !v); setFleetOpen(false); }}
+          >
+            交付与合并策略 · {shortCloseoutSummary(deliverySettings)}
+          </button>
+        </div>
+      </header>
+
+      {error ? <p className="ewb-banner is-error" role="alert">{error}</p> : null}
+      {notice ? <p className="ewb-banner is-ok" role="status">{notice}</p> : null}
+
+      {/* Expandable Fleet Nodes Popover */}
+      {fleetOpen && (
+        <section className="ewb-popover" aria-label="多机算力池与 hflow v2 节点">
+          <div className="ewb-intake-head">
+            <h3>多机执行节点（零守护进程 SSH + tmux / 本机 Herdr）</h3>
+            <div className="ewb-pills">
+              <button type="button" disabled={probingFleet} onClick={() => void onProbeFleet()}>
+                {probingFleet ? "探测中…" : "刷新探测"}
+              </button>
+              <button type="button" className="ewb-btn-primary" disabled={syncingHflow} onClick={() => void onSyncHflowNodes()}>
+                {syncingHflow ? "同步中…" : "同步 hflow v2 到全节点"}
+              </button>
+              {onOpenPage && (
+                <button type="button" onClick={() => onOpenPage("operations-department")}>
+                  机器与服务控制台 ↗
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="ewb-grid-3">
+            {fleetNodes.length === 0 ? (
+              <p className="ewb-empty">暂无节点数据，点击「刷新探测」扫描本机与 ~/.ssh/config。</p>
+            ) : (
+              fleetNodes.map((node) => (
+                <div key={node.id} className="ewb-card">
+                  <div className="ewb-card-top">
+                    <strong>{node.hostAlias}</strong>
+                    <span className={`ewb-badge ${node.online ? "is-ok" : "is-bad"}`}>
+                      {node.online ? (node.isLocal ? "本机 Herdr" : "SSH 在线") : "离线"}
+                    </span>
+                  </div>
+                  <div className="ewb-card-meta">
+                    <span>{node.os || "linux"}</span>
+                    {node.ncpu ? <span>· {node.ncpu} 核</span> : null}
+                    {node.load1 !== null ? <span>· 负载 {node.load1}</span> : null}
+                    {node.gpus.length > 0 ? <span>· {node.gpus.length}×GPU</span> : null}
+                  </div>
+                  {node.availableClis.length > 0 && (
+                    <div className="ewb-card-badges">
+                      {node.availableClis.map((cli) => (
+                        <span key={cli} className="ewb-badge is-node">{cli}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Expandable Delivery, Quality-Gate & Auto-Merge Policy Center */}
+      {policyOpen && (
+        <section className="ewb-popover ewb-policy-center" aria-label="交付与自动合并策略配置">
+          <div className="ewb-intake-head">
+            <div>
+              <h3>交付与自动合并策略中心</h3>
+              <p className="ewb-policy-sub">
+                派发到 Herdr 时自动注入授权与质量门禁，并在后台每 25 秒巡检回流，保障正确的前提下自动合并并落入 Finish。
+              </p>
+            </div>
+            <div className="ewb-pills">
+              <button type="button" disabled={reconcilingDirect} onClick={() => void onReconcileDirect()}>
+                {reconcilingDirect ? "巡检中…" : "立即巡检已合入任务"}
+              </button>
+              <button type="button" onClick={() => setPolicyOpen(false)}>收起</button>
+            </div>
+          </div>
+
+          <div className="ewb-policy-global">
+            <div className="ewb-grid-2">
+              <label>
+                全局默认合并策略（未单独配置的仓库生效）
+                <select
+                  aria-label="全局默认合并策略"
+                  value={deliverySettings.defaultCloseoutMode}
+                  disabled={savingDeliverySettings}
+                  onChange={(e) => void onUpdateDeliverySettings({ defaultCloseoutMode: e.target.value as DeliveryCloseoutMode })}
+                >
+                  {DELIVERY_CLOSEOUT_MODES.map((m) => (
+                    <option key={m} value={m}>{DELIVERY_CLOSEOUT_LABELS[m]}</option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                正确性质量门禁（合并前提）
+                <select
+                  aria-label="正确性质量门禁"
+                  value={deliverySettings.qualityGate}
+                  disabled={savingDeliverySettings}
+                  onChange={(e) => void onUpdateDeliverySettings({ qualityGate: e.target.value as DeliveryQualityGate })}
+                >
+                  {DELIVERY_QUALITY_GATES.map((g) => (
+                    <option key={g} value={g}>{DELIVERY_QUALITY_GATE_LABELS[g]}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="ewb-policy-toggles">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={deliverySettings.fallbackAuditOnError}
+                  disabled={savingDeliverySettings}
+                  onChange={(e) => void onUpdateDeliverySettings({ fallbackAuditOnError: e.target.checked })}
+                />
+                <span>审计模型遇 502 / 限流自动切换健康异构模型补审</span>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={deliverySettings.autoSyncFinish}
+                  disabled={savingDeliverySettings}
+                  onChange={(e) => void onUpdateDeliverySettings({ autoSyncFinish: e.target.checked })}
+                />
+                <span>检测到已提交合并后自动同步 Commit 并落入 Finish</span>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={deliverySettings.autoFallbackApply}
+                  disabled={savingDeliverySettings}
+                  onChange={(e) => void onUpdateDeliverySettings({ autoFallbackApply: e.target.checked })}
+                />
+                <span>Agent 停在 hflow plan_ready 时，OPC OS 复跑验收全绿自动兜底 --apply</span>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={deliverySettings.autoCleanupHerdrTab}
+                  disabled={savingDeliverySettings}
+                  onChange={(e) => void onUpdateDeliverySettings({ autoCleanupHerdrTab: e.target.checked })}
+                />
+                <span>任务完成后自动关闭之前开启的 Herdr Tab（防止窗口堆积）</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="ewb-policy-repos-head">
+            <strong>按仓库单独覆写（共 {allPolicyRepos.length} 个仓库）</strong>
+            <div className="ewb-pills">
+              <input
+                aria-label="筛选仓库"
+                value={policySearch}
+                placeholder="筛选仓库名…"
+                onChange={(e) => setPolicySearch(e.target.value)}
+                style={{ width: 170 }}
+              />
+              <input
+                list="ewb-policy-repos"
+                value={newPolicyRepo}
+                placeholder="新增仓库如 owner/repo"
+                onChange={(e) => setNewPolicyRepo(e.target.value)}
+                style={{ width: 190 }}
+              />
+              <datalist id="ewb-policy-repos">
+                {projects.map((p) => <option key={p} value={p} />)}
+              </datalist>
+              <button
+                type="button"
+                className="ewb-btn-primary"
+                disabled={!newPolicyRepo.trim() || Boolean(savingPolicyRepo)}
+                onClick={() => void onToggleRepoPolicy(newPolicyRepo, { closeoutMode: "open_pr", protectedRepo: true })}
+              >
+                添加为保护仓
+              </button>
+            </div>
+          </div>
+
+          <div className="ewb-repo-policy-list">
+            {allPolicyRepos.length === 0 ? (
+              <p className="ewb-empty">暂无已识别项目，所有仓库默认遵循上方全局策略。</p>
+            ) : (
+              allPolicyRepos.slice(0, 30).map((repoName) => {
+                const pol = repoPolicyMap.get(repoName);
+                const badge = effectiveRepoBadge(pol, deliverySettings);
+                const currentOverride: RepoCloseoutOverride = pol?.closeoutMode ?? "inherit";
+                const verifyVal = verifyDrafts[repoName] ?? pol?.defaultVerifyCommand ?? "";
+                const busyThis = savingPolicyRepo === repoName;
+                return (
+                  <div key={repoName} className="ewb-repo-policy-row">
+                    <div className="ewb-repo-policy-name">
+                      <strong>{repoName}</strong>
+                      <span className={`ewb-badge ${badge.cls}`}>{badge.label}</span>
+                    </div>
+                    <select
+                      aria-label={`${repoName} 合并策略`}
+                      value={currentOverride}
+                      disabled={busyThis}
+                      onChange={(e) =>
+                        void onToggleRepoPolicy(repoName, { closeoutMode: e.target.value as RepoCloseoutOverride })
+                      }
+                    >
+                      {REPO_CLOSEOUT_OVERRIDES.map((ov) => (
+                        <option key={ov} value={ov}>{REPO_CLOSEOUT_OVERRIDE_LABELS[ov]}</option>
+                      ))}
+                    </select>
+                    <input
+                      aria-label={`${repoName} 默认验收命令`}
+                      value={verifyVal}
+                      disabled={busyThis}
+                      placeholder="默认验收命令，如 npm test"
+                      onChange={(e) => setVerifyDrafts((prev) => ({ ...prev, [repoName]: e.target.value }))}
+                      onBlur={() => {
+                        const trimmed = verifyVal.trim();
+                        if (trimmed !== (pol?.defaultVerifyCommand ?? "")) {
+                          void onToggleRepoPolicy(repoName, { defaultVerifyCommand: trimmed || null });
+                        }
+                      }}
+                    />
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Always-Visible Conversational Single Entry (collapsible on demand) */}
+      {!intakeCollapsed && (
+        <div className="ewb-intake-wrap">
+          <IntakeChatBar
+            projects={projects}
+            fleetNodes={fleetNodes}
+            executors={executors}
+            defaultExecutorId={defaultExecutorId}
+            herdrMachines={herdrMachines}
+            onTaskAdmitted={() => loadBoard({ silent: true })}
+            onSelectTask={(taskId) => setSelectedTaskId(taskId)}
+            onOpenQuickForm={() => setQuickFormOpen((v) => !v)}
+          />
+        </div>
+      )}
+
+      {/* Collapsible Quick Structured Form */}
+      {quickFormOpen && (
+        <section className="ewb-popover" aria-label="快捷结构化填单">
+          <div className="ewb-intake-head">
+            <h3>快捷填单入队</h3>
+            <div className="ewb-pills">
+              {onOpenPage && (
+                <button type="button" onClick={() => onOpenPage("dispatch-legacy")}>
+                  打开多仓 DAG / 吸收边高级表单 ↗
+                </button>
+              )}
+              <button type="button" onClick={() => setQuickFormOpen(false)}>收起</button>
+            </div>
+          </div>
+          <form className="ewb-quick-form" onSubmit={onQuickAdmit}>
+            <label>
+              目标仓库 / 项目
+              <input list="ewb-qf-projects" value={qfProject} placeholder="owner/repo 或项目名" onChange={(e) => setQfProject(e.target.value)} />
+              <datalist id="ewb-qf-projects">
+                {projects.map((p) => <option key={p} value={p} />)}
+              </datalist>
+            </label>
+            <label>
+              任务标题
+              <input required value={qfTitle} placeholder="简明任务目标" onChange={(e) => setQfTitle(e.target.value)} />
+            </label>
+            <label>
+              执行者（可选，默认自动）
+              <select value={qfExecutor} onChange={(e) => setQfExecutor(e.target.value)}>
+                <option value="auto">自动选择本机默认 Agent</option>
+                {executors.filter((e) => e.kind === "coding_agent").length > 0 && (
+                  <optgroup label="本机 Coding Agent">
+                    {executors.filter((e) => e.kind === "coding_agent").map((e) => (
+                      <option key={e.id} value={e.id}>{e.name}</option>
+                    ))}
+                  </optgroup>
+                )}
+                {executors.filter((e) => e.kind === "bot").length > 0 && (
+                  <optgroup label="常驻 Bot（Agent Home）">
+                    {executors.filter((e) => e.kind === "bot").map((e) => (
+                      <option key={e.id} value={e.id}>{e.name}</option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </label>
+            <label style={{ flex: "1 1 100%" }}>
+              需求描述
+              <textarea rows={2} value={qfDesc} placeholder="直接说明目标、约束或现象" onChange={(e) => setQfDesc(e.target.value)} />
+            </label>
+            <details className="ewb-optional-params" style={{ flex: "1 1 100%" }}>
+              <summary>
+                <span>herdr-flow 可选参数</span>
+                <span className="ewb-optional-hint">全部可选，留空自动</span>
+              </summary>
+              <div className="ewb-grid-2 ewb-optional-grid">
+                <label>
+                  队形（mode）
+                  <select value={qfFormation} onChange={(e) => setQfFormation(e.target.value as FormationMode)}>
+                    <option value="auto">不指定（自动）</option>
+                    {FORMATION_MODES.filter((m) => m !== "auto").map((m) => (
+                      <option key={m} value={m}>{FORMATION_MODE_LABELS[m]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  隔离（isolation）
+                  <select value={qfIsolation} onChange={(e) => setQfIsolation(e.target.value as HerdrIsolationMode)}>
+                    {HERDR_ISOLATION_MODES.map((iso) => (
+                      <option key={iso} value={iso}>{HERDR_ISOLATION_LABELS[iso]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  主机（host）
+                  <select value={qfHost} onChange={(e) => setQfHost(e.target.value)}>
+                    <option value="auto">不指定（本机 Herdr）</option>
+                    <option value="local">local</option>
+                    {[...new Set([...herdrMachines, ...fleetNodes.filter((n) => !n.isLocal).map((n) => n.hostAlias)])]
+                      .filter((h) => h && h !== "local" && h !== "auto")
+                      .map((h) => <option key={h} value={h}>{h}</option>)}
+                  </select>
+                </label>
+                <label>
+                  验收命令（verify）
+                  <input value={qfVerify} placeholder="例如 npm test" onChange={(e) => setQfVerify(e.target.value)} />
+                </label>
+                <label style={{ gridColumn: "1 / -1" }}>
+                  工作目录覆盖（cwd）
+                  <input value={qfCwd} placeholder="留空自动识别项目目录" onChange={(e) => setQfCwd(e.target.value)} />
+                </label>
+              </div>
+            </details>
+            <button type="submit" className="ewb-btn-primary" disabled={qfBusy || !qfTitle.trim()}>
+              {qfBusy ? "入队中…" : "加入 Todo 看板"}
+            </button>
+          </form>
+        </section>
+      )}
+
+      {/* Filter Bar */}
+      <div className="ewb-filters">
+        <div className="ewb-filter-chips" role="group" aria-label="按来源筛选">
+          {ORIGIN_FILTER_OPTIONS.map((opt) => (
+            <button
+              key={opt.key || "all"}
+              type="button"
+              aria-pressed={originFilter === opt.key}
+              onClick={() => setOriginFilter(opt.key)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+        <div className="ewb-pills ewb-filter-controls">
+          <select
+            aria-label="按项目筛选"
+            value={projectFilter}
+            onChange={(e) => setProjectFilter(e.target.value)}
+            style={{ width: "auto", minWidth: 128 }}
+          >
+            <option value="">全部项目 ({projects.length})</option>
+            {projects.map((p) => <option key={p} value={p}>{p}</option>)}
+          </select>
+          <select
+            aria-label="按优先级筛选"
+            value={globalPriorityFilter}
+            onChange={(e) => setGlobalPriorityFilter(e.target.value as PriorityFilterKey)}
+            style={{ width: "auto", minWidth: 112 }}
+          >
+            {PRIORITY_FILTER_OPTIONS.map((opt) => (
+              <option key={opt.key} value={opt.key}>{opt.label}</option>
+            ))}
+          </select>
+          <select
+            aria-label="按更新时间筛选"
+            value={globalTimeFilter}
+            onChange={(e) => setGlobalTimeFilter(e.target.value as TimeFilterKey)}
+            style={{ width: "auto", minWidth: 102 }}
+          >
+            {TIME_FILTER_OPTIONS.map((opt) => (
+              <option key={opt.key} value={opt.key}>{opt.label}</option>
+            ))}
+          </select>
+          <select
+            aria-label="全局排序"
+            value={globalSort}
+            onChange={(e) => setGlobalSort(e.target.value as SortKey)}
+            style={{ width: "auto", minWidth: 132 }}
+          >
+            {SORT_OPTIONS.map((opt) => (
+              <option key={opt.key} value={opt.key}>{opt.label}</option>
+            ))}
+          </select>
+          <input
+            aria-label="搜索任务"
+            value={search}
+            placeholder="全局搜索标题或项目…"
+            onChange={(e) => setSearch(e.target.value)}
+            style={{ width: 165 }}
+          />
+          <button type="button" onClick={() => void loadBoard()}>刷新</button>
+          <button
+            type="button"
+            aria-pressed={intakeCollapsed}
+            onClick={() => setIntakeCollapsed((v) => !v)}
+            title={intakeCollapsed ? "展开顶部对话派发框" : "临时折叠对话派发框以留出更多列表空间"}
+          >
+            {intakeCollapsed ? "展开对话 ▾" : "收起对话 ▴"}
+          </button>
+        </div>
+      </div>
+
+      {/* Contextual Bulk Action Bar (appears when >=1 card selected) */}
+      {selectedIds.size > 0 && (
+        <div className="ewb-bulk-bar" role="region" aria-label="批量任务操作">
+          <div className="ewb-bulk-left">
+            <strong className="ewb-bulk-count">已选 {selectedIds.size} 项</strong>
+            <button
+              type="button"
+              disabled={batchBusy || allVisibleIds.length === 0}
+              onClick={() => setSelectedIds(new Set(allVisibleIds))}
+            >
+              全选可见 ({allVisibleIds.length})
+            </button>
+            <button type="button" disabled={batchBusy} onClick={() => setSelectedIds(new Set())}>
+              取消选择
+            </button>
+          </div>
+          <div className="ewb-bulk-actions">
+            <span className="ewb-bulk-label">批量移至：</span>
+            {PIPELINE_STAGES.map((target) => (
+              <button
+                key={target}
+                type="button"
+                disabled={batchBusy}
+                onClick={() => void onBatchMoveStage(target)}
+              >
+                → {target === "todo" ? "Todo" : target === "design" ? "Design" : target === "working" ? "Working" : "Finish"}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="ewb-btn-danger"
+              disabled={batchBusy}
+              onClick={() => void onBatchDelete()}
+            >
+              {batchBusy ? "处理中…" : `批量删除 (${selectedIds.size})`}
+            </button>
+          </div>
+        </div>
+      )}
+      </div>
+
+      {/* 4-Stage Perspective Kanban Board (independently scrollable columns) */}
+      {loading && !board ? (
+        <p className="ewb-empty" role="status">正在加载统一执行工作台…</p>
+      ) : (
+        <div className="ewb-board" data-testid="four-stage-board">
+          {PIPELINE_STAGES.map((stage) => {
+            const rawCards = activeStageCards[stage];
+            const cards = filteredStages[stage];
+            const cf = colFilters[stage];
+            const hasColFilter = Boolean(cf.search.trim() || cf.priority !== "all" || cf.time !== "all" || cf.sort !== "default");
+            const selectedInCol = cards.filter((c) => selectedIds.has(c.id)).length;
+            const allInColSelected = cards.length > 0 && selectedInCol === cards.length;
+            const isFinishArchivedView = stage === "finish" && finishView === "archived";
+            const stageTitle = isFinishArchivedView ? "Finish · 已归档" : PIPELINE_STAGE_LABELS[stage];
+            return (
+              <section
+                key={stage}
+                className="ewb-col"
+                data-stage={stage}
+                data-finish-view={stage === "finish" ? finishView : undefined}
+                aria-label={stageTitle}
+              >
+                <div className="ewb-col-head-wrap">
+                  <header className="ewb-col-head">
+                    <div className="ewb-col-title-group">
+                      <input
+                        type="checkbox"
+                        className="ewb-col-check"
+                        aria-label={`全选 ${stageTitle} 列`}
+                        checked={allInColSelected}
+                        ref={(el) => {
+                          if (el) el.indeterminate = selectedInCol > 0 && !allInColSelected;
+                        }}
+                        disabled={cards.length === 0}
+                        onChange={() => toggleSelectColumn(stage)}
+                      />
+                      <h2>{stageTitle}</h2>
+                    </div>
+                    <div className="ewb-col-head-right">
+                      <span className="ewb-col-count" title={cards.length !== rawCards.length ? `已筛选 ${cards.length} / 共 ${rawCards.length}` : undefined}>
+                        {cards.length !== rawCards.length ? `${cards.length}/${rawCards.length}` : cards.length}
+                      </span>
+                      <select
+                        className="ewb-col-mini-select"
+                        aria-label={`${stageTitle} 组内排序`}
+                        value={cf.sort}
+                        onChange={(e) => updateColFilter(stage, { sort: e.target.value as SortKey })}
+                      >
+                        {SORT_OPTIONS.map((opt) => (
+                          <option key={opt.key} value={opt.key}>{opt.short}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </header>
+                  {stage === "finish" && (
+                    <div
+                      className="ewb-finish-tabs"
+                      role="tablist"
+                      aria-label="完成列表视图切换"
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
+                          e.preventDefault();
+                          const nextView: FinishListView =
+                            e.key === "Home"
+                              ? "completed"
+                              : e.key === "End"
+                                ? "archived"
+                                : finishView === "completed"
+                                  ? "archived"
+                                  : "completed";
+                          setFinishView(nextView);
+                          (nextView === "completed" ? finishCompletedTabRef : finishArchivedTabRef).current?.focus();
+                        }
+                      }}
+                    >
+                      <button
+                        ref={finishCompletedTabRef}
+                        id="ewb-finish-tab-completed"
+                        type="button"
+                        role="tab"
+                        className="ewb-finish-tab"
+                        data-finish-tab="completed"
+                        aria-selected={finishView === "completed"}
+                        aria-controls="ewb-finish-panel"
+                        tabIndex={finishView === "completed" ? 0 : -1}
+                        onClick={() => setFinishView("completed")}
+                      >
+                        <span>{FINISH_LIST_VIEW_LABELS.completed}</span>
+                        <span className="ewb-finish-tab-count">{completedFinishCount}</span>
+                      </button>
+                      <button
+                        ref={finishArchivedTabRef}
+                        id="ewb-finish-tab-archived"
+                        type="button"
+                        role="tab"
+                        className="ewb-finish-tab"
+                        data-finish-tab="archived"
+                        aria-selected={finishView === "archived"}
+                        aria-controls="ewb-finish-panel"
+                        tabIndex={finishView === "archived" ? 0 : -1}
+                        onClick={() => setFinishView("archived")}
+                      >
+                        <span>{FINISH_LIST_VIEW_LABELS.archived}</span>
+                        <span className="ewb-finish-tab-count">{archivedFinishCount}</span>
+                      </button>
+                    </div>
+                  )}
+                  <div className="ewb-col-tools">
+                    <input
+                      className="ewb-col-search"
+                      aria-label={`${stageTitle} 组内搜索`}
+                      value={cf.search}
+                      placeholder="组内搜索…"
+                      onChange={(e) => updateColFilter(stage, { search: e.target.value })}
+                    />
+                    <select
+                      className="ewb-col-mini-select"
+                      aria-label={`${stageTitle} 组内优先级`}
+                      value={cf.priority}
+                      onChange={(e) => updateColFilter(stage, { priority: e.target.value as PriorityFilterKey })}
+                    >
+                      {PRIORITY_FILTER_OPTIONS.map((opt) => (
+                        <option key={opt.key} value={opt.key}>{opt.short}</option>
+                      ))}
+                    </select>
+                    <select
+                      className="ewb-col-mini-select"
+                      aria-label={`${stageTitle} 组内时间`}
+                      value={cf.time}
+                      onChange={(e) => updateColFilter(stage, { time: e.target.value as TimeFilterKey })}
+                    >
+                      {TIME_FILTER_OPTIONS.map((opt) => (
+                        <option key={opt.key} value={opt.key}>{opt.short}</option>
+                      ))}
+                    </select>
+                    {hasColFilter && (
+                      <button
+                        type="button"
+                        className="ewb-col-clear"
+                        aria-label={`清空 ${stageTitle} 组内筛选`}
+                        title="清空本列筛选"
+                        onClick={() => updateColFilter(stage, { ...DEFAULT_COL_FILTER })}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div
+                  className="ewb-col-body"
+                  id={stage === "finish" ? "ewb-finish-panel" : undefined}
+                  role={stage === "finish" ? "tabpanel" : undefined}
+                  aria-labelledby={
+                    stage === "finish"
+                      ? finishView === "archived"
+                        ? "ewb-finish-tab-archived"
+                        : "ewb-finish-tab-completed"
+                      : undefined
+                  }
+                >
+                  {cards.length === 0 ? (
+                    <p className="ewb-empty">
+                      {rawCards.length > 0
+                        ? isFinishArchivedView
+                          ? "当前筛选条件下无匹配的已归档任务。"
+                          : "当前筛选条件下本列无匹配任务。"
+                        : stage === "todo"
+                          ? "在上方对话直接说需求，或同步 GTM / 开源演化自动发现。"
+                          : stage === "design"
+                            ? "复杂任务会自动进入此列跑 Design Agent 与 grill-me。"
+                            : stage === "working"
+                              ? "无运行中任务；放行后由 hflow v2 队形执行并自动把关。"
+                              : isFinishArchivedView
+                                ? "暂无已归档任务；可在「已完成」列表中将任务归档。"
+                                : archivedFinishCount > 0
+                                  ? "当前已完成列表为空，已归档任务可在上方「已归档」视图查看。"
+                                  : "尚未有完成清场的任务。"}
+                    </p>
+                  ) : (
+                    cards.map(renderCard)
+                  )}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Task Perspective Detail Drawer */}
+      <PipelineTaskDrawer
+        task={selectedTask}
+        fleetNodes={fleetNodes}
+        executors={executors}
+        defaultExecutorId={defaultExecutorId}
+        herdrMachines={herdrMachines}
+        deliverySettings={deliverySettings}
+        repoPolicies={board?.repoPolicies ?? []}
+        onOpenDeliveryPolicy={() => {
+          setSelectedTaskId(null);
+          setFleetOpen(false);
+          setPolicyOpen(true);
+        }}
+        onRescanExecutors={onRescanExecutors}
+        onArchiveTask={(task) => onArchiveTask(task, { rethrow: true })}
+        onUnarchiveTask={(task) => onUnarchiveTask(task, { rethrow: true })}
+        onClose={() => setSelectedTaskId(null)}
+        onRefresh={() => latestLoadBoardRef.current({ silent: true })}
+      />
+    </section>
+  );
+}

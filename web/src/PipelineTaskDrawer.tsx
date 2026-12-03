@@ -1,0 +1,1072 @@
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  DELIVERY_CLOSEOUT_LABELS,
+  FORMATION_MODES,
+  FORMATION_MODE_LABELS,
+  HERDR_CLOSEOUT_LABELS,
+  HERDR_CLOSEOUT_MODES,
+  HERDR_ISOLATION_LABELS,
+  HERDR_ISOLATION_MODES,
+  PIPELINE_STAGE_LABELS,
+  TASK_ORIGIN_SOURCE_LABELS,
+  TASK_RISK_TIER_LABELS,
+  WORKING_SUBPHASE_LABELS,
+  isArchivedTaskStatus,
+  isCompletedFinishStatus,
+  type DeliveryCloseoutMode,
+  type DeliveryQualityGate,
+  type DirectDispatchDeliveryInfo,
+  type FleetNodeSummary,
+  type FormationMode,
+  type HerdrCloseoutMode,
+  type HerdrFlowDispatchParams,
+  type HerdrIsolationMode,
+  type PipelineDeliverySettings,
+  type PipelineExecutorOption,
+  type PipelineStage,
+  type RepoCloseoutOverride,
+  type RepoQualityGateOverride,
+  type TaskPipelineMetadata,
+} from "../../src/execution-pipeline-types";
+import type { PlanningTask } from "../../src/task-planning-types";
+import { request } from "./api";
+import { HflowGraphPanel } from "./HflowGraphPanel";
+
+export interface RepoDeliveryPolicyItem {
+  repo: string;
+  protectedRepo: boolean;
+  autoPush: boolean;
+  defaultHost: string;
+  closeoutMode?: RepoCloseoutOverride;
+  qualityGate?: RepoQualityGateOverride;
+  defaultVerifyCommand?: string | null;
+  updatedAt: string;
+}
+
+export interface WorkbenchCardItem extends PlanningTask {
+  stage: PipelineStage;
+  pipeline: TaskPipelineMetadata;
+}
+
+export interface PipelineTaskDrawerProps {
+  task: WorkbenchCardItem | null;
+  fleetNodes: FleetNodeSummary[];
+  executors: PipelineExecutorOption[];
+  defaultExecutorId?: string | null;
+  herdrMachines?: string[];
+  deliverySettings?: PipelineDeliverySettings;
+  repoPolicies?: RepoDeliveryPolicyItem[];
+  onOpenDeliveryPolicy?: () => void;
+  onRescanExecutors?: () => Promise<void> | void;
+  onArchiveTask?: (task: WorkbenchCardItem) => Promise<void>;
+  onUnarchiveTask?: (task: WorkbenchCardItem) => Promise<void>;
+  onClose: () => void;
+  onRefresh: () => Promise<void> | void;
+}
+
+const BASE = "/api/opc/pipeline/tasks/";
+const MODE_CHOICES: FormationMode[] = ["pair", "race", "relay", "decompose"];
+
+type TailView = { output?: string; logTail?: string[]; worker?: string | null; batchId?: string | null };
+type LiveStatusView = {
+  status: string;
+  rawState: string;
+  screen: string;
+  herdrTerminal: string | null;
+  herdrSpaceName: string | null;
+  delivery?: DirectDispatchDeliveryInfo | null;
+  autoFinished?: boolean;
+};
+
+const DIRECT_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
+  dispatched: { label: "已派发", cls: "is-qa" },
+  running: { label: "运行中", cls: "is-qa" },
+  done: { label: "已完成", cls: "is-ok" },
+  blocked: { label: "需确认/阻塞", cls: "is-warn" },
+  failed: { label: "异常退出", cls: "is-bad" },
+  stopped: { label: "已停止", cls: "is-warn" },
+};
+
+const CALLBACK_EVENT_LABELS: Record<string, string> = {
+  started: "已派发",
+  progress: "进展",
+  verify_passed: "硬验收通过",
+  verify_failed: "硬验收失败",
+  audit_passed: "异构审计 PASS",
+  audit_failed: "异构审计阻断",
+  awaiting_closeout: "待落盘合并",
+  pr_open: "PR 已创建",
+  merged: "已合并落盘",
+  completed: "已完成交付",
+  failed: "执行失败",
+  process_exited: "进程退出",
+};
+
+const CALLBACK_SOURCE_LABELS: Record<string, string> = {
+  agent_hook: "Agent 反钩子",
+  shell_trap: "进程退出钩子",
+  bot_hook: "Bot 反钩子",
+  reconciler: "巡检回流",
+};
+
+function formatShortTime(iso?: string | null): string {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+function externalUrl(raw?: string | null): string {
+  if (!raw) return "";
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function cleanAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, "");
+}
+
+export function PipelineTaskDrawer(props: PipelineTaskDrawerProps) {
+  return props.task ? <OpenTaskDrawer key={props.task.id} {...props} task={props.task} /> : null;
+}
+
+function OpenTaskDrawer({
+  task,
+  fleetNodes,
+  executors,
+  defaultExecutorId,
+  herdrMachines = [],
+  deliverySettings,
+  repoPolicies = [],
+  onOpenDeliveryPolicy,
+  onRescanExecutors,
+  onArchiveTask,
+  onUnarchiveTask,
+  onClose,
+  onRefresh,
+}: PipelineTaskDrawerProps & { task: WorkbenchCardItem }) {
+  const titleId = useId();
+  const dialogRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  const pipeline = task.pipeline;
+  const design = pipeline.design;
+  const execution = pipeline.execution;
+  const direct = pipeline.directDispatch;
+  const gtm = pipeline.gtmSource;
+
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [rescanning, setRescanning] = useState(false);
+  const [graphOpen, setGraphOpen] = useState(true);
+
+  // Simplified dispatch state (executor + target dir + optional herdr-flow params)
+  const [executorId, setExecutorId] = useState<string>(pipeline.executorId ?? "auto");
+  const [cwd, setCwd] = useState<string>(pipeline.herdrFlow?.cwd ?? pipeline.resolvedRepoPath ?? "");
+  const [flowMode, setFlowMode] = useState<FormationMode>(pipeline.herdrFlow?.mode ?? (pipeline.formation !== "auto" ? pipeline.formation : "auto"));
+  const [flowIsolation, setFlowIsolation] = useState<HerdrIsolationMode>(pipeline.herdrFlow?.isolation ?? "auto");
+  const [flowCloseout, setFlowCloseout] = useState<HerdrCloseoutMode>(pipeline.herdrFlow?.closeout ?? "auto");
+  const [flowHost, setFlowHost] = useState<string>(pipeline.herdrFlow?.host ?? (pipeline.targetHost !== "auto" ? pipeline.targetHost : "auto"));
+  const [flowVerify, setFlowVerify] = useState<string>(pipeline.herdrFlow?.verify ?? task.verifyCommand ?? "");
+  const [flowPaths, setFlowPaths] = useState<string>(pipeline.herdrFlow?.paths ?? "");
+
+  // Design & live follow-up state
+  const [markdown, setMarkdown] = useState(design?.designMarkdown ?? "");
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [escalation, setEscalation] = useState<FormationMode>("pair");
+  const [tail, setTail] = useState(direct?.lastScreen ?? "");
+  const [followup, setFollowup] = useState("");
+  const [applyPush, setApplyPush] = useState(false);
+
+  const delivery = direct?.delivery ?? null;
+  const isArchived = isArchivedTaskStatus(task.status);
+  const canArchive = isCompletedFinishStatus(task.status);
+  const url = externalUrl(gtm?.sourceUrl);
+  const prUrl = externalUrl(execution?.closeout?.prUrl ?? delivery?.prUrl ?? task.prUrl);
+  const id = encodeURIComponent(task.id);
+
+  const effectivePolicyView = useMemo(() => {
+    const repoPol = repoPolicies.find((p) => p.repo === task.project);
+    let mode: DeliveryCloseoutMode = deliverySettings?.defaultCloseoutMode ?? "auto_merge";
+    let source = "全局默认";
+    if (repoPol) {
+      if (repoPol.closeoutMode && repoPol.closeoutMode !== "inherit") {
+        mode = repoPol.closeoutMode;
+        source = "仓库策略";
+      } else if (repoPol.protectedRepo) {
+        mode = "open_pr";
+        source = "仓库策略";
+      } else if (repoPol.autoPush && mode === "auto_merge") {
+        mode = "auto_merge_push";
+        source = "仓库策略";
+      }
+    }
+    if (flowCloseout !== "auto") {
+      if (flowCloseout === "auto_merge") mode = "auto_merge";
+      else if (flowCloseout === "auto_push") mode = "auto_merge_push";
+      else if (flowCloseout === "open_pr") mode = "open_pr";
+      else if (flowCloseout === "plan_only") mode = "manual";
+      source = "单任务覆盖";
+    }
+    const gate: DeliveryQualityGate =
+      repoPol?.qualityGate && repoPol.qualityGate !== "inherit"
+        ? repoPol.qualityGate
+        : deliverySettings?.qualityGate ?? "verify_and_audit";
+    return {
+      mode,
+      gateLabel: gate === "verify_and_audit" ? "硬验收+异构审计" : "硬验收全绿",
+      modeLabel: DELIVERY_CLOSEOUT_LABELS[mode],
+      source,
+      defaultVerify: repoPol?.defaultVerifyCommand ?? null,
+    };
+  }, [deliverySettings, repoPolicies, task.project, flowCloseout]);
+
+  useEffect(() => {
+    setApplyPush(effectivePolicyView.mode === "auto_merge_push");
+  }, [effectivePolicyView.mode]);
+
+  useEffect(() => {
+    setMarkdown(design?.designMarkdown ?? "");
+  }, [design?.designMarkdown]);
+
+  useEffect(() => {
+    if (direct?.lastScreen && !tail) {
+      setTail(direct.lastScreen);
+    }
+  }, [direct?.lastScreen]);
+
+  useEffect(() => {
+    const previousFocus = document.activeElement;
+    closeRef.current?.focus();
+    return () => {
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+      if (event.key !== "Tab" || !dialogRef.current) return;
+      const controls = Array.from(dialogRef.current.querySelectorAll<HTMLElement | SVGElement>(
+        'button:enabled, select:enabled, textarea:enabled, input:enabled, a[href], summary, .hfg-viewport[tabindex="0"], .hfg-node[tabindex="0"]',
+      ));
+      const active = document.activeElement;
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (!controls.some((control) => control === active) || active === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const codingAgents = useMemo(() => executors.filter((e) => e.kind === "coding_agent"), [executors]);
+  const bots = useMemo(() => executors.filter((e) => e.kind === "bot"), [executors]);
+  const selectedExecutor = useMemo(() => {
+    if (executorId === "auto") {
+      return executors.find((e) => e.id === defaultExecutorId) ?? executors[0] ?? null;
+    }
+    return executors.find((e) => e.id === executorId) ?? null;
+  }, [executorId, executors, defaultExecutorId]);
+  const isBotSelected = selectedExecutor?.kind === "bot";
+
+  const hostOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of herdrMachines) if (m && m !== "local" && m !== "auto") set.add(m);
+    for (const node of fleetNodes) {
+      if (!node.isLocal && node.hostAlias && node.hostAlias !== "auto" && node.hostAlias !== "local") {
+        set.add(node.hostAlias);
+      }
+    }
+    if (flowHost && flowHost !== "auto" && flowHost !== "local") set.add(flowHost);
+    return [...set];
+  }, [herdrMachines, fleetNodes, flowHost]);
+
+  const optionalSummary = useMemo(() => {
+    const tags: string[] = [];
+    if (flowMode !== "auto") tags.push(`队形 ${flowMode}`);
+    if (flowIsolation !== "auto") tags.push(`隔离 ${flowIsolation}`);
+    if (flowCloseout !== "auto") tags.push(flowCloseout === "auto_push" ? "自动合+push" : "仅收尾计划");
+    if (flowHost !== "auto") tags.push(`主机 ${flowHost}`);
+    if (flowVerify.trim()) tags.push("自定义验收");
+    if (flowPaths.trim()) tags.push("限定路径");
+    return tags;
+  }, [flowMode, flowIsolation, flowCloseout, flowHost, flowVerify, flowPaths]);
+
+  const buildHerdrFlowPayload = (): HerdrFlowDispatchParams => {
+    const payload: HerdrFlowDispatchParams = {};
+    if (flowMode !== "auto") payload.mode = flowMode;
+    if (flowIsolation !== "auto") payload.isolation = flowIsolation;
+    if (flowCloseout !== "auto") payload.closeout = flowCloseout;
+    if (flowHost !== "auto") payload.host = flowHost;
+    if (flowVerify.trim()) payload.verify = flowVerify.trim();
+    if (flowPaths.trim()) payload.paths = flowPaths.trim();
+    if (cwd.trim()) payload.cwd = cwd.trim();
+    return payload;
+  };
+
+  const run = async (path: string, method = "POST", body?: unknown, successMsg?: string) => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await request(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      if (successMsg) setNotice(successMsg);
+      await onRefresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "操作失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const post = (suffix: string, body?: unknown, successMsg?: string) => run(`${BASE}${id}/${suffix}`, "POST", body, successMsg);
+
+  const persistConfig = async (overrides?: { executorId?: string; herdrFlow?: HerdrFlowDispatchParams }) => {
+    const nextExec = overrides?.executorId ?? executorId;
+    const nextFlow = overrides?.herdrFlow ?? buildHerdrFlowPayload();
+    await run(`${BASE}${id}/config`, "PATCH", {
+      executorId: nextExec === "auto" ? null : nextExec,
+      herdrFlow: nextFlow,
+    });
+  };
+
+  const handleDispatchNow = async () => {
+    const payload = buildHerdrFlowPayload();
+    if (task.stage === "todo") {
+      await post(
+        "advance",
+        {
+          targetStage: "working",
+          executorId: executorId === "auto" ? null : executorId,
+          herdrFlow: payload,
+        },
+        isBotSelected ? `已发送给 ${selectedExecutor?.name ?? "Bot"}` : "已发送到 Herdr 目标目录执行",
+      );
+    } else {
+      await post(
+        "dispatch-herdr",
+        {
+          executorId: executorId === "auto" ? null : executorId,
+          herdrFlow: payload,
+          cwd: cwd.trim() || undefined,
+        },
+        isBotSelected ? `已重新发送给 ${selectedExecutor?.name ?? "Bot"}` : "已在 Herdr 启动新会话执行",
+      );
+    }
+  };
+
+  const handleRescan = async () => {
+    if (!onRescanExecutors || rescanning) return;
+    setRescanning(true);
+    setError("");
+    try {
+      await onRescanExecutors();
+      setNotice("已重新扫描本机 Coding Agent 与在线 Bot");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "扫描失败");
+    } finally {
+      setRescanning(false);
+    }
+  };
+
+  const handleFocusHerdr = async () => {
+    if (!direct?.herdrTerminal) return;
+    await run("/api/opc/herdr/focus", "POST", { address: direct.herdrTerminal }, `已切换到 Herdr 终端 ${direct.herdrTerminal}`);
+  };
+
+  const handleRefreshLiveScreen = async () => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request<LiveStatusView>(`${BASE}${id}/live-status`);
+      setTail(cleanAnsi(res.screen || "（暂无输出）"));
+      if (res.autoFinished) {
+        setNotice("检测到改动已提交合并，已自动推进到 Finish");
+      } else if (res.delivery?.state === "awaiting_closeout") {
+        setNotice(res.delivery.summary || "检测到待落盘合并的改动，可点击下方「复验并执行落盘合并」");
+      }
+      await onRefresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "读取实时状态失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApplyCloseout = async () => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request<{
+        stage: "finish" | "working";
+        delivery: DirectDispatchDeliveryInfo;
+        usedRunId: string | null;
+      }>(`${BASE}${id}/apply-closeout`, {
+        method: "POST",
+        body: JSON.stringify({ push: applyPush }),
+      });
+      setNotice(res.delivery.summary || (res.stage === "finish" ? "复验通过并已自动落盘合并" : "已复验并创建 PR"));
+      await onRefresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "复验或落盘合并失败");
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSendFollowup = async () => {
+    const msg = followup.trim();
+    if (!msg) return;
+    await post("send", { message: msg }, "已发送后续指令");
+    setFollowup("");
+  };
+
+  const handleArchiveTask = async () => {
+    if (busy) return;
+    if (onArchiveTask) {
+      setBusy(true);
+      setError("");
+      setNotice("");
+      try {
+        await onArchiveTask(task);
+        setNotice("已将任务标记为归档");
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "归档任务失败");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    await post("archive", undefined, "已将任务标记为归档");
+  };
+
+  const handleUnarchiveTask = async () => {
+    if (busy) return;
+    if (onUnarchiveTask) {
+      setBusy(true);
+      setError("");
+      setNotice("");
+      try {
+        await onUnarchiveTask(task);
+        setNotice("已恢复任务到已完成列表");
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "取消归档失败");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    await post("unarchive", undefined, "已恢复任务到已完成列表");
+  };
+
+  const handleDeleteTask = async () => {
+    if (busy) return;
+    if (!window.confirm(`确定删除任务「${task.title.slice(0, 60)}」？此操作不可恢复。`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      await request(`${BASE}${id}`, { method: "DELETE" });
+      await onRefresh();
+      onClose();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "删除任务失败");
+      setBusy(false);
+    }
+  };
+
+  const designStatus = design?.status === "researching" ? "调研中"
+    : design?.status === "grilling" ? "待 grill-me 问答"
+      : design?.status === "await_signoff" ? "待拍板"
+        : design?.status === "approved" ? "已拍板" : "尚未开始";
+
+  const sourceLabel = TASK_ORIGIN_SOURCE_LABELS[pipeline.originSource];
+  const primaryDispatchLabel = isBotSelected
+    ? `发送给 ${selectedExecutor?.name.replace(/（Bot）$/, "") ?? "Bot"} 执行`
+    : "发送到 Herdr 执行";
+
+  return (
+    <div className="ewb-drawer-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <aside ref={dialogRef} className="ewb-drawer" role="dialog" aria-modal="true" aria-labelledby={titleId} aria-busy={busy}>
+        <header className="ewb-drawer-head">
+          <div>
+            <div className="ewb-pills">
+              <span className={`ewb-badge ${isArchived ? "is-archived" : `is-${task.stage}`}`}>
+                {isArchived ? "Finish · 已归档" : PIPELINE_STAGE_LABELS[task.stage]}
+              </span>
+              <span className="ewb-badge">P{task.priority}</span>
+              <span className="ewb-badge is-origin">{sourceLabel}</span>
+              <span className="ewb-badge">{task.project}</span>
+              {task.updatedAt && (
+                <span className="ewb-badge" title={task.updatedAt}>
+                  更新 {new Date(task.updatedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                </span>
+              )}
+            </div>
+            <h2 id={titleId}>{task.title}</h2>
+          </div>
+          <div className="ewb-pills" style={{ flexShrink: 0 }}>
+            {canArchive && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleArchiveTask()}
+              >
+                归档
+              </button>
+            )}
+            {isArchived && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleUnarchiveTask()}
+              >
+                恢复到已完成
+              </button>
+            )}
+            <button type="button" className="ewb-btn-danger" disabled={busy} onClick={() => void handleDeleteTask()}>
+              删除
+            </button>
+            <button ref={closeRef} type="button" aria-label="关闭任务详情" onClick={onClose}>✕</button>
+          </div>
+        </header>
+
+        {task.description?.trim() && (
+          <section className="ewb-drawer-section ewb-task-desc" aria-label="任务描述">
+            <p>{task.description}</p>
+          </section>
+        )}
+
+        {gtm && <div className="ewb-drawer-section" aria-label="需求来源证据">
+          <strong>来源证据</strong>
+          <div className="ewb-pills">
+            <span className="ewb-badge">{gtm.productSlug}</span>
+            {gtm.focusTier && <span className="ewb-badge">{gtm.focusTier}</span>}
+            {gtm.score != null && <span className="ewb-badge">评分 {gtm.score}</span>}
+            {url && <a href={url} target="_blank" rel="noreferrer">来源 ↗</a>}
+          </div>
+        </div>}
+
+        <section className="ewb-drawer-section">
+          <div className="ewb-section-head">
+            <h3>派发到 Herdr / Bot</h3>
+            {onRescanExecutors && (
+              <button type="button" disabled={busy || rescanning} onClick={() => void handleRescan()}>
+                {rescanning ? "扫描中…" : "重新扫描本机 Agent"}
+              </button>
+            )}
+          </div>
+
+          <div className="ewb-dispatch-fields">
+            <label>
+              执行者（自动扫描本机 Coding Agent 与 Bot）
+              <select
+                aria-label="executorId"
+                value={executorId}
+                disabled={busy}
+                onChange={(event) => {
+                  const val = event.target.value;
+                  setExecutorId(val);
+                  void persistConfig({ executorId: val });
+                }}
+              >
+                <option value="auto">
+                  自动选择{selectedExecutor && executorId === "auto" ? `（默认：${selectedExecutor.name}）` : ""}
+                </option>
+                {codingAgents.length > 0 && (
+                  <optgroup label={`本机 Coding Agent（已扫描 ${codingAgents.length} 个）`}>
+                    {codingAgents.map((agent) => (
+                      <option key={agent.id} value={agent.id}>{agent.name}</option>
+                    ))}
+                  </optgroup>
+                )}
+                {bots.length > 0 && (
+                  <optgroup label={`常驻 Bot（Agent Home · ${bots.length} 个在线）`}>
+                    {bots.map((bot) => (
+                      <option key={bot.id} value={bot.id}>{bot.name}</option>
+                    ))}
+                  </optgroup>
+                )}
+                {executorId !== "auto" && !executors.some((e) => e.id === executorId) && (
+                  <option value={executorId}>{executorId}（已保存）</option>
+                )}
+              </select>
+            </label>
+
+            <label>
+              目标工作目录{isBotSelected ? "（可选，供 Bot 参考）" : "（Herdr 将在此目录启动）"}
+              <input
+                aria-label="工作目录"
+                className="ewb-cwd-input"
+                value={cwd}
+                disabled={busy}
+                placeholder="自动识别项目路径，也可直接粘贴目录绝对路径"
+                onChange={(event) => setCwd(event.target.value)}
+                onBlur={() => void persistConfig()}
+              />
+            </label>
+
+            <div className="ewb-policy-strip">
+              <div className="ewb-policy-strip-text">
+                <span className="ewb-badge is-ok">{effectivePolicyView.source}</span>
+                <span>
+                  交付门禁：<strong>{effectivePolicyView.gateLabel}</strong> → <strong>{effectivePolicyView.modeLabel}</strong>
+                </span>
+              </div>
+              {onOpenDeliveryPolicy && (
+                <button type="button" className="ewb-link-btn" onClick={onOpenDeliveryPolicy}>
+                  配置策略 ↗
+                </button>
+              )}
+            </div>
+
+            <details className="ewb-optional-params">
+              <summary>
+                <span>herdr-flow 可选参数</span>
+                <span className="ewb-optional-hint">
+                  {optionalSummary.length > 0 ? optionalSummary.join(" · ") : "全部可选，留空由 Agent 自动决定"}
+                </span>
+              </summary>
+              <div className="ewb-grid-2 ewb-optional-grid">
+                <label>
+                  队形（mode）
+                  <select
+                    aria-label="herdr-flow 队形"
+                    value={flowMode}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const next = event.target.value as FormationMode;
+                      setFlowMode(next);
+                      void persistConfig({ herdrFlow: { ...buildHerdrFlowPayload(), mode: next === "auto" ? undefined : next } });
+                    }}
+                  >
+                    <option value="auto">不指定（自动）</option>
+                    {FORMATION_MODES.filter((m) => m !== "auto").map((m) => (
+                      <option key={m} value={m}>{FORMATION_MODE_LABELS[m]}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label>
+                  隔离（isolation）
+                  <select
+                    aria-label="herdr-flow 隔离模式"
+                    value={flowIsolation}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const next = event.target.value as HerdrIsolationMode;
+                      setFlowIsolation(next);
+                      void persistConfig({ herdrFlow: { ...buildHerdrFlowPayload(), isolation: next === "auto" ? undefined : next } });
+                    }}
+                  >
+                    {HERDR_ISOLATION_MODES.map((iso) => (
+                      <option key={iso} value={iso}>{HERDR_ISOLATION_LABELS[iso]}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label>
+                  主机（host）
+                  <select
+                    aria-label="herdr-flow 执行主机"
+                    value={flowHost}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setFlowHost(next);
+                      void persistConfig({ herdrFlow: { ...buildHerdrFlowPayload(), host: next === "auto" ? undefined : next } });
+                    }}
+                  >
+                    <option value="auto">不指定（本机 Herdr）</option>
+                    <option value="local">local（仅本机）</option>
+                    {hostOptions.map((h) => <option key={h} value={h}>{h}</option>)}
+                  </select>
+                </label>
+
+                <label>
+                  验收命令（verify）
+                  <input
+                    aria-label="herdr-flow 验收命令"
+                    value={flowVerify}
+                    disabled={busy}
+                    placeholder="留空自动，如 npm test"
+                    onChange={(event) => setFlowVerify(event.target.value)}
+                    onBlur={() => void persistConfig()}
+                  />
+                </label>
+
+                <label>
+                  收尾（closeout）
+                  <select
+                    aria-label="herdr-flow 收尾策略"
+                    value={flowCloseout}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const next = event.target.value as HerdrCloseoutMode;
+                      setFlowCloseout(next);
+                      void persistConfig({ herdrFlow: { ...buildHerdrFlowPayload(), closeout: next === "auto" ? undefined : next } });
+                    }}
+                  >
+                    {HERDR_CLOSEOUT_MODES.map((m) => (
+                      <option key={m} value={m}>{HERDR_CLOSEOUT_LABELS[m]}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label>
+                  允许/关注路径（paths）
+                  <input
+                    aria-label="herdr-flow 路径范围"
+                    value={flowPaths}
+                    disabled={busy}
+                    placeholder="留空不限，如 src/server/"
+                    onChange={(event) => setFlowPaths(event.target.value)}
+                    onBlur={() => void persistConfig()}
+                  />
+                </label>
+              </div>
+            </details>
+          </div>
+
+          {task.stage === "todo" && (
+            <div className="ewb-card-actions">
+              <button type="button" className="ewb-btn-forest" disabled={busy} onClick={() => void handleDispatchNow()}>
+                {busy ? "发送中…" : primaryDispatchLabel}
+              </button>
+              <button type="button" disabled={busy} onClick={() => void post("advance", { targetStage: "design" })}>
+                先做 Design 方案设计
+              </button>
+            </div>
+          )}
+        </section>
+
+        {task.stage === "design" && <section className="ewb-drawer-section">
+          <h3>Design 方案设计</h3>
+          <div className="ewb-pills"><span className="ewb-badge is-design">{designStatus}</span>
+            {design?.designDocPath && <code>{design.designDocPath}</code>}
+            {externalUrl(design?.plannotatorUrl) && <a href={externalUrl(design?.plannotatorUrl)} target="_blank" rel="noreferrer">Plannotator ↗</a>}
+          </div>
+          <button type="button" disabled={busy} onClick={() => void run("/api/opc/pipeline/design/sync-plannotator")}>同步 Plannotator 回复</button>
+          {design?.questions.map((question) => question.answer ? <article className="ewb-question-card" key={question.id}>
+            <strong>{question.prompt}</strong><p>{question.answer}</p><span className="ewb-badge">来源：{question.answeredVia === "plannotator" ? "Plannotator" : "Web"}</span>
+          </article> : <article className="ewb-question-card" key={question.id}>
+            <strong>{question.prompt}</strong>{question.context && <p>{question.context}</p>}
+            <div className="ewb-card-actions">{question.options.map((option) => <button type="button" className="ewb-choice-btn" key={option.label}
+              aria-pressed={answers[question.id] === option.label || (!answers[question.id] && option.label === question.recommendedLabel)}
+              onClick={() => setAnswers((previous) => ({ ...previous, [question.id]: option.label }))}>
+              {option.label}{option.label === question.recommendedLabel ? " · 推荐" : ""}{option.description ? ` — ${option.description}` : ""}
+            </button>)}</div>
+            <input aria-label={`回答：${question.prompt}`} value={answers[question.id] ?? ""} placeholder="也可以输入自定义回答" onChange={(event) => setAnswers((previous) => ({ ...previous, [question.id]: event.target.value }))} />
+            <button type="button" disabled={busy || !(answers[question.id]?.trim())} onClick={() => void post("design/answer", { questionId: question.id, answer: answers[question.id].trim(), via: "web" })}>提交回答</button>
+          </article>)}
+          <label>设计方案 Markdown<textarea rows={10} value={markdown} onChange={(event) => setMarkdown(event.target.value)} placeholder="编写或调整设计方案…" /></label>
+          <div className="ewb-card-actions">
+            <button type="button" className="ewb-btn-forest" disabled={busy} onClick={() => void post("design/approve", { designMarkdown: markdown, autoAdvance: true })}>拍板确认并发送到 Herdr</button>
+            <button type="button" disabled={busy} onClick={() => void post("design/skip")}>跳过设计</button>
+          </div>
+        </section>}
+
+        {(task.stage === "working" || direct || execution) && <section className="ewb-drawer-section">
+          <h3>Working 执行会话</h3>
+
+          {direct ? (
+            <>
+              <div className="ewb-pills">
+                <span className={`ewb-badge ${isArchived && direct.status === "done" ? "is-archived" : (DIRECT_STATUS_LABELS[direct.status]?.cls ?? "is-qa")}`}>
+                  {isArchived && direct.status === "done" ? "已归档" : (DIRECT_STATUS_LABELS[direct.status]?.label ?? direct.status)}
+                </span>
+                <span className="ewb-badge is-formation">{direct.executorName}</span>
+                {direct.herdrSpaceName && <span className="ewb-badge is-node">Herdr 空间：{direct.herdrSpaceName}</span>}
+                {direct.herdrTerminal && <span className="ewb-badge">终端 {direct.herdrTerminal}</span>}
+                {direct.herdrTabCleaned && <span className="ewb-badge is-ok">Herdr Tab 已清</span>}
+                {direct.botTaskId && <span className="ewb-badge">Bot 任务 {direct.botTaskId.slice(0, 10)}</span>}
+                {delivery?.branch && <span className="ewb-badge">分支 {delivery.branch}</span>}
+                {delivery?.commitSha && <span className="ewb-badge is-ok">Commit {delivery.commitSha.slice(0, 7)}</span>}
+                {delivery?.verifyPassed === true && <span className="ewb-badge is-ok">验收通过</span>}
+                {delivery?.auditVerdict && <span className="ewb-badge is-ok">审计 {delivery.auditVerdict}</span>}
+                {direct.callbackUrl && <span className="ewb-badge is-node" title={direct.callbackUrl}>反钩子已接入</span>}
+              </div>
+              {direct.repoPath && <p className="ewb-empty">目录：<code>{direct.repoPath}</code></p>}
+
+              {direct.status === "blocked" && (
+                <p className="ewb-banner is-error" role="status">
+                  终端正在等待交互确认（例如首次进入新目录时的工作区信任提示，每个目录确认一次即可）。
+                  {direct.herdrTerminal ? "请点下方「切到 Herdr 终端 ↗」完成确认。" : ""}
+                </p>
+              )}
+
+              {task.stage !== "finish" &&
+                (delivery?.state === "awaiting_closeout" ||
+                  delivery?.state === "verify_failed" ||
+                  (delivery?.dirtyFiles?.length ?? 0) > 0) && (
+                  <div className={`ewb-closeout-callout${delivery?.state === "verify_failed" ? " is-error" : ""}`}>
+                    <div className="ewb-section-head">
+                      <strong>
+                        {delivery?.state === "verify_failed"
+                          ? "复验未通过（已阻止合并）"
+                          : delivery?.pendingRunId
+                            ? `检测到 hflow 收尾计划 ${delivery.pendingRunId} 待落盘`
+                            : `检测到 ${delivery?.dirtyFiles?.length ?? 0} 个未提交改动待落盘`}
+                      </strong>
+                      {delivery?.pendingRunId && <span className="ewb-badge is-warn">--apply</span>}
+                    </div>
+                    {delivery?.summary && <p className="ewb-policy-sub">{delivery.summary}</p>}
+                    {(delivery?.dirtyFiles?.length ?? 0) > 0 && (
+                      <p className="ewb-policy-sub">
+                        改动文件：<code>{delivery!.dirtyFiles!.slice(0, 6).join(", ")}</code>
+                        {delivery!.dirtyFiles!.length > 6 ? ` 等 ${delivery!.dirtyFiles!.length} 个` : ""}
+                      </p>
+                    )}
+                    {delivery?.state === "verify_failed" && delivery.verifyOutput && (
+                      <pre className="ewb-log-tail">{delivery.verifyOutput}</pre>
+                    )}
+                    <div className="ewb-card-actions">
+                      <label className="ewb-inline-check">
+                        <input
+                          type="checkbox"
+                          checked={applyPush}
+                          disabled={busy}
+                          onChange={(e) => setApplyPush(e.target.checked)}
+                        />
+                        <span>合并后同步 git push</span>
+                      </label>
+                      <button
+                        type="button"
+                        className="ewb-btn-forest"
+                        disabled={busy}
+                        onClick={() => void handleApplyCloseout()}
+                      >
+                        {busy ? "复验落盘中…" : delivery?.pendingRunId ? "复验并执行 --apply 合并" : "复验并提交合并"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+              {delivery?.state === "pr_open" && prUrl && (
+                <div className="ewb-card-actions">
+                  <a href={prUrl} target="_blank" rel="noreferrer">查看 Pull Request ↗</a>
+                  <button
+                    type="button"
+                    className="ewb-btn-primary"
+                    disabled={busy}
+                    onClick={() => void post("complete-pr", { prUrl })}
+                  >
+                    确认 PR 已合并并落 Finish
+                  </button>
+                </div>
+              )}
+
+              <div className="ewb-card-actions">
+                {direct.herdrTerminal && (
+                  <button type="button" className="ewb-btn-primary" disabled={busy} onClick={() => void handleFocusHerdr()}>
+                    切到 Herdr 终端 ↗
+                  </button>
+                )}
+                {direct.herdrTerminal && !direct.herdrTabCleaned && (
+                  <button type="button" disabled={busy} onClick={() => void post("close-tab", {}, "已关闭并清理该 Herdr Tab")}>
+                    关闭 Herdr Tab
+                  </button>
+                )}
+                <button type="button" disabled={busy} onClick={() => void handleRefreshLiveScreen()}>
+                  刷新状态与输出
+                </button>
+                {task.stage !== "finish" && (
+                  <button type="button" disabled={busy} onClick={() => void post("mark-done", {}, "已标记任务完成")}>
+                    手工标记完成
+                  </button>
+                )}
+                <button type="button" disabled={busy} onClick={() => void handleDispatchNow()}>
+                  重新派发
+                </button>
+                {direct.status === "running" && (
+                  <button type="button" className="ewb-btn-danger" disabled={busy} onClick={() => void post("stop", {}, "已停止终端")}>
+                    停止
+                  </button>
+                )}
+              </div>
+
+              <div className="ewb-followup-row">
+                <input
+                  aria-label="继续向 Herdr 或 Bot 发送指令"
+                  value={followup}
+                  disabled={busy}
+                  placeholder={direct.channel === "agent_home_bot" ? "给 Bot 补充一句指令…" : "直接向该 Herdr 终端追加指令…"}
+                  onChange={(event) => setFollowup(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing && followup.trim()) {
+                      event.preventDefault();
+                      void handleSendFollowup();
+                    }
+                  }}
+                />
+                <button type="button" disabled={busy || !followup.trim()} onClick={() => void handleSendFollowup()}>
+                  发送指令
+                </button>
+              </div>
+
+              {tail && <pre className="ewb-log-tail">{tail}</pre>}
+
+              {(direct.callbackEvents?.length ?? 0) > 0 && (
+                <div className="ewb-hook-timeline" aria-label="状态回传反钩子事件流">
+                  <div className="ewb-section-head">
+                    <strong>反钩子回传记录（{direct.callbackEvents!.length}）</strong>
+                    <span className="ewb-policy-sub">Agent / 进程退出 / 巡检实时回传</span>
+                  </div>
+                  <ul>
+                    {[...direct.callbackEvents!].reverse().slice(0, 8).map((evt, idx) => (
+                      <li key={`${evt.at}-${evt.event}-${idx}`}>
+                        <span className={`ewb-badge ${evt.event === "merged" || evt.event === "completed" || evt.event === "verify_passed" || evt.event === "audit_passed" ? "is-ok" : evt.event === "failed" || evt.event === "verify_failed" || evt.event === "audit_failed" ? "is-bad" : evt.event === "awaiting_closeout" ? "is-warn" : "is-node"}`}>
+                          {CALLBACK_EVENT_LABELS[evt.event] ?? evt.event}
+                        </span>
+                        <span className="ewb-hook-meta">
+                          {CALLBACK_SOURCE_LABELS[evt.source] ?? evt.source}
+                          {evt.commitSha ? ` · ${evt.commitSha.slice(0, 7)}` : ""}
+                          {evt.at ? ` · ${formatShortTime(evt.at)}` : ""}
+                        </span>
+                        {evt.summary && <span className="ewb-hook-summary">{evt.summary}</span>}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          ) : execution ? (
+            <>
+              <div className="ewb-pills">
+                <span className="ewb-badge is-formation">队形：{FORMATION_MODE_LABELS[execution.resolvedMode ?? execution.mode]}</span>
+                <span className="ewb-badge">{WORKING_SUBPHASE_LABELS[execution.subphase]}</span>
+                {execution.activeNodes.map((node) => <span className="ewb-badge is-node" key={node}>{node}</span>)}
+                {execution.batchId && <span className="ewb-badge">Batch {execution.batchId}</span>}
+              </div>
+              <ul className="ewb-workers-list">{execution.workers.map((worker) => <li key={`${worker.name}-${worker.role}`}>
+                <strong>{worker.name}</strong> · {worker.role} · {worker.runner} · {worker.host} · {worker.branch ?? "无分支"} · {worker.status} · {worker.changedFiles ?? 0} 个变更文件
+              </li>)}</ul>
+              <div className="ewb-pills">
+                <span className="ewb-badge is-qa">第 {execution.qa.round} / {execution.qa.maxRounds} 轮</span>
+                <span className="ewb-badge">风险：{TASK_RISK_TIER_LABELS[execution.qa.riskTier]}</span>
+                <span className={`ewb-badge ${execution.qa.verifyPassed ? "is-ok" : "is-warn"}`}>验证：{execution.qa.verifyPassed == null ? "未运行" : execution.qa.verifyPassed ? "通过" : "未通过"}</span>
+                <span className="ewb-badge">判决：{execution.qa.lastVerdict ?? "暂无"}</span>
+                {execution.qa.auditAgent && <span className="ewb-badge">审计：{execution.qa.auditAgent}</span>}
+              </div>
+              <div className="ewb-grid-2">
+                <label>升档队形<select aria-label="升档队形" value={escalation} onChange={(event) => setEscalation(event.target.value as FormationMode)}>
+                  {MODE_CHOICES.map((mode) => <option value={mode} key={mode}>{FORMATION_MODE_LABELS[mode]}</option>)}
+                </select></label>
+                <button type="button" disabled={busy} onClick={() => void post("escalate", { nextMode: escalation })}>强制升档队形</button>
+                <button type="button" disabled={busy} onClick={async () => {
+                  setBusy(true); setError("");
+                  try {
+                    const result = await request<TailView>(`${BASE}${id}/tail`);
+                    setTail(cleanAnsi(result.output || result.logTail?.join("\n") || "（暂无输出）"));
+                  } catch (cause) { setError(cause instanceof Error ? cause.message : "读取实时输出失败"); }
+                  finally { setBusy(false); }
+                }}>查看实时输出</button>
+                <button type="button" className="ewb-btn-danger" disabled={busy} onClick={() => void post("abort")}>中断执行</button>
+              </div>
+              {tail && <pre className="ewb-log-tail">{tail}</pre>}
+              {(execution.subphase === "awaiting_pr" || execution.closeout?.status === "pr_open") && <div className="ewb-card-actions">
+                {prUrl && <a href={prUrl} target="_blank" rel="noreferrer">查看 Pull Request ↗</a>}
+                <button type="button" className="ewb-btn-primary" disabled={busy} onClick={() => void post("complete-pr", { prUrl: prUrl || undefined })}>确认 PR 已合并并落 Finish</button>
+              </div>}
+            </>
+          ) : (
+            <div className="ewb-card-actions">
+              <p className="ewb-empty">尚未挂载执行会话。</p>
+              <button type="button" className="ewb-btn-forest" disabled={busy} onClick={() => void handleDispatchNow()}>
+                {primaryDispatchLabel}
+              </button>
+            </div>
+          )}
+        </section>}
+
+        {(execution || direct || task.stage === "working" || task.stage === "finish") && (
+          <details className="ewb-drawer-section hfg-section" open={graphOpen}
+            onToggle={(event) => setGraphOpen(event.currentTarget.open)}>
+            <summary>执行拓扑（Pipe &amp; DAG）</summary>
+            {graphOpen && <HflowGraphPanel
+              taskId={task.id}
+              runId={execution?.runId}
+              batchId={execution?.batchId}
+              repoPath={cwd || pipeline.resolvedRepoPath}
+              active={task.stage === "working"}
+            />}
+          </details>
+        )}
+
+        {(execution?.closeout || delivery?.commitSha || task.stage === "finish") && <section className="ewb-drawer-section">
+          <h3>{isArchived ? "Finish · 已归档记录" : "Finish 交付记录"}</h3>
+          {execution?.closeout ? <>
+            <div className="ewb-pills">
+              {isArchived ? (
+                <span className="ewb-badge is-archived">已归档</span>
+              ) : (
+                <span className="ewb-badge is-ok">{execution.closeout.policy === "auto_merge" ? "自动直合主分支" : "受保护仓提 PR"}</span>
+              )}
+              {isArchived && pipeline.archivedAt && (
+                <span className="ewb-badge" title={pipeline.archivedAt}>
+                  归档于 {new Date(pipeline.archivedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                </span>
+              )}
+              <span className="ewb-badge">Commit {execution.closeout.commitSha?.slice(0, 10) ?? "—"}</span>
+              <span className="ewb-badge">分支 {execution.closeout.workBranch ?? execution.closeout.targetBranch ?? "—"}</span>
+              {prUrl && <a href={prUrl} target="_blank" rel="noreferrer">Pull Request ↗</a>}
+            </div>
+            {(delivery?.commitSubject || execution.closeout.summary) && (
+              <p className="ewb-policy-sub">{delivery?.commitSubject || execution.closeout.summary}</p>
+            )}
+            <div className="ewb-closeout-checks">
+              {([["cleanedWorktrees", "worktree 已清"], ["cleanedBranches", "临时分支已清"], ["cleanedTempDirs", "临时目录已清"], ["cleanedTerminals", "终端窗口已清"]] as const).map(([key, label]) => <label key={key}>
+                <input type="checkbox" checked={execution.closeout![key]} readOnly />{label}
+              </label>)}
+            </div>
+          </> : delivery?.commitSha ? <>
+            <div className="ewb-pills">
+              {isArchived ? (
+                <span className="ewb-badge is-archived">已归档</span>
+              ) : (
+                <span className="ewb-badge is-ok">已自动合并</span>
+              )}
+              {isArchived && pipeline.archivedAt && (
+                <span className="ewb-badge" title={pipeline.archivedAt}>
+                  归档于 {new Date(pipeline.archivedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                </span>
+              )}
+              <span className="ewb-badge">Commit {delivery.commitSha.slice(0, 10)}</span>
+              {delivery.branch && <span className="ewb-badge">分支 {delivery.branch}</span>}
+              {prUrl && <a href={prUrl} target="_blank" rel="noreferrer">Pull Request ↗</a>}
+            </div>
+            {(delivery.commitSubject || delivery.summary) && (
+              <p className="ewb-policy-sub">{delivery.commitSubject || delivery.summary}</p>
+            )}
+          </> : isArchived ? (
+            <div className="ewb-pills">
+              <span className="ewb-badge is-archived">已归档</span>
+              {pipeline.archivedAt && (
+                <span className="ewb-badge" title={pipeline.archivedAt}>
+                  归档于 {new Date(pipeline.archivedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                </span>
+              )}
+            </div>
+          ) : <p className="ewb-empty">此任务已完成。</p>}
+        </section>}
+
+        {notice && <p className="ewb-banner is-ok" role="status">{notice}</p>}
+        {error && <p className="ewb-banner is-error" role="alert">{error}</p>}
+      </aside>
+    </div>
+  );
+}
