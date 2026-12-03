@@ -587,19 +587,30 @@ export function addZoomRoutes(app: Hono, store: Store, options: {
     notifyPatrolToZoom: (alerts, report) => {
       if (!alerts.length) return;
       const day = report.createdAt.slice(0, 10);
+      // Same-day patrols share one Zoom task. Title and context must stay stable or
+      // zoom.register returns 409 zoom_conflict ("外部任务 ID 已绑定其他内容").
       const task = zoom.register({
         source: "OPC OS · 后台巡检卫士",
         externalId: `patrol-${day}`,
         folder: "公司/巡检告警",
-        title: `巡检发现 ${alerts.length} 项任务异常`,
-        context: alerts.map((a) => `· [${a.project}] ${a.title}（已滞留 ${a.staleDays} 天，状态 ${a.status}）`).join("\n").slice(0, 4000),
+        title: `后台巡检卫士每日汇总（${day}）`,
+        context: "OPC OS 定时巡检滞留与失败任务告警汇总，具体清单见下方每轮报告。",
       });
+      const listed = alerts.slice(0, 8);
+      const extra =
+        alerts.length > listed.length ? `\n另有 ${alerts.length - listed.length} 项未展开。` : "";
+      const body = (
+        `后台巡检卫士发现 ${alerts.length} 项需要核对的任务：\n` +
+        listed
+          .map((a) => `- [${a.project}] ${a.title}（${a.staleDays} 天未更新 · ${a.status}）`)
+          .join("\n") +
+        extra +
+        `\n请前往 #planning?tab=patrol 处置或重新指派。`
+      ).slice(0, 16000);
       zoom.report(task.id, {
         eventId: `patrol-report-${day}-${report.id}`,
         kind: "question",
-        body: `后台巡检卫士发现 ${alerts.length} 项需要核对的任务：\n` +
-          alerts.slice(0, 8).map((a) => `- [${a.project}] ${a.title}（${a.staleDays} 天未更新 · ${a.status}）`).join("\n") +
-          `\n请前往 #planning?tab=patrol 处置或重新指派。`,
+        body,
         choices: ["前往任务看板处理", "暂缓一周"],
       });
     },

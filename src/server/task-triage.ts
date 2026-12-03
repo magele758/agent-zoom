@@ -31,6 +31,7 @@ import {
   type TriageVerdictAction,
 } from "../task-planning-types.ts";
 import type { DarkFactoryStore } from "./dark-factory.ts";
+import { buildEnrichedPath } from "./herdr-direct-dispatch.ts";
 import { ApiError } from "./logic.ts";
 import type { ProvidersStore } from "./providers.ts";
 import { StageHomeClient } from "./stage-home-client.ts";
@@ -308,7 +309,7 @@ const CODE_CHECK_VERDICTS = new Set([
   "still_exists",
 ]);
 
-const AGY_ENVELOPE_KEYS = ["structured_output", "result", "response", "text"] as const;
+const AGY_ENVELOPE_KEYS = ["structured_output", "result", "response", "text", "content"] as const;
 
 const AGY_CODE_CHECK_JSON_SCHEMA = JSON.stringify({
   type: "object",
@@ -364,7 +365,23 @@ function enqueueAgyEnvelope(record: Record<string, unknown>, push: (text: string
         push(inner);
         enqueued = true;
       }
-    } else if (inner && typeof inner === "object") {
+      continue;
+    }
+    if (Array.isArray(inner)) {
+      for (const item of inner) {
+        if (typeof item === "string") {
+          if (item.trim()) {
+            push(item);
+            enqueued = true;
+          }
+        } else if (item && typeof item === "object") {
+          push(JSON.stringify(item));
+          enqueued = true;
+        }
+      }
+      continue;
+    }
+    if (inner && typeof inner === "object") {
       push(JSON.stringify(inner));
       enqueued = true;
     }
@@ -733,16 +750,49 @@ function resolveConfiguredAgyModel(explicit?: string | null): string {
   return DEFAULT_AGY_PLAN_MODEL || readWorkflowLiveAgyModel() || "gemini-4-carbon-high";
 }
 
-function execFailureDetail(err: unknown): { message: string; stderr: string } {
+const AGY_SCRUB_CLI_ENV_KEYS = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "AWS_CA_BUNDLE",
+  "CURL_CA_BUNDLE",
+  "GIT_SSL_CAINFO",
+  "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+  "NODE_EXTRA_CA_CERTS",
+  "PIP_CERT",
+  "REQUESTS_CA_BUNDLE",
+  "SSL_CERT_FILE",
+  "npm_config_cafile",
+] as const;
+
+/** Child env for `agy`: drop agent/CA pollution, keep proxies, put ~/.local/bin on PATH. */
+export function buildAgyCodeCheckEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...base,
+    PATH: buildEnrichedPath(base.PATH ?? ""),
+    HFLOW_WORKER: "1",
+  };
+  for (const key of AGY_SCRUB_CLI_ENV_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("ORCA_")) delete env[key];
+  }
+  return env;
+}
+
+function execFailureDetail(err: unknown): { message: string; stderr: string; timedOut: boolean } {
   const message = err instanceof Error ? err.message : String(err);
-  const stderrRaw =
-    err && typeof err === "object" && "stderr" in err ? (err as { stderr?: unknown }).stderr : "";
+  const record =
+    err && typeof err === "object"
+      ? (err as { stderr?: unknown; code?: unknown; killed?: unknown })
+      : {};
+  const stderrRaw = record.stderr ?? "";
   const stderr = Buffer.isBuffer(stderrRaw)
     ? stderrRaw.toString("utf8")
     : typeof stderrRaw === "string"
       ? stderrRaw
       : "";
-  return { message, stderr: stderr.replace(/\s+/g, " ").trim() };
+  const timedOut =
+    record.killed === true || record.code === "ETIMEDOUT" || /timed out|ETIMEDOUT/i.test(message);
+  return { message, stderr: stderr.replace(/\s+/g, " ").trim(), timedOut };
 }
 
 function formatZodIssues(err: z.ZodError): string {
@@ -1230,10 +1280,7 @@ export class TaskTriageService {
         timeout: this.codeCheckTimeoutMs,
         maxBuffer: 4 * 1024 * 1024,
         encoding: "utf8",
-        env: {
-          ...process.env,
-          HFLOW_WORKER: "1",
-        },
+        env: buildAgyCodeCheckEnv(),
       });
       const stdoutText = Buffer.isBuffer(stdout) ? stdout.toString("utf8") : String(stdout ?? "");
       return parseCodeCheckFromText(stdoutText);
@@ -1252,13 +1299,13 @@ export class TaskTriageService {
           return recovered;
         }
       }
-      const { message, stderr } = execFailureDetail(err);
-      const head = message.replace(/\s+/g, " ").trim().slice(0, 200);
-      const stderrSnippet = stderr.slice(0, 180);
-      const reason =
-        stderrSnippet && !head.includes(stderrSnippet.slice(0, 40))
-          ? `agy 只读代码复核执行失败/超时：${head}；stderr: ${stderrSnippet}`
-          : `agy 只读代码复核执行失败/超时：${head}`;
+      const { message, stderr, timedOut } = execFailureDetail(err);
+      const stderrSnippet = stderr.slice(0, 400);
+      const reason = stderrSnippet
+        ? `agy 只读代码复核执行失败：${stderrSnippet}`
+        : timedOut
+          ? `agy 只读代码复核超时（${this.codeCheckTimeoutMs}ms），子进程未返回结构化结论`
+          : `agy 只读代码复核执行失败/超时：${message.replace(/\s+/g, " ").trim().slice(0, 200)}`;
       return {
         verdict: "needs_scope",
         confidence: 0.5,

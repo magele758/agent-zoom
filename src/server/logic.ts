@@ -1995,15 +1995,30 @@ export class Store {
 
   reap(at = new Date()) {
     const iso = at.toISOString();
-    const expired = this.db
-      .prepare(
-        `SELECT c.role, c.agent_id, c.task_id, t.room_id, t.status, a.handle
+    // PG sync bridge can time out and hand back a non-array. Iterating that throws
+    // `TypeError: expired is not iterable` on the 5s reaper and takes down the process.
+    const queryRows = (label: string, run: () => unknown): unknown[] => {
+      try {
+        const rows = run();
+        if (Array.isArray(rows)) return rows;
+        console.error(`[Store.reap] ${label} returned a non-array; treating as empty`);
+        return [];
+      } catch (err) {
+        console.error(`[Store.reap] ${label} query failed; treating as empty`, err);
+        return [];
+      }
+    };
+    const expired = queryRows("expired claims", () =>
+      this.db
+        .prepare(
+          `SELECT c.role, c.agent_id, c.task_id, t.room_id, t.status, a.handle
          FROM task_claims c
          JOIN tasks t ON t.id = c.task_id
          JOIN agents a ON a.id = c.agent_id
          WHERE c.state = 'active' AND c.lease_until IS NOT NULL AND c.lease_until < ?`,
-      )
-      .all(iso) as Array<{
+        )
+        .all(iso),
+    ) as Array<{
       role: Role;
       agent_id: string;
       task_id: string;
@@ -2011,23 +2026,36 @@ export class Store {
       status: string;
       handle: string;
     }>;
-    const dueBids = this.db
-      .prepare(`SELECT id FROM tasks WHERE status = 'bidding' AND bid_until IS NOT NULL AND bid_until < ?`)
-      .all(iso) as Array<{ id: string }>;
-    const locks = this.db.prepare("SELECT org_id FROM file_locks WHERE lease_until < ?").all(iso) as Array<{
+    const dueBids = queryRows("due bids", () =>
+      this.db
+        .prepare(`SELECT id FROM tasks WHERE status = 'bidding' AND bid_until IS NOT NULL AND bid_until < ?`)
+        .all(iso),
+    ) as Array<{ id: string }>;
+    const locks = queryRows("file locks", () =>
+      this.db.prepare("SELECT org_id FROM file_locks WHERE lease_until < ?").all(iso),
+    ) as Array<{
       org_id: string;
     }>;
-    const dueOffers = this.db
-      .prepare(
-        `SELECT id FROM tasks
+    const dueOffers = queryRows("due offers", () =>
+      this.db
+        .prepare(
+          `SELECT id FROM tasks
          WHERE status = 'open' AND pipeline_id IS NOT NULL AND offer_until IS NOT NULL AND offer_until < ?`,
-      )
-      .all(iso) as Array<{ id: string }>;
-    if (expired.length === 0 && locks.length === 0 && dueBids.length === 0 && dueOffers.length === 0) {
+        )
+        .all(iso),
+    ) as Array<{ id: string }>;
+    const expiredRows = Array.isArray(expired) ? expired : [];
+    const lockRows = Array.isArray(locks) ? locks : [];
+    const bidRows = Array.isArray(dueBids) ? dueBids : [];
+    const offerRows = Array.isArray(dueOffers) ? dueOffers : [];
+    if (expiredRows.length === 0 && lockRows.length === 0 && bidRows.length === 0 && offerRows.length === 0) {
       return { released: 0 };
     }
     this.transaction(() => {
-      for (const row of expired) {
+      const txExpired = Array.isArray(expiredRows) ? expiredRows : [];
+      const txOffers = Array.isArray(offerRows) ? offerRows : [];
+      const txBids = Array.isArray(bidRows) ? bidRows : [];
+      for (const row of txExpired) {
         this.finishClaim(row.task_id, row.role, row.agent_id, "released");
         const reopen = row.role === "implementer" && ["claimed", "working", "changes"].includes(row.status);
         if (reopen) this.setStatus(row.task_id, "open");
@@ -2054,19 +2082,19 @@ export class Store {
         }
         this.offerChecks(row.agent_id);
       }
-      for (const offer of dueOffers) {
+      for (const offer of txOffers) {
         const due = this.taskRow(offer.id);
         if (due.step_role === "review") this.closeReview(due, true);
         else this.advanceOffer(offer.id, "超时未认领");
       }
-      for (const bid of dueBids) {
+      for (const bid of txBids) {
         const task = this.taskRow(bid.id);
         if (task.status === "bidding") this.award(task.id);
       }
       this.db.prepare("DELETE FROM file_locks WHERE lease_until < ?").run(iso);
     });
     this.flush();
-    return { released: expired.length };
+    return { released: expiredRows.length };
   }
 
   private addRoomMember(roomId: string, type: string, id: string) {

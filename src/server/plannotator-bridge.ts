@@ -1161,7 +1161,9 @@ export class CliPlannotatorTransport implements PlannotatorTransport {
     }
     args.push(action, "-");
 
-    const stdinJson = JSON.stringify(payload);
+    const safePayload = { ...payload };
+    delete safePayload.agent_name;
+    const stdinJson = JSON.stringify(safePayload);
     const { exitCode, stdout, stderr } = await new Promise<{
       exitCode: number;
       stdout: string;
@@ -1226,14 +1228,14 @@ export class CliPlannotatorTransport implements PlannotatorTransport {
     }
 
     if (!stdout) {
-      return {} as T;
+      throw new PlannotatorUnavailableError(
+        `plannotator inbox call ${action} 无输出，按离线降级（CLI 未返回 JSON，可能是会话中断或进程提前退出）`,
+      );
     }
     const parsed = parseCliJson(stdout);
     if (!parsed.ok) {
-      throw new PlannotatorCommandError(
-        "invalid_json",
-        `plannotator inbox call ${action} 返回了无法解析的 JSON`,
-        exitCode,
+      throw new PlannotatorUnavailableError(
+        `plannotator inbox call ${action} 返回的 JSON 被截断或无法解析，按离线降级`,
       );
     }
     return parsed.value as T;

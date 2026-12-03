@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -15,6 +15,7 @@ import { ApiError } from "./server/logic.ts";
 import { ProvidersStore } from "./server/providers.ts";
 import { TaskPlanningStore } from "./server/task-planning.ts";
 import {
+  buildAgyCodeCheckEnv,
   buildBotTriagePrompt,
   MAX_BOT_TRIAGE_PROMPT_CHARS,
   parseCodeCheckFromText,
@@ -827,6 +828,51 @@ test("9. parseCodeCheckFromText unwraps agy JSON envelopes and nested strings", 
   assert.equal(textEnvelope.verdict, "needs_scope");
   assert.equal(textEnvelope.reason, "缺仓库");
 
+  const contentString = parseCodeCheckFromText(
+    JSON.stringify({
+      content: JSON.stringify({
+        verdict: "already_done",
+        confidence: 0.81,
+        reason: "content 字符串",
+        evidence: "c.ts:2",
+      }),
+    }),
+  );
+  assert.equal(contentString.verdict, "already_done");
+  assert.equal(contentString.evidence, "c.ts:2");
+
+  const contentObject = parseCodeCheckFromText(
+    JSON.stringify({
+      content: {
+        verdict: "noise_archive",
+        confidence: 0.77,
+        reason: "content 对象",
+        evidence: "d.ts:4",
+      },
+    }),
+  );
+  assert.equal(contentObject.verdict, "noise_archive");
+  assert.equal(contentObject.evidence, "d.ts:4");
+
+  const contentArray = parseCodeCheckFromText(
+    JSON.stringify({
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            verdict: "needs_scope",
+            confidence: 0.66,
+            reason: "content 数组",
+            evidence: "e.ts:5",
+          }),
+        },
+      ],
+    }),
+  );
+  assert.equal(contentArray.verdict, "needs_scope");
+  assert.equal(contentArray.reason, "content 数组");
+  assert.equal(contentArray.evidence, "e.ts:5");
+
   const missing = parseCodeCheckFromText("agy 没有给出 JSON");
   assert.equal(missing.verdict, "needs_scope");
   assert.match(missing.reason, /未返回结构化 JSON/);
@@ -1104,5 +1150,179 @@ test("12. needs_scope tasks with codeCheckVerdict inconclusive are re-triaged wi
     assert.equal(getTaskTriageStatus(taskPlanning.getTask(manual.id)), "needs_scope");
   } finally {
     db.close();
+  }
+});
+
+test("13. buildAgyCodeCheckEnv strips agent and CA vars while keeping proxies and PATH", () => {
+  const localBin = join(homedir(), ".local", "bin");
+  const env = buildAgyCodeCheckEnv({
+    PATH: "/usr/bin:/bin",
+    HFLOW_WORKER: "0",
+    CLAUDECODE: "1",
+    CLAUDE_CODE_ENTRYPOINT: "cli",
+    ORCA_AGENT_SESSION_ID: "sess",
+    ORCA_EXTRA: "x",
+    AWS_CA_BUNDLE: "/tmp/aws.pem",
+    CURL_CA_BUNDLE: "/tmp/curl.pem",
+    GIT_SSL_CAINFO: "/tmp/git.pem",
+    GRPC_DEFAULT_SSL_ROOTS_FILE_PATH: "/tmp/grpc.pem",
+    NODE_EXTRA_CA_CERTS: "/tmp/node.pem",
+    PIP_CERT: "/tmp/pip.pem",
+    REQUESTS_CA_BUNDLE: "/tmp/req.pem",
+    SSL_CERT_FILE: "/tmp/ssl.pem",
+    npm_config_cafile: "/tmp/npm.pem",
+    HTTP_PROXY: "http://proxy.example:8080",
+    HTTPS_PROXY: "http://proxy.example:8443",
+    NO_PROXY: "localhost,127.0.0.1",
+    KEEP_ME: "yes",
+  });
+
+  for (const key of [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_EXTRA",
+    "AWS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "PIP_CERT",
+    "REQUESTS_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "npm_config_cafile",
+  ]) {
+    assert.equal(env[key], undefined, key);
+  }
+  assert.equal(
+    Object.keys(env).some((key) => key.startsWith("ORCA_")),
+    false,
+  );
+  assert.equal(env.HTTP_PROXY, "http://proxy.example:8080");
+  assert.equal(env.HTTPS_PROXY, "http://proxy.example:8443");
+  assert.equal(env.NO_PROXY, "localhost,127.0.0.1");
+  assert.equal(env.KEEP_ME, "yes");
+  assert.equal(env.HFLOW_WORKER, "1");
+  assert.ok(env.PATH?.split(":").includes(localBin), env.PATH);
+});
+
+test("14. defaultAgyCodeCheckRunner keeps a sanitized env and surfaces stderr or timeout", async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), "opc-triage-agy-diag-"));
+  const repoDir = join(tmpRoot, "repo");
+  const envOut = join(tmpRoot, "env.json");
+  const agyPath = join(tmpRoot, "agy.mjs");
+  mkdirSync(repoDir, { recursive: true });
+
+  const writeFakeAgy = (mode: "stderr" | "hang") => {
+    writeFileSync(
+      agyPath,
+      `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+const snap = {
+  HFLOW_WORKER: process.env.HFLOW_WORKER ?? null,
+  PATH: process.env.PATH ?? "",
+  HTTP_PROXY: process.env.HTTP_PROXY ?? null,
+  HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
+  NO_PROXY: process.env.NO_PROXY ?? null,
+  CLAUDECODE: process.env.CLAUDECODE ?? null,
+  CLAUDE_CODE_ENTRYPOINT: process.env.CLAUDE_CODE_ENTRYPOINT ?? null,
+  ORCA_KEYS: Object.keys(process.env).filter((key) => key.startsWith("ORCA_")),
+  AWS_CA_BUNDLE: process.env.AWS_CA_BUNDLE ?? null,
+  NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS ?? null,
+  SSL_CERT_FILE: process.env.SSL_CERT_FILE ?? null,
+};
+writeFileSync(${JSON.stringify(envOut)}, JSON.stringify(snap));
+if (${JSON.stringify(mode)} === "hang") {
+  setInterval(() => {}, 1000);
+} else {
+  process.stderr.write("agy-diag-token child refused the plan model and left this stderr intact");
+  process.exit(1);
+}
+`,
+    );
+    chmodSync(agyPath, 0o755);
+  };
+
+  const db = new DatabaseSync(":memory:");
+  try {
+    const kernel = new OpcKernel(db);
+    const taskPlanning = new TaskPlanningStore(db);
+    kernel.registry.upsertAsset({
+      id: "asset_agy_diag",
+      productId: "prod_opc_os",
+      name: "agy-diag",
+      slug: "agy-diag",
+      localRepoPath: repoDir,
+      paused: false,
+    });
+    const task = taskPlanning.createTask({
+      project: "agy-diag",
+      assetId: "asset_agy_diag",
+      title: "排查 agy 只读复核超时与 stderr",
+      priority: 8,
+    });
+    const service = new TaskTriageService(db, {
+      taskPlanning,
+      registry: kernel.registry,
+      agyBinary: agyPath,
+      agyModel: "gemini-4-carbon-high",
+      codeCheckTimeoutMs: 1000,
+      botRunner: async () => ({
+        botId: "bot_rd",
+        botTaskId: "btsk_agy_diag",
+        verdicts: [
+          {
+            taskId: task.id,
+            verdict: "needs_code_check" as const,
+            confidence: 0.9,
+            reason: "需要只读核对实现",
+          },
+        ],
+      }),
+    });
+
+    writeFakeAgy("stderr");
+    const failed = await service.runBotTriageBatch({ useAgyCodeCheck: true });
+    assert.equal(failed.codeCheckedCount, 1);
+    const failedReason = extractTaskTriage(taskPlanning.getTask(task.id).metadata).reason ?? "";
+    assert.match(failedReason, /agy-diag-token/);
+    assert.match(failedReason, /agy 只读代码复核执行失败/);
+    assert.doesNotMatch(failedReason, /Command failed/);
+
+    const snap = JSON.parse(readFileSync(envOut, "utf8")) as {
+      HFLOW_WORKER: string | null;
+      PATH: string;
+      HTTP_PROXY: string | null;
+      HTTPS_PROXY: string | null;
+      NO_PROXY: string | null;
+      CLAUDECODE: string | null;
+      CLAUDE_CODE_ENTRYPOINT: string | null;
+      ORCA_KEYS: string[];
+      AWS_CA_BUNDLE: string | null;
+      NODE_EXTRA_CA_CERTS: string | null;
+      SSL_CERT_FILE: string | null;
+    };
+    assert.equal(snap.HFLOW_WORKER, "1");
+    assert.ok(snap.PATH.split(":").includes(join(homedir(), ".local", "bin")), snap.PATH);
+    assert.equal(snap.CLAUDECODE, null);
+    assert.equal(snap.CLAUDE_CODE_ENTRYPOINT, null);
+    assert.deepEqual(snap.ORCA_KEYS, []);
+    assert.equal(snap.AWS_CA_BUNDLE, null);
+    assert.equal(snap.NODE_EXTRA_CA_CERTS, null);
+    assert.equal(snap.SSL_CERT_FILE, null);
+    if (process.env.HTTP_PROXY) assert.equal(snap.HTTP_PROXY, process.env.HTTP_PROXY);
+    if (process.env.HTTPS_PROXY) assert.equal(snap.HTTPS_PROXY, process.env.HTTPS_PROXY);
+    if (process.env.NO_PROXY) assert.equal(snap.NO_PROXY, process.env.NO_PROXY);
+
+    writeFakeAgy("hang");
+    const timedOut = await service.runBotTriageBatch({ useAgyCodeCheck: true });
+    assert.equal(timedOut.codeCheckedCount, 1);
+    const timeoutReason = extractTaskTriage(taskPlanning.getTask(task.id).metadata).reason ?? "";
+    assert.match(timeoutReason, /超时/);
+    assert.match(timeoutReason, /1000/);
+    assert.doesNotMatch(timeoutReason, /Command failed/);
+  } finally {
+    db.close();
+    rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

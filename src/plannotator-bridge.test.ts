@@ -1381,7 +1381,7 @@ test("reconcileStaleItems default git branch-merged check detects real merged br
   assert.equal(unmergedRow.status, "pending");
 });
 
-test("CliPlannotatorTransport omits agent_name and does not treat empty or malformed CLI JSON as offline", async (t) => {
+test("CliPlannotatorTransport omits agent_name and degrades empty or truncated CLI JSON to offline", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "opc-plannotator-cli-"));
   const bin = join(dir, "plannotator");
   const modePath = join(dir, "mode.txt");
@@ -1439,6 +1439,10 @@ function call(stdin) {
   if (current === "offline-call") {
     process.stderr.write("connection_refused: connect ECONNREFUSED 127.0.0.1:53798\\n");
     return process.exit(1);
+  }
+  if (current === "hang-call") {
+    setInterval(() => {}, 1000);
+    return;
   }
   let body = {};
   try { body = JSON.parse(stdin || "{}"); } catch { body = {}; }
@@ -1527,19 +1531,24 @@ else {
   assert.equal(stoppedHealth.reason, "dead_pid");
 
   writeFileSync(modePath, "empty-call\n");
-  const emptyCall = await transport.sendMessage({
-    body: "empty stdout",
-    agentName: "OPC OS",
-  });
-  assert.equal(emptyCall.messageId, "");
+  await assert.rejects(
+    () => transport.sendMessage({ body: "empty stdout", agentName: "OPC OS" }),
+    (err: unknown) => {
+      assert.ok(err instanceof PlannotatorUnavailableError);
+      assert.equal(err instanceof PlannotatorCommandError, false);
+      assert.match(err.message, /离线/);
+      assert.doesNotMatch(err.message, /Unexpected end of JSON input/);
+      return true;
+    },
+  );
 
   writeFileSync(modePath, "bad-call\n");
   await assert.rejects(
     () => transport.sendMessage({ body: "truncated", agentName: "OPC OS" }),
     (err: unknown) => {
-      assert.ok(err instanceof PlannotatorCommandError);
-      assert.equal(err instanceof PlannotatorUnavailableError, false);
-      assert.equal(err.code, "invalid_json");
+      assert.ok(err instanceof PlannotatorUnavailableError);
+      assert.equal(err instanceof PlannotatorCommandError, false);
+      assert.match(err.message, /离线/);
       assert.doesNotMatch(err.message, /Unexpected end of JSON input/);
       return true;
     },
@@ -1551,6 +1560,24 @@ else {
     (err: unknown) => {
       assert.ok(err instanceof PlannotatorUnavailableError);
       assert.match(err.message, /ECONNREFUSED/);
+      return true;
+    },
+  );
+
+  writeFileSync(modePath, "hang-call\n");
+  const slow = new CliPlannotatorTransport({
+    cliBin: bin,
+    sessionId: "sess-opc",
+    projectPath: dir,
+    timeoutMs: 800,
+  });
+  await assert.rejects(
+    () => slow.sendMessage({ body: "hang", agentName: "OPC OS" }),
+    (err: unknown) => {
+      assert.ok(err instanceof PlannotatorUnavailableError);
+      assert.match(err.message, /超时/);
+      assert.match(err.message, /800/);
+      assert.doesNotMatch(err.message, /Unexpected end of JSON input/);
       return true;
     },
   );
