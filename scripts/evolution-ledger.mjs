@@ -1082,9 +1082,7 @@ export function runCli(argv, io = {}) {
           author: { type: "string" },
         },
       });
-      rejectBlankFlags(values, [
-        "file",
-        "json-input",
+      const RECORD_FIELD_FLAGS = [
         "id",
         "target-kind",
         "path",
@@ -1106,10 +1104,18 @@ export function runCli(argv, io = {}) {
         "commit",
         "supersedes",
         "author",
-      ]);
+      ];
+      rejectBlankFlags(values, ["file", "json-input", ...RECORD_FIELD_FLAGS]);
       const ledgerFile = resolveCliLedgerFile(values.file);
       let rawInput;
       if (values["json-input"] !== undefined) {
+        const mixedFlag = RECORD_FIELD_FLAGS.find((name) => {
+          const v = values[name];
+          return Array.isArray(v) ? v.length > 0 : v !== undefined;
+        });
+        if (mixedFlag) {
+          throw new Error(`--json-input 不能与单字段选项 --${mixedFlag} 混用`);
+        }
         const rawText =
           values["json-input"] === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(cwd, values["json-input"]), "utf8");
         rawInput = JSON.parse(rawText);

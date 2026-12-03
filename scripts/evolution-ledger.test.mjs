@@ -493,27 +493,37 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   assert.equal(renameOutOfGoverned.code, 2);
   assert.deepEqual(JSON.parse(renameOutOfGoverned.stdout).uncoveredPaths, ["scripts/runner.mjs"]);
 
+  // Empty/invalid CLI flags must be rejected explicitly on a clean valid ledger (assert exact error messages)
+  execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
+  const assertFlagRejected = (args, pattern) => {
+    const res = invoke(args, dir);
+    assert.equal(res.code, 1, `expected exit 1 for ${args.join(" ")}, got ${res.code}`);
+    assert.match(res.stderr, pattern, `unexpected stderr for ${args.join(" ")}: ${res.stderr}`);
+  };
+  assertFlagRejected(["check-diff", "--base", "", "--strict"], /--base 不能为空白值/);
+  assertFlagRejected(["check-diff", "--base", "   ", "--strict"], /--base 不能为空白值/);
+  assertFlagRejected(["check-diff", "--paths", "", "--strict"], /--paths 不能为空白值/);
+  assertFlagRejected(["check-diff", "--paths", "scripts/runner.mjs,,", "--strict"], /--paths 包含空项/);
+  assertFlagRejected(["check-diff", "--path", "  ", "--strict"], /--path 不能为空白值/);
+  assertFlagRejected(["check-diff", "--file", "", "--staged", "--strict"], /--file 不能为空白值/);
+  assertFlagRejected(["query", "--status", ""], /--status 不能为空白值/);
+  assertFlagRejected(["query", "--path", "  "], /--path 不能为空白值/);
+  assertFlagRejected(["query", "--target-model", ""], /--target-model 不能为空白值/);
+  assertFlagRejected(["conflicts", "--target-model", "  "], /--target-model 不能为空白值/);
+  assertFlagRejected(["conflicts", "--path", ""], /--path 不能为空白值/);
+  assertFlagRejected(["show", "   "], /用法: show <id>/);
+  assertFlagRejected(["show", "evl_runner_2", "unexpected_extra"], /用法: show <id>/);
+  assertFlagRejected(
+    ["record", "--json-input", "dummy.json", "--supersedes", "evl_runner_1,,evl_runner_2"],
+    /--json-input 不能与单字段选项 --supersedes 混用/,
+  );
+
   // Unknown extra keys in JSONL are rejected consistently with TypeScript strict schema
   const extraKeyLine = JSON.stringify({ ...lines[0], unexpectedKey: true });
   writeFileSync(ledgerPath, extraKeyLine + "\n", "utf8");
   const badKeyQuery = invoke(["query", "--file", ledgerPath], dir);
   assert.equal(badKeyQuery.code, 1);
   assert.match(badKeyQuery.stderr, /未定义字段/);
-
-  // Empty/invalid CLI flags must be rejected explicitly instead of silently falling back to defaults
-  assert.equal(invoke(["check-diff", "--base", "", "--strict"], dir).code, 1);
-  assert.equal(invoke(["check-diff", "--base", "   ", "--strict"], dir).code, 1);
-  assert.equal(invoke(["check-diff", "--paths", "", "--strict"], dir).code, 1);
-  assert.equal(invoke(["check-diff", "--paths", "scripts/runner.mjs,,", "--strict"], dir).code, 1);
-  assert.equal(invoke(["check-diff", "--path", "  ", "--strict"], dir).code, 1);
-  assert.equal(invoke(["check-diff", "--file", "", "--staged", "--strict"], dir).code, 1);
-  assert.equal(invoke(["query", "--status", ""], dir).code, 1);
-  assert.equal(invoke(["query", "--path", "  "], dir).code, 1);
-  assert.equal(invoke(["query", "--target-model", ""], dir).code, 1);
-  assert.equal(invoke(["conflicts", "--target-model", "  "], dir).code, 1);
-  assert.equal(invoke(["conflicts", "--path", ""], dir).code, 1);
-  assert.equal(invoke(["show", "   "], dir).code, 1);
-  assert.equal(invoke(["show", "evl_runner_2", "unexpected_extra"], dir).code, 1);
 
   // Persisted JSONL line without id is rejected instead of minting a random ID per read
   const { id: _omittedId, ...withoutId } = lines[0];
