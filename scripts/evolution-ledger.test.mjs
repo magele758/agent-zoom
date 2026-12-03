@@ -456,6 +456,24 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   assert.equal(baseStagedLedgerPass.code, 0, baseStagedLedgerPass.stderr);
   assert.deepEqual(JSON.parse(baseStagedLedgerPass.stdout).coveredBy, { "scripts/runner.mjs": ["evl_runner_3"] });
 
+  // Diverged base branch: --base uses merge-base(base, HEAD) so commits on base branch do NOT taint PR coverage
+  execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
+  const mainBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+  execFileSync("git", ["checkout", "-q", "-b", "feature/diverged-pr"], { cwd: dir });
+  writeFileSync(join(dir, "src/pr-only.ts"), "export const pr = 1;\n", "utf8");
+  execFileSync("git", ["add", "src/pr-only.ts"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "pr non-governed change"], { cwd: dir });
+  execFileSync("git", ["checkout", "-q", mainBranch], { cwd: dir });
+  writeFileSync(join(dir, "scripts/main-only-governed.mjs"), "console.log('main');\n", "utf8");
+  execFileSync("git", ["add", "scripts/main-only-governed.mjs"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "main diverged governed file"], { cwd: dir });
+  execFileSync("git", ["checkout", "-q", "feature/diverged-pr"], { cwd: dir });
+  const divergedRes = invoke(["check-diff", "--base", mainBranch, "--strict", "--json"], dir);
+  assert.equal(divergedRes.code, 0, divergedRes.stderr);
+  assert.deepEqual(JSON.parse(divergedRes.stdout).governedPaths, []);
+  execFileSync("git", ["checkout", "-q", mainBranch], { cwd: dir });
+  execFileSync("git", ["branch", "-q", "-D", "feature/diverged-pr"], { cwd: dir });
+
   // Renaming a governed file into a non-governed directory still flags the governed source removal via --no-renames
   execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
   execFileSync("git", ["mv", "scripts/runner.mjs", "src/moved-runner.mjs"], { cwd: dir });

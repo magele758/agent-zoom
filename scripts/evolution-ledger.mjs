@@ -879,6 +879,20 @@ function hasGitHead(repoRoot) {
   }
 }
 
+function resolveMergeBase(repoRoot, baseRef) {
+  if (!hasGitHead(repoRoot)) return baseRef;
+  try {
+    const mb = execFileSync("git", ["merge-base", baseRef, "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return mb || baseRef;
+  } catch {
+    return baseRef;
+  }
+}
+
 function readGitBlob(repoRoot, spec) {
   try {
     execFileSync("git", ["cat-file", "-e", spec], {
@@ -1482,10 +1496,14 @@ export function runCli(argv, io = {}) {
           includeTests: values["include-tests"],
         });
       } else if (values.base || explicitPaths.length === 0) {
-        const baseRef = values.base ?? (hasGitHead(repoRoot) ? "HEAD" : null);
         if (values.base && values.base.startsWith("-")) {
           throw new Error(`无效的 --base Git 引用：${values.base}`);
         }
+        const baseRef = values.base
+          ? resolveMergeBase(repoRoot, values.base)
+          : hasGitHead(repoRoot)
+            ? "HEAD"
+            : null;
         if (!ledgerInRepo && !values["allow-existing"]) {
           throw new Error(
             values.base

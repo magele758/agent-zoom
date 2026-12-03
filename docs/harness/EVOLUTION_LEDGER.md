@@ -78,7 +78,7 @@ npm run evolution-ledger -- validate <entry_id> \
 # 本地提交前（Pre-commit）：检查暂存区所有受治理 Skill/Harness 文件变更是否已同步登记账本条目
 npm run evolution-ledger -- check-diff --staged --strict
 
-# CI / PR 流水线：基于合并基线（如 origin/main 或具体的 PR merge-base SHA）检查整个分支变更
+# CI / PR 流水线：自动解析与目标分支（如 origin/main）的 merge-base，仅校验当前分支变更
 npm run evolution-ledger -- check-diff --base origin/main --strict
 
 # 检查并行规则冲突及指定目标模型的跨模型漂移
