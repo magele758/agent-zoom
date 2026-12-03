@@ -52,6 +52,7 @@ import type { AutopilotStatusResponse } from "../../src/unified-dispatch-types";
 import { request } from "./api";
 import { IntakeChatBar } from "./IntakeChatBar";
 import { WorkbenchDropdown } from "./WorkbenchDropdown";
+import { workspaceLabel } from "./HerdrWorkspacePanel";
 import { PipelineTaskDrawer, type RepoDeliveryPolicyItem, type WorkbenchCardItem } from "./PipelineTaskDrawer";
 import "./execution-workbench.css";
 
@@ -492,17 +493,18 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
     return () => window.removeEventListener("opc:autopilot-updated", onUpdated);
   }, [loadBoard]);
 
-  // Poll every 8s while design or working tasks are active
+  // A drawer also follows changes made directly in Herdr, including finished tasks.
   const hasActiveWork = Boolean(
     board && ((board.counts.design ?? 0) > 0 || (board.counts.working ?? 0) > 0),
   );
   useEffect(() => {
-    if (!hasActiveWork) return;
-    const timer = setInterval(() => {
-      void loadBoard({ silent: true });
-    }, 8000);
-    return () => clearInterval(timer);
-  }, [hasActiveWork, loadBoard]);
+    if (!hasActiveWork && !selectedTaskId) return;
+    const refresh = () => { if (!document.hidden) void loadBoard({ silent: true }); };
+    if (selectedTaskId) refresh();
+    const timer = setInterval(refresh, 8000);
+    window.addEventListener("focus", refresh);
+    return () => { clearInterval(timer); window.removeEventListener("focus", refresh); };
+  }, [hasActiveWork, selectedTaskId, loadBoard]);
 
   const loadConcurrency = useCallback(async () => {
     try {
@@ -1482,12 +1484,14 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                           ? "异常"
                           : direct.status === "done"
                             ? "已完成"
-                            : "Herdr 运行中"}
+                            : direct.status === "stopped" ? "执行已停止" : direct.channel === "agent_home_bot" ? "Bot 执行中" : "已派发"}
               </span>
               )}
               {direct.delivery?.pendingRunId && <span className="ewb-badge is-warn">{direct.delivery.pendingRunId}</span>}
-              {direct.herdrTerminal && <span className="ewb-badge">终端 {direct.herdrTerminal}</span>}
-              {direct.herdrSpaceName && <span className="ewb-badge is-node">{direct.herdrSpaceName}</span>}
+              {direct.channel === "herdr_coding_agent" && direct.status !== "queued" && <span className="ewb-badge" title={p.workspacePresence?.checkedAt}>
+                {workspaceLabel(p.workspacePresence)}
+              </span>}
+              {p.workspacePresence?.tab === "open" && direct.herdrTerminal && <span className="ewb-badge">终端 {direct.herdrTerminal}</span>}
             </>
           )}
 

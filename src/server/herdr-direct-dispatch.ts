@@ -22,6 +22,7 @@ import {
   isArchivedTaskStatus,
   isCompletedFinishStatus,
   directVerifyCommand,
+  herdrWorkspaceKey,
   type CloseoutState,
   type DeliveryCloseoutMode,
   type DirectCallbackEvent,
@@ -34,12 +35,14 @@ import {
   type HerdrFlowDispatchParams,
   type HerdrIsolationMode,
   type HflowExecutionSnapshot,
+  type PastHerdrWorkspace,
   type PipelineExecutorOption,
   type TaskRepoResolution,
 } from "../execution-pipeline-types.ts";
 import type { PlanningTask } from "../task-planning-types.ts";
 import { closeHerdrTerminalAndTab, type CloseHerdrTabResult } from "./herdr-tab-cleanup.ts";
 import { resolveProjectHerdrSpace } from "./herdr-space-router.ts";
+import { readHerdrWorkspaces } from "./herdr-workspaces.ts";
 import {
   KNOWN_CODING_AGENTS,
   buildCodingAgentLaunch,
@@ -142,6 +145,8 @@ export interface DirectDispatchOptions {
   herdrFlow?: HerdrFlowDispatchParams | null;
   cwd?: string | null;
   bypassQueue?: boolean;
+  newWorkspace?: boolean;
+  expectedWorkspace?: string;
 }
 
 interface DirectDispatchResult {
@@ -703,6 +708,19 @@ interface GitSnapshot {
   dirtyFiles: string[];
 }
 
+function workspaceHistory(task: PlanningTask, next: DirectHerdrDispatchRecord) {
+  const { directDispatch: prior, previousWorkspaces } = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+  if (prior?.channel !== "herdr_coding_agent" || !prior.herdrTerminal || herdrWorkspaceKey(prior) === herdrWorkspaceKey(next)) {
+    return previousWorkspaces;
+  }
+  const entry: PastHerdrWorkspace = {
+    dispatchedAt: prior.dispatchedAt, executorName: prior.executorName, repoPath: prior.repoPath,
+    herdrSpaceName: prior.herdrSpaceName, herdrTerminal: prior.herdrTerminal, status: prior.status,
+    lastScreen: prior.lastScreen?.slice(-2000),
+  };
+  return [entry, ...(previousWorkspaces ?? [])].slice(0, 10);
+}
+
 export class HerdrDirectDispatchService {
   private scanCache: { at: number; result: ExecutorScanResult } | null = null;
   private scanInflight: Promise<ExecutorScanResult> | null = null;
@@ -710,6 +728,7 @@ export class HerdrDirectDispatchService {
   private readonly attemptedFallbackRuns = new Set<string>();
   private readonly lastPrCheckAt = new Map<string, number>();
   private readonly scheduledTabCleanups = new Set<string>();
+  private readonly sendingFollowups = new Set<string>();
   private readonly closingTabs = new Map<string, Promise<{ ok: true } & CloseHerdrTabResult>>();
   private readonly dispatchingTasks = new Map<string, Promise<DirectDispatchResult>>();
   private readonly launchingMachines = new Map<string, string>();
@@ -717,6 +736,41 @@ export class HerdrDirectDispatchService {
   private drainRequested = false;
 
   constructor(private readonly deps: DirectDispatchDeps) {}
+
+  readWorkspaces() {
+    const env = this.enrichedEnv();
+    return readHerdrWorkspaces(this.exec(), this.herdrAppBinary(env.PATH ?? ""), this.hcBinary(env.PATH ?? ""), env);
+  }
+
+  private requireWorkspace(taskId: string, key: string) {
+    const task = this.deps.taskPlanning.getTask(taskId);
+    const dispatch = extractTaskPipelineMetadata(task.metadata, task.sourceRef).directDispatch;
+    if (!dispatch || dispatch.channel !== "herdr_coding_agent" || herdrWorkspaceKey(dispatch) !== key) {
+      throw new ApiError(409, "workspace_changed", "任务的工作区已经变化，请刷新后重试。");
+    }
+    return dispatch;
+  }
+
+  async focusWorkspace(taskId: string, key: string) {
+    const dispatch = this.requireWorkspace(taskId, key);
+    const lookup = await this.readWorkspaces();
+    this.requireWorkspace(taskId, key);
+    const presence = lookup(taskId, dispatch);
+    const env = this.enrichedEnv();
+    const app = this.herdrAppBinary(env.PATH ?? "");
+    if (presence.tab === "open" && dispatch.herdrTerminal) {
+      try {
+        await this.exec()(app, ["do", "agent.focus", "--terminal", dispatch.herdrTerminal], { timeout: 3000, env });
+      } catch {
+        await this.exec()(app, ["do", "pane.focus", "--terminal", dispatch.herdrTerminal], { timeout: 3000, env });
+      }
+    } else if (presence.spaceId) {
+      await this.exec()(app, ["do", "space.select", "--id", presence.spaceId], { timeout: 3000, env });
+    } else {
+      throw new ApiError(409, "workspace_unavailable", presence.tab === "unknown" ? "暂时无法读取 Herdr 桌面。" : "原工作区已关闭，可为任务开启新工作区。");
+    }
+    return { ok: true };
+  }
 
   private callbackUrlForTask(taskId: string): string {
     const base =
@@ -1010,12 +1064,14 @@ export class HerdrDirectDispatchService {
 
   async closeTaskHerdrTab(
     taskId: string,
-    opts?: { force?: boolean; delayMs?: number },
+    opts?: { force?: boolean; delayMs?: number; expectedWorkspace?: string },
   ): Promise<{ ok: true } & CloseHerdrTabResult> {
     const noop = { ok: true as const, killedTerminal: false, closedTab: false, resolvedTabId: null };
     const task = this.getTaskForTabCleanup(taskId);
     if (!task) return noop;
     const direct = extractTaskPipelineMetadata(task.metadata, task.sourceRef).directDispatch;
+    if (opts?.expectedWorkspace) this.requireWorkspace(taskId, opts.expectedWorkspace);
+    if (opts?.expectedWorkspace && this.sendingFollowups.has(taskId)) throw new ApiError(409, "workspace_busy", "正在续接执行会话，请稍后重试。");
     if (!direct || direct.channel !== "herdr_coding_agent" || (!opts?.force && direct.herdrTabCleaned)) return noop;
     const delayMs = Math.max(0, opts?.delayMs ?? 0);
     if (delayMs > 0) {
@@ -1039,7 +1095,16 @@ export class HerdrDirectDispatchService {
       const exec = this.exec();
       const herdrAppBin = this.herdrAppBinary(env.PATH ?? "");
       const terminal = direct.herdrTerminal?.trim();
+      const before = (await this.readWorkspaces())(taskId, direct);
+      if (!this.isSameDispatch(direct, extractTaskPipelineMetadata(this.deps.taskPlanning.getTask(taskId).metadata).directDispatch)) return noop;
+      const alreadyGone = before.tab === "closed" && before.process === "ended";
       const checkedExec: DirectExecFn = async (file, args, options) => {
+        if (args[0] === "kill" || args[0] === "do") {
+          this.requireWorkspace(taskId, herdrWorkspaceKey(direct));
+        }
+        if (args[0] === "kill" && (before.process === "ended" || (before.process === "unknown" && before.tab !== "open"))) {
+          throw new Error("Cannot identify an active task terminal");
+        }
         if (file === herdrAppBin && args[0] === "do" && args[1] === "tab.close") {
           // The helper can fall back to the explicit ID. Require a fresh layout
           // check just before each close attempt, including its fallback call.
@@ -1057,7 +1122,7 @@ export class HerdrDirectDispatchService {
         }
         return exec(file, args, options);
       };
-      const result = await closeHerdrTerminalAndTab({
+      const result = alreadyGone ? noop : await closeHerdrTerminalAndTab({
         execFn: checkedExec,
         hcBin: this.hcBinary(env.PATH ?? ""),
         herdrAppBin,
@@ -1065,13 +1130,22 @@ export class HerdrDirectDispatchService {
         terminal: direct.herdrTerminal,
         tabId: direct.herdrTabId,
       });
+      if (!alreadyGone && !result.killedTerminal && !result.closedTab) {
+        const presence = (await this.readWorkspaces())(taskId, direct);
+        if (presence.tab !== "closed" || presence.process !== "ended") {
+          if (opts?.force) throw new ApiError(503, "workspace_close_unconfirmed", "Herdr 尚未确认关闭，请刷新工作区状态后重试。");
+          return { ok: true as const, ...result };
+        }
+      }
       const fresh = this.getTaskForTabCleanup(taskId);
       if (fresh) {
         const pipe = extractTaskPipelineMetadata(fresh.metadata, fresh.sourceRef);
         const current = pipe.directDispatch;
         if (this.isSameDispatch(direct, current)) {
           const now = nowIso();
-          this.persistDirectDispatch(fresh, { ...current, herdrTabCleaned: true, herdrTabCleanedAt: now, updatedAt: now },
+          const stopped = opts?.force && ["running", "dispatched", "blocked"].includes(direct.status) && current.status !== "done";
+          this.persistDirectDispatch(fresh, { ...current, ...(stopped ? { status: "stopped", callbackTokenHash: null } as const : {}),
+            herdrTabCleaned: true, herdrTabCleanedAt: now, updatedAt: now },
             undefined, pipe.execution?.closeout ? { ...pipe.execution.closeout, cleanedTerminals: true } : undefined);
         }
       }
@@ -1089,6 +1163,7 @@ export class HerdrDirectDispatchService {
     taskId: string,
     opts?: DirectDispatchOptions,
   ): Promise<DirectDispatchResult> {
+    if (this.sendingFollowups.has(taskId) || this.applyingTasks.has(taskId)) throw new ApiError(409, "workspace_busy", "当前会话正在处理指令或交付，请稍后再开启工作区。");
     const inflight = this.dispatchingTasks.get(taskId);
     if (inflight) return inflight;
     const dispatch = this.dispatchTaskOnce(taskId, opts).finally(() => {
@@ -1107,8 +1182,10 @@ export class HerdrDirectDispatchService {
   private async dispatchTaskOnce(taskId: string, opts?: DirectDispatchOptions): Promise<DirectDispatchResult> {
     const task = this.deps.taskPlanning.getTask(taskId);
     const pipeMeta = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+    if (opts?.expectedWorkspace) this.requireWorkspace(taskId, opts.expectedWorkspace);
     const queued = pipeMeta.directDispatch?.status === "queued" ? pipeMeta.directDispatch : null;
     const fromQueue = opts?.bypassQueue ? queued : null;
+    const newWorkspace = fromQueue?.newWorkspace ?? opts?.newWorkspace ?? false;
 
     const mergedFlow = fromQueue?.herdrFlowParams ?? sanitizeHerdrFlowParams({
       ...(pipeMeta.herdrFlow ?? {}),
@@ -1124,7 +1201,8 @@ export class HerdrDirectDispatchService {
 
     let chosen: PipelineExecutorOption | undefined;
     if (requestedExecutor === "auto") {
-      chosen = scan.executors.find((e) => e.id === scan.defaultExecutorId) ?? scan.executors[0];
+      const choices = newWorkspace ? scan.executors.filter((e) => e.kind === "coding_agent") : scan.executors;
+      chosen = choices.find((e) => e.id === scan.defaultExecutorId) ?? choices[0];
     } else {
       chosen = scan.executors.find((e) => e.id === requestedExecutor || e.command === requestedExecutor || e.botId === requestedExecutor);
     }
@@ -1141,6 +1219,7 @@ export class HerdrDirectDispatchService {
 
     const machine = fromQueue?.queueHost ?? resolveDispatchMachine(mergedFlow, chosen, scan.herdrMachines);
     const isBot = chosen.kind === "bot" && Boolean(chosen.botId);
+    if (newWorkspace && isBot) throw new ApiError(400, "coding_agent_required", "开启 Herdr 工作区需要选择 Coding Agent。");
     const matchedMachine = isBot ? undefined : matchRemoteMachine(normalizeDispatchMachine(mergedFlow.host), scan.herdrMachines);
     if (!isBot && !repoPath) {
       throw new ApiError(
@@ -1158,6 +1237,8 @@ export class HerdrDirectDispatchService {
     const deliveryPolicy = this.resolveEffectivePolicy(task.project, mergedFlow, Boolean(pipeMeta.protectedRepo));
     const latest = this.deps.taskPlanning.getTask(taskId);
     const previous = extractTaskPipelineMetadata(latest.metadata, latest.sourceRef).directDispatch;
+    if (opts?.expectedWorkspace) this.requireWorkspace(taskId, opts.expectedWorkspace);
+    const closePrevious = () => this.closeTaskHerdrTab(taskId, newWorkspace && previous ? { force: true, expectedWorkspace: herdrWorkspaceKey(previous) } : undefined);
     if (fromQueue && previous?.status !== "queued") {
       throw new ApiError(409, "dispatch_inactive", "任务已退出派发队列");
     }
@@ -1173,7 +1254,7 @@ export class HerdrDirectDispatchService {
       const replacesActive = previous && (previous.status === "running" || previous.status === "dispatched") &&
         normalizeDispatchMachine(previous.queueHost ?? previous.herdrFlowParams?.host).toLowerCase() === machine.toLowerCase();
       if (activeCount >= limit || (!replacesActive && queue.length > 0)) {
-        if (previous?.herdrTerminal || previous?.herdrTabId) await this.closeTaskHerdrTab(taskId);
+        if (previous?.herdrTerminal || previous?.herdrTabId) await closePrevious();
         const sameQueue = queued?.queueHost?.toLowerCase() === machine.toLowerCase();
         const dispatch: DirectHerdrDispatchRecord = {
           channel: isBot ? "agent_home_bot" : "herdr_coding_agent",
@@ -1186,6 +1267,7 @@ export class HerdrDirectDispatchService {
           queuedAt: sameQueue ? queued?.queuedAt ?? now : now,
           queuePosition: sameQueue ? queued?.queuePosition : queue.length + 1,
           queueLimit: limit,
+          newWorkspace,
           status: "queued",
           dispatchedAt: now,
           updatedAt: now,
@@ -1258,7 +1340,7 @@ export class HerdrDirectDispatchService {
     } else {
       const gitSnap = await this.inspectGitState(cwd);
       if (previous?.channel === "herdr_coding_agent" && (previous.herdrTerminal || previous.herdrTabId)) {
-        await this.closeTaskHerdrTab(taskId);
+        await closePrevious();
       }
       record = await this.launchInHerdr(
         task,
@@ -1272,6 +1354,7 @@ export class HerdrDirectDispatchService {
         { url: callbackUrl, token: callbackToken, tokenHash: callbackTokenHash },
         now,
         matchedMachine,
+        { newWorkspace },
       );
     }
 
@@ -1280,8 +1363,10 @@ export class HerdrDirectDispatchService {
   }
 
   private saveDispatch(taskId: string, record: DirectHerdrDispatchRecord, herdrFlow: HerdrFlowDispatchParams): PlanningTask {
-    const meta = asRecord(this.deps.taskPlanning.getTask(taskId).metadata) ?? {};
+    const current = this.deps.taskPlanning.getTask(taskId);
+    const meta = asRecord(current.metadata) ?? {};
     const pipeline = { ...(asRecord(meta.pipeline) ?? {}) };
+    pipeline.previousWorkspaces = workspaceHistory(current, record);
     pipeline.executorId = record.executorId;
     pipeline.herdrFlow = herdrFlow;
     pipeline.directDispatch = record;
@@ -1393,15 +1478,15 @@ export class HerdrDirectDispatchService {
     callback: { url: string; token: string; tokenHash: string },
     now: string,
     matchedMachine?: string,
-    resumeOpts?: { sessionId: string; cliArgs: string[] },
+    options?: { newWorkspace?: boolean; resume?: { sessionId: string; cliArgs: string[]; spaceId?: string | null; spaceName?: string | null } },
   ): Promise<DirectHerdrDispatchRecord> {
     const spec = findCodingAgentAdapter(executor.id) ?? findCodingAgentAdapter(executor.command);
     const binPath = (matchedMachine ? executor.command : executor.binPath ?? executor.command) ?? "claude";
-    const launch = resumeOpts
+    const launch = options?.resume
       ? {
-          cliArgs: resumeOpts.cliArgs,
+          cliArgs: options.resume.cliArgs,
           launchMode: spec?.launchMode ?? ("print_session" as const),
-          sessionId: resumeOpts.sessionId,
+          sessionId: options.resume.sessionId,
           trustStrategy: spec?.trustStrategy ?? "官方会话续接模式（--resume）",
         }
       : buildCodingAgentLaunch(spec, prompt, cwd);
@@ -1412,8 +1497,12 @@ export class HerdrDirectDispatchService {
     const hc = this.hcBinary(enrichedPath);
     const herdrApp = this.herdrAppBinary(enrichedPath);
 
-    const cleanId = `${task.id}${Date.now().toString(36)}`.replace(/[^a-z0-9]/gi, "").toLowerCase();
-    const resolvedSpace = await resolveProjectHerdrSpace({
+    const cleanId = randomUUID().replaceAll("-", "").slice(0, 14);
+    const resolvedSpace = options?.newWorkspace ? {
+      spaceId: `spopc${cleanId}`, spaceName: `${task.project} · ${task.title.replace(/\s+/g, " ").slice(0, 24)} · ${cleanId.slice(-4)}`, reused: false,
+    } : options?.resume?.spaceId ? {
+      spaceId: options.resume.spaceId, spaceName: options.resume.spaceName || task.project, reused: true,
+    } : await resolveProjectHerdrSpace({
       workspace: cwd,
       project: task.project,
       fallbackSpaceId: `spopc${cleanId.slice(-14)}`,
@@ -1658,7 +1747,22 @@ export class HerdrDirectDispatchService {
         status = mapHcState(info.state, info.status, info.exit_code, info.turn);
       } catch {
         rawState = "unreachable";
+        const presence = (await this.readWorkspaces())(taskId, direct);
+        if (presence.process !== "live") {
+          const fresh = this.deps.taskPlanning.getTask(taskId);
+          const current = extractTaskPipelineMetadata(fresh.metadata, fresh.sourceRef).directDispatch;
+          if (!this.isSameDispatch(direct, current)) throw new ApiError(409, "workspace_changed", "任务的执行会话已经变化。");
+          const stopped = presence.process === "ended" && ["running", "dispatched", "blocked"].includes(current.status);
+          if (stopped) this.persistDirectDispatch(fresh, { ...current, status: "stopped", updatedAt: now });
+          return {
+            taskId, channel: current.channel, status: stopped ? "stopped" : current.status, rawState: presence.process,
+            executorName: current.executorName, repoPath: current.repoPath, herdrTerminal: null, herdrSpaceName: presence.spaceName,
+            botTaskId: null, screen: current.lastScreen ?? "", delivery: current.delivery ?? null,
+            deliveryPolicy: current.deliveryPolicy ?? null, updatedAt: now,
+          };
+        }
       }
+      screen = "";
       try {
         const { stdout: screenRaw } = await this.exec()(hc, ["read", "--lines", "100", direct.herdrTerminal], {
           timeout: 3000,
@@ -1667,7 +1771,7 @@ export class HerdrDirectDispatchService {
         });
         screen = cleanAnsi(screenRaw).trimEnd().slice(-8000);
       } catch {
-        // preserve previous screen if unavailable
+        // The saved screen is history; only fresh output is eligible for delivery reconciliation.
       }
     }
 
@@ -1900,7 +2004,12 @@ export class HerdrDirectDispatchService {
       lastScreen: screen || direct.lastScreen || null,
       updatedAt: now,
     };
-    this.persistDirectDispatch(task, updatedRecord, nextTaskStatus, closeoutRecord, detectedPrUrl);
+    const fresh = this.deps.taskPlanning.getTask(taskId);
+    const latest = extractTaskPipelineMetadata(fresh.metadata, fresh.sourceRef).directDispatch;
+    if (!this.isSameDispatch(direct, latest) || latest.status === "stopped" || latest.herdrTabCleaned !== direct.herdrTabCleaned) {
+      throw new ApiError(409, "workspace_changed", "执行会话已切换或关闭，请刷新。");
+    }
+    this.persistDirectDispatch(fresh, updatedRecord, nextTaskStatus, closeoutRecord, detectedPrUrl);
 
     if (autoFinished || (shouldCleanupTab && task.status === "done")) {
       if (effectivePolicy.autoCleanupHerdrTab && !updatedRecord.herdrTabCleaned) {
@@ -1969,6 +2078,7 @@ export class HerdrDirectDispatchService {
   }
 
   async applyCloseout(taskId: string, opts?: ApplyCloseoutOptions): Promise<ApplyCloseoutResult> {
+    if (this.dispatchingTasks.has(taskId) || this.sendingFollowups.has(taskId)) throw new ApiError(409, "workspace_busy", "执行会话正在切换，请稍后交付。");
     if (this.applyingTasks.has(taskId)) {
       throw new ApiError(409, "closeout_in_progress", "该任务正在执行复验与落盘合并，请稍候。");
     }
@@ -2293,6 +2403,10 @@ export class HerdrDirectDispatchService {
     const dirtyFiles = gitSnap?.dirtyFiles ?? [];
     const verifiedSha = payloadSha ?? (gitSnap?.headSha && gitSnap.headSha !== direct.baseSha ? gitSnap.headSha : direct.delivery?.commitSha ?? null);
     const branch = payloadBranch ?? gitSnap?.branch ?? direct.baseBranch ?? null;
+    const currentTask = this.deps.taskPlanning.getTask(taskId);
+    const currentDispatch = extractTaskPipelineMetadata(currentTask.metadata, currentTask.sourceRef).directDispatch;
+    if (!this.isSameDispatch(direct, currentDispatch)) throw new ApiError(409, "dispatch_inactive", "执行会话已关闭或被替换。");
+
 
     let nextDirectStatus: DirectHerdrDispatchRecord["status"] = direct.status;
     let nextTaskStatus: PlanningTask["status"] | undefined;
@@ -2427,7 +2541,7 @@ export class HerdrDirectDispatchService {
       callbackEvents: this.appendCallbackEvent(direct.callbackEvents, eventRecord),
       updatedAt: now,
     };
-    this.persistDirectDispatch(task, updatedRecord, nextTaskStatus, closeoutRecord, delivery.prUrl);
+    this.persistDirectDispatch(currentTask, updatedRecord, nextTaskStatus, closeoutRecord, delivery.prUrl);
 
     if (autoFinished || ((event === "merged" || event === "completed") && delivery.state === "merged")) {
       if (effectivePolicy.autoCleanupHerdrTab && !updatedRecord.herdrTabCleaned) {
@@ -2652,11 +2766,22 @@ export class HerdrDirectDispatchService {
     return result;
   }
 
-  async sendFollowup(taskId: string, message: string): Promise<{ ok: true; channel: DirectHerdrDispatchRecord["channel"] }> {
+  async sendFollowup(taskId: string, message: string, expectedWorkspace?: string): Promise<{ ok: true; channel: DirectHerdrDispatchRecord["channel"] }> {
+    if (this.sendingFollowups.has(taskId) || this.dispatchingTasks.has(taskId)) throw new ApiError(409, "workspace_busy", "执行会话正在处理请求，请稍后重试。");
+    this.sendingFollowups.add(taskId);
+    try {
+      return await this.sendFollowupOnce(taskId, message, expectedWorkspace);
+    } finally {
+      this.sendingFollowups.delete(taskId);
+    }
+  }
+
+  private async sendFollowupOnce(taskId: string, message: string, expectedWorkspace?: string): Promise<{ ok: true; channel: DirectHerdrDispatchRecord["channel"] }> {
     const trimmed = message.trim();
     if (!trimmed) throw new ApiError(400, "message_required", "指令内容不能为空");
     const task = this.deps.taskPlanning.getTask(taskId);
     const direct = extractTaskPipelineMetadata(task.metadata, task.sourceRef).directDispatch;
+    if (expectedWorkspace) this.requireWorkspace(taskId, expectedWorkspace);
     if (!direct) throw new ApiError(404, "no_direct_dispatch", "该任务尚未通过 Herdr / Bot 直发。");
     if (direct.status === "queued") throw new ApiError(409, "dispatch_queued", "任务仍在等待执行槽位。");
 
@@ -2686,7 +2811,9 @@ export class HerdrDirectDispatchService {
           const parsed = JSON.parse(infoRaw) as { state?: string };
           terminalState = parsed.state ?? "live";
         } catch {
-          terminalState = "finished";
+          const presence = (await this.readWorkspaces())(taskId, direct);
+          if (presence.process === "unknown") throw new ApiError(503, "workspace_unavailable", "暂时无法确认旧进程状态，请稍后重试。");
+          terminalState = presence.process === "ended" ? "finished" : "live";
         }
         if (terminalState === "live") {
           throw new ApiError(
@@ -2721,6 +2848,7 @@ export class HerdrDirectDispatchService {
         const callbackUrl = this.callbackUrlForTask(task.id);
         const gitSnap = cwd ? await this.inspectGitState(resolve(cwd)) : { isRepo: false, headSha: null, branch: null, commitSubject: null, dirtyFiles: [] };
         const now = nowIso();
+        this.requireWorkspace(taskId, herdrWorkspaceKey(direct));
         const resumed = await this.launchInHerdr(
           task,
           execOpt,
@@ -2733,7 +2861,10 @@ export class HerdrDirectDispatchService {
           { url: callbackUrl, token: callbackToken, tokenHash: callbackTokenHash },
           now,
           matchRemoteMachine(normalizeDispatchMachine(direct.herdrFlowParams?.host), scan.herdrMachines),
-          { sessionId: direct.cliSessionId, cliArgs: spec.buildResumeArgs(trimmed, cwd, direct.cliSessionId) },
+          { resume: {
+            sessionId: direct.cliSessionId, cliArgs: spec.buildResumeArgs(trimmed, cwd, direct.cliSessionId),
+            spaceId: direct.herdrSpaceId, spaceName: direct.herdrSpaceName,
+          } },
         );
         this.persistDirectDispatch(task, {
           ...resumed,
@@ -2752,6 +2883,11 @@ export class HerdrDirectDispatchService {
       }
 
       // Never pass --force so blocked permission prompts cannot be auto-bypassed.
+      if (expectedWorkspace) {
+        const presence = (await this.readWorkspaces())(taskId, direct);
+        this.requireWorkspace(taskId, expectedWorkspace);
+        if (presence.process !== "live") throw new ApiError(409, "workspace_inactive", "当前没有可交互的终端，请开启新工作区。");
+      }
       await this.exec()(hc, ["send", direct.herdrTerminal, trimmed], { timeout: 6000, env });
       this.persistDirectDispatch(task, { ...direct, status: "running", updatedAt: nowIso() });
       return { ok: true, channel: "herdr_coding_agent" };
@@ -2834,6 +2970,7 @@ export class HerdrDirectDispatchService {
   ): void {
     const meta = asRecord(task.metadata) ?? {};
     const pipeline: Record<string, unknown> = { ...(asRecord(meta.pipeline) ?? {}), directDispatch: record };
+    pipeline.previousWorkspaces = workspaceHistory(task, record);
     let nextExecution: HflowExecutionSnapshot | undefined;
     if (closeout) {
       const existingExec = (asRecord(meta.execution) ?? asRecord(pipeline.execution)) as Partial<HflowExecutionSnapshot> | null;
@@ -2941,6 +3078,7 @@ export function registerHerdrDirectDispatchRoutes(
   app.use(`${base}/tasks/:id/mark-done`, guard);
   app.use(`${base}/tasks/:id/stop`, guard);
   app.use(`${base}/tasks/:id/close-tab`, guard);
+  app.use(`${base}/tasks/:id/focus-workspace`, guard);
   app.use(`${base}/tasks/:id/dispatch-herdr`, guard);
 
   app.get(`${base}/executors`, async (c) => {
@@ -2960,6 +3098,8 @@ export function registerHerdrDirectDispatchRoutes(
       executorId: typeof body.executorId === "string" ? body.executorId : undefined,
       herdrFlow: asRecord(body.herdrFlow) ? (body.herdrFlow as HerdrFlowDispatchParams) : undefined,
       cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+      newWorkspace: body.newWorkspace === true,
+      expectedWorkspace: typeof body.expectedWorkspace === "string" ? body.expectedWorkspace : undefined,
     });
     return c.json(result);
   });
@@ -2972,7 +3112,7 @@ export function registerHerdrDirectDispatchRoutes(
   app.post(`${base}/tasks/:id/send`, async (c) => {
     const body = await readJsonBody(c);
     const message = typeof body.message === "string" ? body.message : typeof body.text === "string" ? body.text : "";
-    const result = await service.sendFollowup(c.req.param("id"), message);
+    const result = await service.sendFollowup(c.req.param("id"), message, typeof body.expectedWorkspace === "string" ? body.expectedWorkspace : undefined);
     return c.json(result);
   });
 
@@ -2998,9 +3138,16 @@ export function registerHerdrDirectDispatchRoutes(
     return c.json(result);
   });
 
-  app.post(`${base}/tasks/:id/close-tab`, async (c) =>
-    c.json(await service.closeTaskHerdrTab(c.req.param("id"), { force: true })),
-  );
+  app.post(`${base}/tasks/:id/focus-workspace`, async (c) => {
+    const body = await readJsonBody(c, true);
+    return c.json(await service.focusWorkspace(c.req.param("id"), String(body.expectedWorkspace ?? "")));
+  });
+  app.post(`${base}/tasks/:id/close-tab`, async (c) => {
+    const body = await readJsonBody(c, true);
+    return c.json(await service.closeTaskHerdrTab(c.req.param("id"), {
+      force: true, expectedWorkspace: typeof body.expectedWorkspace === "string" ? body.expectedWorkspace : undefined,
+    }));
+  });
 
   // Per-task authenticated reverse-hook endpoint (outside /api/opc/pipeline/* browser-cookie guard)
   app.post("/api/opc/pipeline-hooks/tasks/:id/callback", async (c) => {

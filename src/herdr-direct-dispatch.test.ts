@@ -9,6 +9,7 @@ import { Hono } from "hono";
 import {
   DEFAULT_MACHINE_CONCURRENCY_LIMIT,
   extractTaskPipelineMetadata,
+  herdrWorkspaceKey,
   type PipelineConcurrencySnapshot,
 } from "./execution-pipeline-types.ts";
 import {
@@ -23,6 +24,7 @@ import {
   type DirectExecFn,
 } from "./server/herdr-direct-dispatch.ts";
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./server/execution-pipeline.ts";
+import { readHerdrWorkspaces } from "./server/herdr-workspaces.ts";
 import { IntakeAgentService } from "./server/intake-agent.ts";
 import { ApiError } from "./server/logic.ts";
 import { TaskPlanningStore } from "./server/task-planning.ts";
@@ -230,6 +232,10 @@ function makeCleanupFixture(t: TestContext, autoCleanupHerdrTab = true) {
   let runCount = 0;
   let shared = false;
   let layoutAvailable = true;
+  let coreAvailable = true;
+  let tabOpen = false;
+  let terminalLive = false;
+  let spaceId = "sp-demo";
   let currentSha = "1111111000000000000000000000000000000001";
   const service = new HerdrDirectDispatchService({
     taskPlanning,
@@ -246,28 +252,98 @@ function makeCleanupFixture(t: TestContext, autoCleanupHerdrTab = true) {
       }
       if (args[0] === "run") {
         tabId = args.find((arg) => arg.startsWith("herdr.tab="))?.slice("herdr.tab=".length);
+        spaceId = args.find((arg) => arg.startsWith("herdr.space="))!.slice("herdr.space=".length);
+        tabOpen = true;
+        terminalLive = true;
         return { stdout: JSON.stringify({ address: `t${++runCount}` }), stderr: "" };
+      }
+      if (args[0] === "ls" && args.includes("--json")) {
+        if (!coreAvailable) throw new Error("core unavailable");
+        return { stdout: JSON.stringify({ terminals: terminalLive ? [{ address: `t${runCount}`, state: "live" }] : [] }), stderr: "" };
+      }
+      if (args[0] === "get") {
+        if (!coreAvailable || !terminalLive) throw new Error("terminal unavailable");
+        return { stdout: JSON.stringify({ state: "live", status: "idle" }), stderr: "" };
       }
       if (args[0] === "ls") {
         if (!layoutAvailable) throw new Error("desktop layout unavailable");
         const terminals = [{ terminal: `t${runCount}` }];
         if (shared) terminals.push({ terminal: "t-user" });
         return {
-          stdout: JSON.stringify({ spaces: [{ id: "sp-demo", name: "demo", folder: repoDir, tabs: tabId ? [{ id: tabId, terminals }] : [] }] }),
+          stdout: JSON.stringify({ spaces: [{ id: spaceId, name: "demo", folder: repoDir, tabs: tabOpen ? [{ id: tabId, terminals }] : [] }] }),
           stderr: "",
         };
       }
+      if (args[0] === "kill") terminalLive = false;
+      if (args[1] === "tab.close") tabOpen = false;
       return { stdout: "", stderr: "" };
     },
   });
   return {
     taskPlanning, task, service, calls,
+    board: () => new ExecutionPipelineService({ db, taskPlanning, getHerdrWorkspaces: () => service.readWorkspaces() }).getFourStageBoard(),
     dispatch: () => service.dispatchTask(task.id, { executorId: "agent:agy" }),
     shareTab: () => { shared = true; },
     hideLayout: () => { layoutAvailable = false; },
+    hideCore: () => { coreAvailable = false; },
+    closeInDesktop: (keepProcess = false) => { tabOpen = false; terminalLive = keepProcess; },
     landCommit: () => { currentSha = "2222222000000000000000000000000000000002"; },
   };
 }
+
+test("external close is visible on the board, old project can be opened, and a fresh workspace keeps task history", async (t) => {
+  const fx = makeCleanupFixture(t);
+  const first = (await fx.dispatch()).dispatch;
+  const lookup = async () => (await fx.service.readWorkspaces())(fx.task.id, first);
+  assert.equal((await lookup()).tab, "open");
+  fx.closeInDesktop(true);
+  assert.equal((await lookup()).tab, "closed");
+  assert.equal((await lookup()).process, "live");
+  fx.closeInDesktop();
+  const presence = await lookup();
+  assert.equal(presence.process, "ended");
+  const board = await fx.board();
+  assert.equal(board.stages.working.find((task) => task.id === fx.task.id)?.pipeline.workspacePresence?.tab, "closed");
+  await fx.service.focusWorkspace(fx.task.id, herdrWorkspaceKey(first));
+  assert.deepEqual(fx.calls.at(-1), ["do", "space.select", "--id", first.herdrSpaceId]);
+  fx.landCommit();
+  const ended = await fx.service.readLiveStatus(fx.task.id);
+  assert.equal(ended.status, "stopped");
+  assert.notEqual(ended.delivery?.state, "merged");
+  const replacement = await fx.service.dispatchTask(fx.task.id, { newWorkspace: true, expectedWorkspace: herdrWorkspaceKey(first) });
+  assert.notEqual(replacement.dispatch.herdrSpaceId, first.herdrSpaceId);
+  assert.notEqual(replacement.dispatch.herdrTabId, first.herdrTabId);
+  assert.equal(extractTaskPipelineMetadata(replacement.task.metadata).previousWorkspaces?.[0]?.herdrTerminal, first.herdrTerminal);
+  await assert.rejects(fx.service.closeTaskHerdrTab(fx.task.id, { force: true, expectedWorkspace: herdrWorkspaceKey(first) }), /工作区已经变化/);
+  assert.equal(fx.calls.filter(isCleanupCommand).length, 0);
+});
+
+test("an unreachable desktop and core leave the dispatch retryable and do not report a successful close", async (t) => {
+  const fx = makeCleanupFixture(t);
+  const first = (await fx.dispatch()).dispatch;
+  fx.hideLayout();
+  fx.hideCore();
+  const presence = (await fx.service.readWorkspaces())(fx.task.id, first);
+  assert.deepEqual([presence.tab, presence.process], ["unknown", "unknown"]);
+  assert.equal((await fx.service.readLiveStatus(fx.task.id)).rawState, "unknown");
+  await assert.rejects(fx.service.closeTaskHerdrTab(fx.task.id, { force: true }), /尚未确认关闭/);
+  assert.notEqual(extractTaskPipelineMetadata(fx.taskPlanning.getTask(fx.task.id).metadata).directDispatch?.herdrTabCleaned, true);
+});
+
+test("workspace lookup preserves uncertainty on a disconnected host and rejects a terminal belonging to another task", async (t) => {
+  const fx = makeCleanupFixture(t);
+  const { dispatch } = await fx.dispatch();
+  const lookup = await readHerdrWorkspaces(async (file) => ({
+    stdout: JSON.stringify(file === "desktop" ? { spaces: [{
+      id: "sp", tabs: [{ id: "tab", terminals: [{ terminal: "t1" }] }],
+    }] } : { terminals: [{ address: "t1", state: "live", labels: { "opc.task": "different-task" } }], machines: [{ name: "remote", status: "offline" }] }),
+    stderr: "",
+  }), "desktop", "core", {});
+  const reused = lookup(fx.task.id, { ...dispatch, herdrTerminal: "t1" });
+  assert.equal(reused.tab, "closed");
+  assert.equal(reused.process, "ended");
+  assert.equal(lookup(fx.task.id, { ...dispatch, herdrTerminal: "remote/t1" }).process, "unknown");
+});
 
 test("stop cleans up the direct terminal and tab and does not repeat cleanup", async (t) => {
   const { task, taskPlanning, service, calls, dispatch } = makeCleanupFixture(t);

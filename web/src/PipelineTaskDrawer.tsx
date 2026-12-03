@@ -15,6 +15,7 @@ import {
   isCompletedFinishStatus,
   type AvailableRepoOption,
   directVerifyCommand,
+  herdrWorkspaceKey,
   resolveCloseoutRules,
   type DirectDispatchDeliveryInfo,
   type FleetNodeSummary,
@@ -34,6 +35,7 @@ import {
 import type { PlanningTask } from "../../src/task-planning-types";
 import { request } from "./api";
 import { HflowGraphPanel } from "./HflowGraphPanel";
+import { HerdrWorkspacePanel } from "./HerdrWorkspacePanel";
 import { RepoRecognition } from "./RepoRecognition";
 import { TaskCloseoutPanel } from "./TaskCloseoutPanel";
 import { repoRecommendationPatch } from "./repo-recognition";
@@ -225,6 +227,7 @@ function OpenTaskDrawer({
   const [tail, setTail] = useState(direct?.lastScreen ?? "");
   const [followup, setFollowup] = useState("");
   const [applyPush, setApplyPush] = useState(false);
+  useEffect(() => setFollowup(""), [direct?.dispatchedAt, direct?.herdrTabId]);
   const [applying, setApplying] = useState(false);
   const [closeoutError, setCloseoutError] = useState("");
   const followupRef = useRef<HTMLInputElement>(null);
@@ -260,8 +263,11 @@ function OpenTaskDrawer({
   }, [task.id, pipeline.resolvedRepoPath, pipeline.herdrFlow?.cwd]);
 
   const delivery = direct?.delivery ?? null;
+  const workspace = pipeline.workspacePresence;
+  const isHerdr = direct?.channel === "herdr_coding_agent";
+  const resumeSession = isHerdr && workspace?.process === "ended" && direct.launchAdapterMode === "print_session" && Boolean(direct.cliSessionId);
   const canSendFollowup = direct?.channel === "agent_home_bot" ? Boolean(direct.botId)
-    : Boolean(direct?.herdrTerminal && (!direct.herdrTabCleaned || (direct.launchAdapterMode === "print_session" && direct.cliSessionId)));
+    : resumeSession || (workspace?.process === "live" && direct?.launchAdapterMode !== "print_session");
   const hasMergedCommit = delivery?.state === "merged" && Boolean(delivery.commitSha);
   const isArchived = isArchivedTaskStatus(task.status);
   const canArchive = isCompletedFinishStatus(task.status);
@@ -282,10 +288,8 @@ function OpenTaskDrawer({
   }, [design?.designMarkdown]);
 
   useEffect(() => {
-    if (direct?.lastScreen && !tail) {
-      setTail(direct.lastScreen);
-    }
-  }, [direct?.lastScreen]);
+    setTail(direct?.lastScreen ?? "");
+  }, [direct?.dispatchedAt, direct?.lastScreen]);
 
   useEffect(() => {
     const previousFocus = document.activeElement;
@@ -508,9 +512,9 @@ function OpenTaskDrawer({
     }
   };
 
-  const handleDispatchNow = async () => {
+  const handleDispatchNow = async (newWorkspace = false) => {
     const payload = buildHerdrFlowPayload();
-    if (task.stage === "todo") {
+    if (task.stage === "todo" && !newWorkspace) {
       await post(
         "advance",
         {
@@ -524,11 +528,12 @@ function OpenTaskDrawer({
       await post(
         "dispatch-herdr",
         {
-          executorId: executorId === "auto" ? null : executorId,
+          executorId: newWorkspace && isBotSelected ? direct?.executorId : executorId === "auto" ? null : executorId,
           herdrFlow: payload,
           cwd: cwd.trim() || undefined,
+          ...(newWorkspace ? { newWorkspace: true, expectedWorkspace: direct && herdrWorkspaceKey(direct) } : {}),
         },
-        isBotSelected ? `已重新发送给 ${selectedExecutor?.name ?? "Bot"}` : "已在 Herdr 启动新会话执行",
+        newWorkspace ? "已提交新工作区的派发请求" : isBotSelected ? `已重新发送给 ${selectedExecutor?.name ?? "Bot"}` : "已在 Herdr 启动新会话执行",
       );
     }
   };
@@ -564,11 +569,6 @@ function OpenTaskDrawer({
     } finally {
       setSavingDefault(false);
     }
-  };
-
-  const handleFocusHerdr = async () => {
-    if (!direct?.herdrTerminal) return;
-    await run("/api/opc/herdr/focus", "POST", { address: direct.herdrTerminal }, `已切换到 Herdr 终端 ${direct.herdrTerminal}`);
   };
 
   const handleRefreshLiveScreen = async () => {
@@ -629,7 +629,7 @@ function OpenTaskDrawer({
 
   const handleSendFollowup = async () => {
     const msg = followup.trim();
-    if (msg && await post("send", { message: msg }, "已发送后续指令")) setFollowup("");
+    if (msg && canSendFollowup && await post("send", { message: msg, ...(isHerdr ? { expectedWorkspace: herdrWorkspaceKey(direct) } : {}) }, "已发送后续指令")) setFollowup("");
   };
 
   const handleArchiveTask = async () => {
@@ -1244,24 +1244,16 @@ function OpenTaskDrawer({
                   </span>
                 ) : (
                   <span className={`ewb-badge ${isArchived && direct.status === "done" ? "is-archived" : (DIRECT_STATUS_LABELS[direct.status]?.cls ?? "is-qa")}`}>
-                    {isArchived && direct.status === "done" ? "已归档" : (DIRECT_STATUS_LABELS[direct.status]?.label ?? direct.status)}
+                    {isHerdr ? "上次执行 · " : ""}{isArchived && direct.status === "done" ? "已归档" : (DIRECT_STATUS_LABELS[direct.status]?.label ?? direct.status)}
                   </span>
                 )}
                 <span className="ewb-badge is-formation">{direct.executorName}</span>
-                {direct.herdrSpaceName && <span className="ewb-badge is-node">Herdr 空间：{direct.herdrSpaceName}</span>}
-                {direct.herdrTerminal && <span className="ewb-badge">终端 {direct.herdrTerminal}</span>}
-                {direct.launchAdapterMode === "print_session" && (
-                  <span className="ewb-badge is-ok" title={direct.cliSessionId ? `会话 ID: ${direct.cliSessionId}` : undefined}>
-                    免信任弹窗会话
-                  </span>
-                )}
-                {direct.herdrTabCleaned && <span className="ewb-badge is-ok">Herdr Tab 已清</span>}
                 {direct.botTaskId && <span className="ewb-badge">Bot 任务 {direct.botTaskId.slice(0, 10)}</span>}
                 {delivery?.branch && <span className="ewb-badge">分支 {delivery.branch}</span>}
-                {delivery?.commitSha && <span className={`ewb-badge${hasMergedCommit ? " is-ok" : ""}`}>当前提交 {delivery.commitSha.slice(0, 7)}</span>}
+                {delivery?.commitSha && <span className={`ewb-badge${hasMergedCommit ? " is-ok" : ""}`}>记录提交 {delivery.commitSha.slice(0, 7)}</span>}
                 {delivery?.verifyPassed === true && <span className="ewb-badge is-ok">验收通过</span>}
                 {delivery?.auditVerdict && <span className={`ewb-badge ${/^pass$/i.test(delivery.auditVerdict) ? "is-ok" : "is-warn"}`}>审计 {delivery.auditVerdict}</span>}
-                {direct.callbackUrl && <span className="ewb-badge is-node" title={direct.callbackUrl}>反钩子已接入</span>}
+                {direct.callbackUrl && (!isHerdr || workspace?.process === "live") && <span className="ewb-badge is-node" title={direct.callbackUrl}>反钩子已接入</span>}
               </div>
               {direct.status === "queued" && (
                 <div className="ewb-queue-callout" role="status">
@@ -1273,14 +1265,20 @@ function OpenTaskDrawer({
                   </p>
                 </div>
               )}
+              {isHerdr && direct.status !== "queued" && <HerdrWorkspacePanel
+                direct={direct} presence={workspace} history={pipeline.previousWorkspaces} busy={busy}
+                onFocus={() => void post("focus-workspace", { expectedWorkspace: herdrWorkspaceKey(direct) })}
+                onClose={() => void post("close-tab", { expectedWorkspace: herdrWorkspaceKey(direct) }, "本任务的旧会话已关闭")}
+                onStart={() => void handleDispatchNow(true)} onRefresh={() => void onRefresh()}
+              />}
               {direct.repoPath && <p className="ewb-session-dir">本次执行目录 <code>{direct.repoPath}</code></p>}
 
-              {direct.status === "blocked" && (
+              {direct.status === "blocked" && (!isHerdr || workspace?.process === "live") && (
                 <p className="ewb-banner is-error" role="status">
                   {delivery?.summary
                     ? `${delivery.summary}`
                     : "终端正在等待交互确认（例如首次进入新目录时的工作区信任提示）。"}
-                  {direct.herdrTerminal ? " 可点下方「切到 Herdr 终端 ↗」确认，或点击「重新派发」使用新版 Coding Agent 官方免弹窗适配。" : ""}
+                  {workspace?.tab === "open" ? " 可点击「打开原会话」查看终端。" : ""}
                 </p>
               )}
 
@@ -1306,28 +1304,18 @@ function OpenTaskDrawer({
               )}
 
               <div className="ewb-card-actions">
-                {direct.herdrTerminal && (
-                  <button type="button" className="ewb-btn-primary" disabled={busy} onClick={() => void handleFocusHerdr()}>
-                    切到 Herdr 终端 ↗
-                  </button>
-                )}
-                {direct.herdrTerminal && !direct.herdrTabCleaned && (
-                  <button type="button" disabled={busy} onClick={() => void post("close-tab", {}, "已关闭并清理该 Herdr Tab")}>
-                    关闭 Herdr Tab
-                  </button>
-                )}
-                <button type="button" disabled={busy} onClick={() => void handleRefreshLiveScreen()}>
-                  刷新状态与输出
-                </button>
+                {(!isHerdr || workspace?.process === "live") && <button type="button" disabled={busy} onClick={() => void handleRefreshLiveScreen()}>
+                  刷新执行输出
+                </button>}
                 {task.stage !== "finish" && (
                   <button type="button" disabled={busy} onClick={() => void post("mark-done", {}, "已标记任务完成")}>
                     手工标记完成
                   </button>
                 )}
-                <button type="button" disabled={busy} onClick={() => void handleDispatchNow()}>
-                  重新派发
-                </button>
-                {(direct.status === "running" || direct.status === "queued") && (
+                {(!isHerdr || isBotSelected) && <button type="button" disabled={busy} onClick={() => void handleDispatchNow()}>
+                  {isBotSelected ? "重新派给 Bot" : "重新派发"}
+                </button>}
+                {((!isHerdr && direct.status === "running") || direct.status === "queued") && (
                   <button
                     type="button"
                     className="ewb-btn-danger"
@@ -1340,13 +1328,13 @@ function OpenTaskDrawer({
                 )}
               </div>
 
-              <div className="ewb-followup-row">
+              {canSendFollowup && <div className="ewb-followup-row">
                 <input
                   ref={followupRef}
                   aria-label="继续向 Herdr 或 Bot 发送指令"
                   value={followup}
                   disabled={busy}
-                  placeholder={direct.channel === "agent_home_bot" ? "给 Bot 补充一句指令…" : "直接向该 Herdr 终端追加指令…"}
+                  placeholder={resumeSession ? "输入下一步要求，续接上次 CLI 会话…" : direct.channel === "agent_home_bot" ? "给 Bot 补充一句指令…" : "直接向该 Herdr 终端追加指令…"}
                   onChange={(event) => setFollowup(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" && !event.nativeEvent.isComposing && followup.trim()) {
@@ -1356,11 +1344,15 @@ function OpenTaskDrawer({
                   }}
                 />
                 <button type="button" disabled={busy || !followup.trim()} onClick={() => void handleSendFollowup()}>
-                  发送指令
+                  {resumeSession ? "续接旧会话" : "发送指令"}
                 </button>
-              </div>
+              </div>}
 
-              {tail && <pre className="ewb-log-tail">{tail}</pre>}
+              {isHerdr && workspace?.process !== "live" ? <details className="ewb-workspace-history">
+                <summary>上次执行记录{direct.herdrTerminal ? ` · 原终端 ${direct.herdrTerminal}` : ""}</summary>
+                <p>{formatStamp(direct.dispatchedAt)} · {direct.executorName} · {direct.herdrSpaceName}</p>
+                {tail && <pre className="ewb-log-tail">{tail}</pre>}
+              </details> : tail && <pre className="ewb-log-tail">{tail}</pre>}
 
               {(direct.callbackEvents?.length ?? 0) > 0 && (
                 <div className="ewb-hook-timeline" aria-label="状态回传反钩子事件流">

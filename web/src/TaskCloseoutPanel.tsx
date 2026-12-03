@@ -28,7 +28,7 @@ export function TaskCloseoutPanel({ delivery, verifyCommand, targetBranch, opens
         {onPrepareRepair ? <>
           <button type="button" disabled={busy} onClick={() => onPrepareRepair(review.reason)}>准备修复指令</button>
           <span>检查指令后发给执行者，等修复完成再交付。</span>
-        </> : <span>可在本次执行目录修复，或用下方「重新派发」启动执行者。</span>}
+        </> : <span>可在本次执行目录修复，或启动新会话后把失败原因发给执行者。</span>}
       </div>
     </>}
     {hasDetails && <details className="ewb-closeout-details">

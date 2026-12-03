@@ -52,6 +52,7 @@ import {
   type FleetNodeSummary,
 } from "../execution-pipeline-types.ts";
 import type { PlanningTask } from "../task-planning-types.ts";
+import type { WorkspaceLookup } from "./herdr-workspaces.ts";
 import type { ReferenceRepoContext } from "../unified-dispatch-types.ts";
 import {
   listScheduledDirectDispatches,
@@ -245,6 +246,7 @@ export interface ExecutionPipelineDeps {
   getAutopilotSummary?: () => unknown;
   getFleetNodes?: () => Promise<FleetNodeSummary[]>;
   getExecutors?: () => Promise<ExecutorScanResult>;
+  getHerdrWorkspaces?: () => Promise<WorkspaceLookup>;
   resolveRepoPath?: (project: string) => string | null;
   resolveTaskRepo?: (task: PlanningTask, explicitCwd?: string | null) => TaskRepoResolution | null;
   listAvailableRepos?: () => AvailableRepoOption[];
@@ -1832,7 +1834,15 @@ export class ExecutionPipelineService {
       total: stages.todo.length + stages.design.length + stages.working.length + finishAll.length + archived.length,
     };
 
-    const [fleetNodes, execResult] = await this.readExecutionTargets();
+    const herdrCards = [...stages.working, ...finish, ...archived, ...stages.todo, ...stages.design]
+      .filter((card) => card.pipeline.directDispatch?.channel === "herdr_coding_agent" && card.pipeline.directDispatch.status !== "queued");
+    const [[fleetNodes, execResult], workspaceFor] = await Promise.all([
+      this.readExecutionTargets(),
+      herdrCards.length ? this.deps.getHerdrWorkspaces?.() : undefined,
+    ]);
+    if (workspaceFor) {
+      for (const card of herdrCards) card.pipeline.workspacePresence = workspaceFor(card.id, card.pipeline.directDispatch!);
+    }
     const { executors, herdrMachines } = execResult;
     let defaultExecutorId = execResult.defaultExecutorId;
 

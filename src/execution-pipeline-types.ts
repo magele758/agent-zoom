@@ -499,6 +499,7 @@ export interface DirectHerdrDispatchRecord {
   herdrTabId?: string | null;
   herdrTabCleaned?: boolean;
   herdrTabCleanedAt?: string | null;
+  newWorkspace?: boolean;
   cliSessionId?: string | null;
   launchAdapterMode?: "interactive_trusted" | "print_session";
   botId?: string | null;
@@ -522,6 +523,22 @@ export interface DirectHerdrDispatchRecord {
   dispatchedAt: string;
   updatedAt: string;
 }
+
+export function herdrWorkspaceKey(dispatch: DirectHerdrDispatchRecord): string {
+  return JSON.stringify([dispatch.dispatchedAt, dispatch.herdrTabId, dispatch.herdrTerminal]);
+}
+
+export interface HerdrWorkspacePresence {
+  tab: "open" | "closed" | "unknown";
+  process: "live" | "ended" | "unknown";
+  spaceId: string | null;
+  spaceName: string | null;
+  checkedAt: string;
+}
+
+export type PastHerdrWorkspace = Pick<DirectHerdrDispatchRecord,
+  "dispatchedAt" | "executorName" | "repoPath" | "herdrSpaceName" | "herdrTerminal" | "lastScreen" | "status"
+>;
 
 export const DEFAULT_MACHINE_CONCURRENCY_LIMIT = 6;
 export const MIN_MACHINE_CONCURRENCY_LIMIT = 1;
@@ -619,6 +636,9 @@ export interface TaskPipelineMetadata {
   executorId?: string | null;
   herdrFlow?: HerdrFlowDispatchParams | null;
   directDispatch?: DirectHerdrDispatchRecord | null;
+  /** Current observation, populated only when projecting the board. */
+  workspacePresence?: HerdrWorkspacePresence;
+  previousWorkspaces?: PastHerdrWorkspace[];
   resolvedRepoPath?: string | null;
   repoMatchSource?: RepoMatchSource | null;
   repoMatchReason?: string | null;
@@ -958,6 +978,9 @@ export function extractTaskPipelineMetadata(
     executorId,
     herdrFlow,
     directDispatch,
+    previousWorkspaces: Array.isArray(rawPipe.previousWorkspaces)
+      ? rawPipe.previousWorkspaces.filter((row): row is PastHerdrWorkspace => Boolean(row && typeof row.dispatchedAt === "string" && typeof row.executorName === "string"))
+      : undefined,
     archivedAt,
     archivedFromStatus,
     design,

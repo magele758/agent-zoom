@@ -566,6 +566,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     }),
     getFleetNodes: () => hflowBridge.probeFleetNodes(false),
     getExecutors: () => herdrDirectDispatch.scanExecutors(false),
+    getHerdrWorkspaces: () => herdrDirectDispatch.readWorkspaces(),
     resolveRepoPath: resolveRepoPathForDispatch,
     resolveTaskRepo,
     listAvailableRepos: () => taskRepoMatcher.listCatalog(),

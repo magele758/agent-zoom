@@ -857,6 +857,11 @@
   background: #fbf0eb;
 }
 .ewb-session-dir { margin: 4px 0; font-size: 12px; color: var(--ewb-muted); overflow-wrap: anywhere; }
+.ewb-herdr-workspace { display: grid; gap: 7px; padding: 10px 12px; border: 1px solid var(--ewb-line); background: var(--ewb-inset); }
+.ewb-herdr-workspace p, .ewb-workspace-history p { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.ewb-workspace-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ewb-herdr-workspace summary, .ewb-workspace-history summary { width: fit-content; cursor: pointer; font-size: 13px; }
+.ewb-past-workspace { display: grid; gap: 3px; margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--ewb-line); overflow-wrap: anywhere; font-size: 12px; }
 .ewb-closeout-callout h4 { margin: 0; font-size: 16px; }
 .ewb-closeout-callout p { margin: 0; overflow-wrap: anywhere; }
 .ewb-closeout-reason { white-space: pre-line; font-size: 13px; }
