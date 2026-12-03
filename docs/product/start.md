@@ -51,6 +51,22 @@ npm run opc -- connect data/zoom-local/submit.env
 - **目录与复用**。在「项目目录」建产品，在该产品下登记项目。展开子项目填层级和领域，可引用另一项目的版本或证据，留下采用方的用途。GitHub 公开仓库的接入命令是 `npm run opc -- project sync owner/repo --product 产品名`。
 - **工程自动选择**。执行服务需要有基线提交的本地 Git 仓库，在配置的 `projectWorkspaces` 中登记项目名与路径。默认两个独立角色使用 Codex。内置 Grok、agy 和 Cursor Agent 的实现适配。独立评审可用 Codex 或 Cursor 的只读模式；审批前调整节点执行者将产生新计划版本。[执行者配置](cli-runners.md)持久服务可在 `data/zoom-local/service.env` 中指定 `WORKFLOW_CONFIG`，或在启动新服务时运行 `OPC_WORKFLOW_CONFIG=/absolute/path/workflow.json npm run opc:start`。已运行的服务需重新启动才会读新配置。[执行配置和回执协议](../WORKFLOW_UPGRADE.md#接入实际项目)
 - **由任意 coding agent 发起**。例如在该 agent 的会话里调用 `npm run opc -- goal "修复同步" --request-id stock-17 --source grok --project "电商/库存" --context "thread-17"`。结构化草案可用 `submit`，项目键为 `projectKey`。
+- **从资料发现特性**。给本机服务配置 `OPC_DISCOVERY_CONFIG` 指向一个绝对路径的 JSON 文件。服务启动时和之后每小时检查一次。填写已在工作流中绑定的目标项目，挑选能说明现有能力的已提交文件，再填写日报关键词和参考开源仓的本地检出。分析复用工作流协调器的模型连接。只向模型提供命中的日报摘录及指定文件，并为候选保留原文行号、仓库提交和可测试的验收条件。每轮最多保存一条候选；同一批资料与仓库版本的重复扫描会跳过。`draftPlan` 开启后，使用已有项目的在途限制和复用门禁自动生成待批计划，审批后的实现与独立评审沿用工作流。
+
+```json
+{
+  "journalTerms": ["Agent-Native CLI", "CLI-Anything"],
+  "journalDays": 3,
+  "projects": [
+    { "project": "Context Graph/context-graph", "repo": "magele758/context-graph", "files": ["src/cli.ts"] }
+  ],
+  "references": [],
+  "draftPlan": true
+}
+```
+
+在 `data/zoom-local/service.env` 设置 `OPC_DISCOVERY_CONFIG` 后重新启动持久服务。用 `npm run opc -- sources discover` 预览，用 `npm run opc -- sources discover --apply` 立即扫描并保存。参考开源仓可加入 `references`，每项填写 `repo`、本地绝对 `path` 和 `files`。日报位置可用 `journalDir` 单独指定。
+
 - **持续吸收特性与维护问题**。把目标项目替换为已绑定的键，用下列命令在前台轮询已登记仓库。可单独指定参考的公开上游仓库，只抽取其新版本。想法、Issue 或 release 成为候选后，在界面开启该项目的「自动选题」。依据为影响、把握、投入及源材料，结果可跳过或交回修改。
 
 ```sh

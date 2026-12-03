@@ -9,6 +9,7 @@
     "start": "tsx src/server/index.ts",
     "build": "vite build",
     "test": "tsx --test src/server/logic.test.ts src/*.test.ts scripts/*.test.mjs",
+    "test:workbench-regression": "tsx --test src/opc-workbench-regression.test.ts src/task-repo-matcher.test.ts src/execution-pipeline.test.ts src/herdr-direct-dispatch.test.ts src/intake-design.test.ts src/intake-herdr-cli.test.ts src/ops-remote-discovery.test.ts",
     "adapt": "tsx src/adapter.ts",
     "mcp": "tsx src/cli.ts mcp",
     "enroll": "tsx src/cli.ts enroll",

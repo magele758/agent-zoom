@@ -58,3 +58,17 @@
 | 7 层商业闭环与伴生服务 | `src/commercial.test.ts` 与 `npm run opc:verify` 验证 18 项 L0–L6 蓝图资产一键纳管、5 套业务线打法库立项、6 大伴生服务健康探针与端到端首单闭环（UTM 获客 → 激活 → MoR 订单入账 → Ed25519 离线 OPCL1 签发验签 → DuckDB 17 列 Trace 漏斗同步）。[商业驾驶舱截图](../../data/opc-validation/opc-commercial-cockpit.png) |
 | 公司四部与全局看板修复 | `src/security-department.test.ts`、`src/operations-department.test.ts`、`src/resource-department.test.ts` 覆盖安全评审/整改复审、服务端点健康检查与版本台账、Agent Hub 额度窗口与手动订阅账单；全局看板多列对齐与 13 阶表头已完成浏览器截图回归。[全局看板截图](../../data/opc-validation/overview-fixed.png) |
 | 组织数字孪生全息沙盘 | 浏览器验证 `#digital-twin` 三透镜（全息空间沙盘 22 舱室、双闭环价值流、35 入口全功能星图）、昆仑夜航与宣纸堪舆双画布风格、信号回路筛选及十三阶全生命周期价值传送带。[夜航沙盘](../../data/opc-validation/digital-twin-night.png) · [宣纸沙盘](../../data/opc-validation/digital-twin-paper.png) · [双闭环视图](../../data/opc-validation/digital-twin-loops.png) · [全功能星图](../../data/opc-validation/digital-twin-atlas.png) |
+
+## 统一执行工作台 V2 特性与回归保障（2026-12-03）
+
+完整功能映射与防退化护栏见 [PRD Map](prd-map.md)。一键回归入口：`npm run test:workbench-regression && npm run typecheck && npm run build`。
+
+| 特性域 | 自动化回归覆盖与验收结果 |
+| --- | --- |
+| F1 看板滚动/筛选/批量/优先级着色/归档 | `src/execution-pipeline.test.ts` 覆盖 4 列表投影、单删/批量删、批量转状态、Finish 列表软归档与隔离；浏览器实测顶部对话条固定、列头固定、Finish 浅灰蒙层与 1440px/390px 无溢出。 |
+| F2 Orca 启发式异步入队入口 | `src/intake-design.test.ts` + `src/opc-workbench-regression.test.ts` 覆盖 Agent Home 分析入队、本地 CLI 无头分析（`claude --print --json-schema`）、直入 Todo 三模式，确保所有需求统一进入 Todo 列表。 |
+| F3 开源库相关性自动定位与 Todo 订正 | `src/task-repo-matcher.test.ts`（7 项）+ `src/opc-workbench-regression.test.ts` 覆盖自有 `magele758` 开源库扫描、中英文关键词 IDF 加权匹配、`agent-chatroom` 严格兜底、`POST /api/opc/pipeline/tasks/rebind-repos` 预演/落库订正及任务抽屉匹配徽标与候选一键切换。 |
+| F4 Herdr Space 防劫持 + 完成回执与 Tab 自动清理 | `src/herdr-direct-dispatch.test.ts` + `src/intake-herdr-cli.test.ts` + `src/opc-workbench-regression.test.ts` 覆盖 `hc get --json` 嵌套对象 `status: { app, state }` 解析、派发基线 `baseDirtyFiles` 排除、验收失败终端回执同步（`verify_failed`）、完成/合并后自动杀终端并关 Tab、以及已完成任务的孤儿 Tab 自动补清与 Space 按名优先防劫持。 |
+| F5 运维机器池远端服务探测 | `src/ops-remote-discovery.test.ts`（11 项）覆盖 `ubuntu1`/`ubuntu2`/`Win4090` 远端服务解析与降级。 |
+| 汇总结果 | `npm run test:workbench-regression` **54/54 通过**，`npm run typecheck` 双 tsconfig 0 错误，`npm run build` 通过。 |
+
