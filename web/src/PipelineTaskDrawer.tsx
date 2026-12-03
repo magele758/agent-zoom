@@ -14,8 +14,8 @@ import {
   isArchivedTaskStatus,
   isCompletedFinishStatus,
   type AvailableRepoOption,
-  type DeliveryCloseoutMode,
-  type DeliveryQualityGate,
+  directVerifyCommand,
+  resolveCloseoutRules,
   type DirectDispatchDeliveryInfo,
   type FleetNodeSummary,
   type FormationMode,
@@ -35,6 +35,7 @@ import type { PlanningTask } from "../../src/task-planning-types";
 import { request } from "./api";
 import { HflowGraphPanel } from "./HflowGraphPanel";
 import { RepoRecognition } from "./RepoRecognition";
+import { TaskCloseoutPanel } from "./TaskCloseoutPanel";
 import { repoRecommendationPatch } from "./repo-recognition";
 
 export interface RepoDeliveryPolicyItem {
@@ -224,6 +225,9 @@ function OpenTaskDrawer({
   const [tail, setTail] = useState(direct?.lastScreen ?? "");
   const [followup, setFollowup] = useState("");
   const [applyPush, setApplyPush] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [closeoutError, setCloseoutError] = useState("");
+  const followupRef = useRef<HTMLInputElement>(null);
 
   // Inline task editing & Bot revision state
   const [editingTask, setEditingTask] = useState(false);
@@ -256,51 +260,22 @@ function OpenTaskDrawer({
   }, [task.id, pipeline.resolvedRepoPath, pipeline.herdrFlow?.cwd]);
 
   const delivery = direct?.delivery ?? null;
+  const canSendFollowup = direct?.channel === "agent_home_bot" ? Boolean(direct.botId)
+    : Boolean(direct?.herdrTerminal && (!direct.herdrTabCleaned || (direct.launchAdapterMode === "print_session" && direct.cliSessionId)));
+  const hasMergedCommit = delivery?.state === "merged" && Boolean(delivery.commitSha);
   const isArchived = isArchivedTaskStatus(task.status);
   const canArchive = isCompletedFinishStatus(task.status);
   const url = externalUrl(gtm?.sourceUrl);
   const prUrl = externalUrl(execution?.closeout?.prUrl ?? delivery?.prUrl ?? task.prUrl);
   const id = encodeURIComponent(task.id);
 
-  const effectivePolicyView = useMemo(() => {
-    const repoPol = repoPolicies.find((p) => p.repo === task.project);
-    let mode: DeliveryCloseoutMode = deliverySettings?.defaultCloseoutMode ?? "auto_merge";
-    let source = "全局默认";
-    if (repoPol) {
-      if (repoPol.closeoutMode && repoPol.closeoutMode !== "inherit") {
-        mode = repoPol.closeoutMode;
-        source = "仓库策略";
-      } else if (repoPol.protectedRepo) {
-        mode = "open_pr";
-        source = "仓库策略";
-      } else if (repoPol.autoPush && mode === "auto_merge") {
-        mode = "auto_merge_push";
-        source = "仓库策略";
-      }
-    }
-    if (flowCloseout !== "auto") {
-      if (flowCloseout === "auto_merge") mode = "auto_merge";
-      else if (flowCloseout === "auto_push") mode = "auto_merge_push";
-      else if (flowCloseout === "open_pr") mode = "open_pr";
-      else if (flowCloseout === "plan_only") mode = "manual";
-      source = "单任务覆盖";
-    }
-    const gate: DeliveryQualityGate =
-      repoPol?.qualityGate && repoPol.qualityGate !== "inherit"
-        ? repoPol.qualityGate
-        : deliverySettings?.qualityGate ?? "verify_and_audit";
-    return {
-      mode,
-      gateLabel: gate === "verify_and_audit" ? "硬验收+异构审计" : "硬验收全绿",
-      modeLabel: DELIVERY_CLOSEOUT_LABELS[mode],
-      source,
-      defaultVerify: repoPol?.defaultVerifyCommand ?? null,
-    };
-  }, [deliverySettings, repoPolicies, task.project, flowCloseout]);
-
+  const repoPolicy = repoPolicies.find((p) => p.repo === task.project);
+  const dispatchPolicy = resolveCloseoutRules(deliverySettings, repoPolicy, flowCloseout);
+  const sessionPolicy = resolveCloseoutRules(deliverySettings, repoPolicy, (direct?.herdrFlowParams ?? pipeline.herdrFlow)?.closeout);
+  const verifyCommand = directVerifyCommand(direct?.herdrFlowParams?.verify, task.verifyCommand, repoPolicy?.defaultVerifyCommand);
   useEffect(() => {
-    setApplyPush(effectivePolicyView.mode === "auto_merge_push");
-  }, [effectivePolicyView.mode]);
+    setApplyPush(sessionPolicy.autoPush);
+  }, [sessionPolicy.autoPush]);
 
   useEffect(() => {
     setMarkdown(design?.designMarkdown ?? "");
@@ -606,7 +581,7 @@ function OpenTaskDrawer({
       if (res.autoFinished) {
         setNotice("检测到改动已提交合并，已自动推进到 Finish");
       } else if (res.delivery?.state === "awaiting_closeout") {
-        setNotice(res.delivery.summary || "检测到待落盘合并的改动，可点击下方「复验并执行落盘合并」");
+        setNotice(res.delivery.summary || "工作区有待交付的改动，可在下方查看验收命令并确认交付");
       }
       await onRefresh();
     } catch (cause) {
@@ -618,6 +593,8 @@ function OpenTaskDrawer({
 
   const handleApplyCloseout = async () => {
     setBusy(true);
+    setApplying(true);
+    setCloseoutError("");
     setError("");
     setNotice("");
     try {
@@ -632,18 +609,27 @@ function OpenTaskDrawer({
       setNotice(res.delivery.summary || (res.stage === "finish" ? "复验通过并已自动落盘合并" : "已复验并创建 PR"));
       await onRefresh();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "复验或落盘合并失败");
+      setCloseoutError(cause instanceof Error ? cause.message : "交付失败，请查看执行报告。");
       await onRefresh();
     } finally {
+      setApplying(false);
       setBusy(false);
     }
   };
 
+  const prepareRepair = (reason: string) => {
+    const instruction = [
+      `请修复任务「${task.title}」的交付阻塞。`,
+      `上次报告：${reason.slice(0, 800)}`,
+      verifyCommand ? `修复后运行 ${verifyCommand}，回报验收结果。` : "修复后请回报验收步骤与结果。",
+    ].join(" ");
+    setFollowup((draft) => draft.includes(instruction) ? draft : [draft.trim(), instruction].filter(Boolean).join(" "));
+    followupRef.current?.focus();
+  };
+
   const handleSendFollowup = async () => {
     const msg = followup.trim();
-    if (!msg) return;
-    await post("send", { message: msg }, "已发送后续指令");
-    setFollowup("");
+    if (msg && await post("send", { message: msg }, "已发送后续指令")) setFollowup("");
   };
 
   const handleArchiveTask = async () => {
@@ -1085,9 +1071,9 @@ function OpenTaskDrawer({
 
             <div className="ewb-policy-strip">
               <div className="ewb-policy-strip-text">
-                <span className="ewb-badge is-ok">{effectivePolicyView.source}</span>
+                <span className="ewb-badge is-ok">{({ global: "全局默认", repo: "仓库策略", task: "单任务覆盖" })[dispatchPolicy.source]}</span>
                 <span>
-                  交付门禁：<strong>{effectivePolicyView.gateLabel}</strong> → <strong>{effectivePolicyView.modeLabel}</strong>
+                  交付门禁：<strong>{dispatchPolicy.qualityGate === "verify_and_audit" ? "硬验收+异构审计" : "硬验收全绿"}</strong> → <strong>{DELIVERY_CLOSEOUT_LABELS[dispatchPolicy.closeoutMode]}</strong>
                 </span>
               </div>
               {onOpenDeliveryPolicy && (
@@ -1272,9 +1258,9 @@ function OpenTaskDrawer({
                 {direct.herdrTabCleaned && <span className="ewb-badge is-ok">Herdr Tab 已清</span>}
                 {direct.botTaskId && <span className="ewb-badge">Bot 任务 {direct.botTaskId.slice(0, 10)}</span>}
                 {delivery?.branch && <span className="ewb-badge">分支 {delivery.branch}</span>}
-                {delivery?.commitSha && <span className="ewb-badge is-ok">Commit {delivery.commitSha.slice(0, 7)}</span>}
+                {delivery?.commitSha && <span className={`ewb-badge${hasMergedCommit ? " is-ok" : ""}`}>当前提交 {delivery.commitSha.slice(0, 7)}</span>}
                 {delivery?.verifyPassed === true && <span className="ewb-badge is-ok">验收通过</span>}
-                {delivery?.auditVerdict && <span className="ewb-badge is-ok">审计 {delivery.auditVerdict}</span>}
+                {delivery?.auditVerdict && <span className={`ewb-badge ${/^pass$/i.test(delivery.auditVerdict) ? "is-ok" : "is-warn"}`}>审计 {delivery.auditVerdict}</span>}
                 {direct.callbackUrl && <span className="ewb-badge is-node" title={direct.callbackUrl}>反钩子已接入</span>}
               </div>
               {direct.status === "queued" && (
@@ -1287,7 +1273,7 @@ function OpenTaskDrawer({
                   </p>
                 </div>
               )}
-              {direct.repoPath && <p className="ewb-empty">目录：<code>{direct.repoPath}</code></p>}
+              {direct.repoPath && <p className="ewb-session-dir">本次执行目录 <code>{direct.repoPath}</code></p>}
 
               {direct.status === "blocked" && (
                 <p className="ewb-banner is-error" role="status">
@@ -1298,52 +1284,12 @@ function OpenTaskDrawer({
                 </p>
               )}
 
-              {task.stage !== "finish" &&
-                (delivery?.state === "awaiting_closeout" ||
-                  delivery?.state === "verify_failed" ||
-                  (delivery?.dirtyFiles?.length ?? 0) > 0) && (
-                  <div className={`ewb-closeout-callout${delivery?.state === "verify_failed" ? " is-error" : ""}`}>
-                    <div className="ewb-section-head">
-                      <strong>
-                        {delivery?.state === "verify_failed"
-                          ? "复验未通过（已阻止合并）"
-                          : delivery?.pendingRunId
-                            ? `检测到 hflow 收尾计划 ${delivery.pendingRunId} 待落盘`
-                            : `检测到 ${delivery?.dirtyFiles?.length ?? 0} 个未提交改动待落盘`}
-                      </strong>
-                      {delivery?.pendingRunId && <span className="ewb-badge is-warn">--apply</span>}
-                    </div>
-                    {delivery?.summary && <p className="ewb-policy-sub">{delivery.summary}</p>}
-                    {(delivery?.dirtyFiles?.length ?? 0) > 0 && (
-                      <p className="ewb-policy-sub">
-                        改动文件：<code>{delivery!.dirtyFiles!.slice(0, 6).join(", ")}</code>
-                        {delivery!.dirtyFiles!.length > 6 ? ` 等 ${delivery!.dirtyFiles!.length} 个` : ""}
-                      </p>
-                    )}
-                    {delivery?.state === "verify_failed" && delivery.verifyOutput && (
-                      <pre className="ewb-log-tail">{delivery.verifyOutput}</pre>
-                    )}
-                    <div className="ewb-card-actions">
-                      <label className="ewb-inline-check">
-                        <input
-                          type="checkbox"
-                          checked={applyPush}
-                          disabled={busy}
-                          onChange={(e) => setApplyPush(e.target.checked)}
-                        />
-                        <span>合并后同步 git push</span>
-                      </label>
-                      <button
-                        type="button"
-                        className="ewb-btn-forest"
-                        disabled={busy}
-                        onClick={() => void handleApplyCloseout()}
-                      >
-                        {busy ? "复验落盘中…" : delivery?.pendingRunId ? "复验并执行 --apply 合并" : "复验并提交合并"}
-                      </button>
-                    </div>
-                  </div>
-                )}
+              {task.stage !== "finish" && direct.status !== "queued" && delivery && <TaskCloseoutPanel
+                delivery={delivery} verifyCommand={verifyCommand} targetBranch={direct.baseBranch?.trim() || "main"}
+                opensPr={sessionPolicy.protectedRepo} push={applyPush} busy={busy} applying={applying}
+                onPush={setApplyPush} onApply={handleApplyCloseout} error={closeoutError}
+                onPrepareRepair={canSendFollowup ? prepareRepair : undefined}
+              />}
 
               {delivery?.state === "pr_open" && prUrl && (
                 <div className="ewb-card-actions">
@@ -1396,6 +1342,7 @@ function OpenTaskDrawer({
 
               <div className="ewb-followup-row">
                 <input
+                  ref={followupRef}
                   aria-label="继续向 Herdr 或 Bot 发送指令"
                   value={followup}
                   disabled={busy}
@@ -1502,7 +1449,7 @@ function OpenTaskDrawer({
           </details>
         )}
 
-        {(execution?.closeout || delivery?.commitSha || task.stage === "finish") && <section className="ewb-drawer-section">
+        {(execution?.closeout || hasMergedCommit || task.stage === "finish") && <section className="ewb-drawer-section">
           <h3>{isArchived ? "Finish · 已归档记录" : "Finish 交付记录"}</h3>
           {execution?.closeout ? <>
             <div className="ewb-pills">
@@ -1528,12 +1475,12 @@ function OpenTaskDrawer({
                 <input type="checkbox" checked={execution.closeout![key]} readOnly />{label}
               </label>)}
             </div>
-          </> : delivery?.commitSha ? <>
+          </> : hasMergedCommit && delivery?.commitSha ? <>
             <div className="ewb-pills">
               {isArchived ? (
                 <span className="ewb-badge is-archived">已归档</span>
               ) : (
-                <span className="ewb-badge is-ok">已自动合并</span>
+                <span className="ewb-badge is-ok">已合并</span>
               )}
               {isArchived && pipeline.archivedAt && (
                 <span className="ewb-badge" title={pipeline.archivedAt}>

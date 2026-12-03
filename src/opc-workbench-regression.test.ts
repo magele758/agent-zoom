@@ -10,7 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Hono } from "hono";
-import { extractTaskPipelineMetadata, type IntakeSessionView } from "./execution-pipeline-types.ts";
+import { directVerifyCommand, extractTaskPipelineMetadata, resolveCloseoutRules, type DirectDispatchDeliveryInfo, type IntakeSessionView } from "./execution-pipeline-types.ts";
+import { closeoutReview } from "../web/src/closeout-review.ts";
 import { readRepoRecommendation, repoRecognitionMessage, repoRecommendationPatch } from "../web/src/repo-recognition.ts";
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./server/execution-pipeline.ts";
 import {
@@ -54,6 +55,30 @@ function makeFixture() {
     },
   };
 }
+
+test("F4: closeout explains the reported failure and the actual verify, merge or PR action", () => {
+  const failed: DirectDispatchDeliveryInfo = {
+    state: "verify_failed", checkedAt: "", dirtyFiles: ["changed.ts"], commitSha: "abc1234",
+    summary: "回放单测通过。目标 main 的 typecheck 失败，缺失模块。保留工作树。",
+  };
+  const repo = { protectedRepo: true, autoPush: true, closeoutMode: "inherit" as const };
+  const policy = resolveCloseoutRules(undefined, repo);
+  assert.equal(policy.protectedRepo, true);
+  assert.equal(resolveCloseoutRules(undefined, repo, "auto_merge").protectedRepo, false);
+  const cmd = directVerifyCommand(" npm test ", "npm run other", "npm run repo");
+  assert.equal(cmd, "npm test");
+  assert.equal(directVerifyCommand("", "", "npm run repo"), "npm run repo");
+  const pr = closeoutReview(failed, cmd, policy.protectedRepo, "main");
+  assert.equal(pr?.action, "重新验收并创建 PR");
+  assert.match(pr!.destination, /等待人工合入/);
+  assert.equal(pr?.reason, "目标 main 的 typecheck 失败，缺失模块。");
+  const audit = closeoutReview({ ...failed, auditVerdict: "FAIL" }, "", false, "release");
+  assert.match(audit!.headline, /审计未通过/);
+  assert.equal(audit?.action, "直接提交并合并");
+  assert.match(audit!.destination, /release/);
+  assert.equal(closeoutReview({ ...failed, state: "awaiting_closeout" }, cmd, false, "main")?.action, "验收并合并");
+  for (const state of ["merged", "pr_open"] as const) assert.equal(closeoutReview({ ...failed, state }, cmd, false, "main"), null);
+});
 
 test("F3: Bot recommends a registered directory without editing the task until the user adopts it", async () => {
   const fx = makeFixture();

@@ -856,6 +856,19 @@
   border-left-color: var(--ewb-danger);
   background: #fbf0eb;
 }
+.ewb-session-dir { margin: 4px 0; font-size: 12px; color: var(--ewb-muted); overflow-wrap: anywhere; }
+.ewb-closeout-callout h4 { margin: 0; font-size: 16px; }
+.ewb-closeout-callout p { margin: 0; overflow-wrap: anywhere; }
+.ewb-closeout-reason { white-space: pre-line; font-size: 13px; }
+.ewb-closeout-repair, .ewb-closeout-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.ewb-closeout-repair span, .ewb-closeout-details, .ewb-closeout-next { font-size: 12px; line-height: 1.55; }
+.ewb-closeout-details summary { width: fit-content; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.ewb-closeout-details[open] > :not(summary) { margin-top: 7px; }
+.ewb-closeout-details ul { margin: 0; padding-left: 19px; max-height: 9rem; overflow: auto; overflow-wrap: anywhere; }
+.ewb-closeout-next { display: grid; gap: 5px; border-top: 1px solid var(--ewb-line); padding-top: 7px; }
+.ewb-closeout-next code { font-size: inherit; white-space: pre-wrap; }
+.ewb-closeout-next [role="alert"] { color: var(--ewb-danger); }
+.ewb-closeout-actions { margin-top: 3px; }
 @media (max-width: 800px) {
   .ewb-repo-policy-row {
     grid-template-columns: minmax(0, 1fr);

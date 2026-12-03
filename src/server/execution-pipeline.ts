@@ -22,6 +22,7 @@ import {
   isArchivedTaskStatus,
   isCompletedFinishStatus,
   mapTaskStatusToPipelineStage,
+  resolveCloseoutRules,
   type AvailableRepoOption,
   type CloseoutPolicyMode,
   type CloseoutState,
@@ -1045,50 +1046,14 @@ export class ExecutionPipelineService {
     const globalSettings = this.getDeliverySettings();
     const repoPolicy = project.trim() ? this.getRepoPolicy(project) : null;
 
-    let closeoutMode: DeliveryCloseoutMode = globalSettings.defaultCloseoutMode;
-    let source: EffectiveDeliveryPolicy["source"] = "global";
-
-    if (repoPolicy) {
-      if (repoPolicy.closeoutMode !== "inherit") {
-        closeoutMode = repoPolicy.closeoutMode;
-        source = "repo";
-      } else if (repoPolicy.protectedRepo) {
-        closeoutMode = "open_pr";
-        source = "repo";
-      } else if (repoPolicy.autoPush && closeoutMode === "auto_merge") {
-        closeoutMode = "auto_merge_push";
-        source = "repo";
-      }
-    }
-
-    let qualityGate: DeliveryQualityGate = globalSettings.qualityGate;
-    if (repoPolicy && repoPolicy.qualityGate !== "inherit") {
-      qualityGate = repoPolicy.qualityGate;
-    }
-
-    if (taskCloseout && taskCloseout !== "auto") {
-      if (taskCloseout === "auto_merge") closeoutMode = "auto_merge";
-      else if (taskCloseout === "auto_push") closeoutMode = "auto_merge_push";
-      else if (taskCloseout === "open_pr") closeoutMode = "open_pr";
-      else if (taskCloseout === "plan_only") closeoutMode = "manual";
-      source = "task";
-    }
-
-    const protectedRepo = closeoutMode === "open_pr" || (source !== "task" && Boolean(repoPolicy?.protectedRepo));
-    const autoPush = closeoutMode === "auto_merge_push" || (closeoutMode !== "manual" && Boolean(repoPolicy?.autoPush));
-
     return {
-      closeoutMode,
-      qualityGate,
-      protectedRepo,
-      autoPush,
+      ...resolveCloseoutRules(globalSettings, repoPolicy, taskCloseout),
       defaultHost: repoPolicy?.defaultHost ?? "auto",
       defaultVerifyCommand: repoPolicy?.defaultVerifyCommand ?? null,
       autoSyncFinish: globalSettings.autoSyncFinish,
       autoFallbackApply: globalSettings.autoFallbackApply,
       fallbackAuditOnError: globalSettings.fallbackAuditOnError,
       autoCleanupHerdrTab: globalSettings.autoCleanupHerdrTab,
-      source,
     };
   }
 

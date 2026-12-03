@@ -372,6 +372,44 @@ export interface EffectiveDeliveryPolicy {
   source: "global" | "repo" | "task";
 }
 
+/** The drawer previews the same closeout decision that the dispatch service executes. */
+export function resolveCloseoutRules(
+  settings: Pick<PipelineDeliverySettings, "defaultCloseoutMode" | "qualityGate"> | undefined,
+  repo: { closeoutMode?: RepoCloseoutOverride; qualityGate?: RepoQualityGateOverride; protectedRepo: boolean; autoPush: boolean } | null | undefined,
+  taskMode?: HerdrCloseoutMode | null,
+) {
+  let closeoutMode = settings?.defaultCloseoutMode ?? "auto_merge";
+  let source: EffectiveDeliveryPolicy["source"] = "global";
+  if (repo?.closeoutMode && repo.closeoutMode !== "inherit") {
+    closeoutMode = repo.closeoutMode;
+    source = "repo";
+  } else if (repo?.protectedRepo) {
+    closeoutMode = "open_pr";
+    source = "repo";
+  } else if (repo?.autoPush && closeoutMode === "auto_merge") {
+    closeoutMode = "auto_merge_push";
+    source = "repo";
+  }
+  if (taskMode && taskMode !== "auto") {
+    const modes = { auto_merge: "auto_merge", auto_push: "auto_merge_push", open_pr: "open_pr", plan_only: "manual" } as const;
+    closeoutMode = modes[taskMode];
+    source = "task";
+  }
+  const qualityGate = repo?.qualityGate && repo.qualityGate !== "inherit"
+    ? repo.qualityGate : settings?.qualityGate ?? "verify_and_audit";
+  return {
+    closeoutMode,
+    qualityGate,
+    protectedRepo: closeoutMode === "open_pr" || (source !== "task" && Boolean(repo?.protectedRepo)),
+    autoPush: closeoutMode === "auto_merge_push" || (closeoutMode !== "manual" && Boolean(repo?.autoPush)),
+    source,
+  };
+}
+
+export function directVerifyCommand(flowVerify?: string | null, taskVerify?: string | null, repoVerify?: string | null) {
+  return flowVerify?.trim() || taskVerify?.trim() || repoVerify?.trim() || "";
+}
+
 export const DIRECT_CALLBACK_EVENTS = [
   "started",
   "progress",

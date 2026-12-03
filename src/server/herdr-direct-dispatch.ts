@@ -21,6 +21,7 @@ import {
   extractTaskPipelineMetadata,
   isArchivedTaskStatus,
   isCompletedFinishStatus,
+  directVerifyCommand,
   type CloseoutState,
   type DeliveryCloseoutMode,
   type DirectCallbackEvent,
@@ -1919,7 +1920,7 @@ export class HerdrDirectDispatchService {
       !this.attemptedFallbackRuns.has(`${task.id}:${pendingRunId || headSha || "branch"}`) &&
       !this.applyingTasks.has(task.id)
     ) {
-      const verifyCmd = this.resolveVerifyCommand(task, direct, effectivePolicy);
+      const verifyCmd = directVerifyCommand(direct.herdrFlowParams?.verify, task.verifyCommand, effectivePolicy.defaultVerifyCommand);
       const fallbackKey = `${task.id}:${pendingRunId || headSha || "branch"}`;
       if (verifyCmd || (onUnmergedFeatureBranch && newDirtyFiles.length === 0)) {
         this.attemptedFallbackRuns.add(fallbackKey);
@@ -1967,19 +1968,6 @@ export class HerdrDirectDispatchService {
     };
   }
 
-  private resolveVerifyCommand(
-    task: PlanningTask,
-    direct: DirectHerdrDispatchRecord,
-    policy: EffectiveDeliveryPolicy,
-  ): string {
-    return (
-      direct.herdrFlowParams?.verify?.trim() ||
-      task.verifyCommand?.trim() ||
-      policy.defaultVerifyCommand?.trim() ||
-      ""
-    );
-  }
-
   async applyCloseout(taskId: string, opts?: ApplyCloseoutOptions): Promise<ApplyCloseoutResult> {
     if (this.applyingTasks.has(taskId)) {
       throw new ApiError(409, "closeout_in_progress", "该任务正在执行复验与落盘合并，请稍候。");
@@ -2005,7 +1993,7 @@ export class HerdrDirectDispatchService {
       );
       const env = this.enrichedEnv();
       const enrichedPath = env.PATH ?? "";
-      const verifyCmd = this.resolveVerifyCommand(task, direct, policy);
+      const verifyCmd = directVerifyCommand(direct.herdrFlowParams?.verify, task.verifyCommand, policy.defaultVerifyCommand);
       let verified = false;
       let verifyOutput: string | null = null;
 
@@ -2457,7 +2445,7 @@ export class HerdrDirectDispatchService {
       !this.attemptedFallbackRuns.has(`${task.id}:${delivery.pendingRunId}`) &&
       !this.applyingTasks.has(task.id)
     ) {
-      const verifyCmd = this.resolveVerifyCommand(task, updatedRecord, effectivePolicy);
+      const verifyCmd = directVerifyCommand(updatedRecord.herdrFlowParams?.verify, task.verifyCommand, effectivePolicy.defaultVerifyCommand);
       if (verifyCmd) {
         this.attemptedFallbackRuns.add(`${task.id}:${delivery.pendingRunId}`);
         void this.applyCloseout(task.id, { triggeredBy: "auto_fallback" }).catch(() => {});
