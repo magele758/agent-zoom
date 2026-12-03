@@ -10,7 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Hono } from "hono";
-import { extractTaskPipelineMetadata } from "./execution-pipeline-types.ts";
+import { extractTaskPipelineMetadata, type IntakeSessionView } from "./execution-pipeline-types.ts";
+import { readRepoRecommendation, repoRecognitionMessage, repoRecommendationPatch } from "../web/src/repo-recognition.ts";
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./server/execution-pipeline.ts";
 import {
   HerdrDirectDispatchService,
@@ -53,6 +54,53 @@ function makeFixture() {
     },
   };
 }
+
+test("F3: Bot recommends a registered directory without editing the task until the user adopts it", async () => {
+  const fx = makeFixture();
+  try {
+    const repos = [{ name: "project-a", repoPath: "/repos/a" }, { name: "project-b", repoPath: "/repos/b" }];
+    const task = fx.board.createTask({
+      project: "project-a", title: "更新队列", description: "调整排队逻辑", verifyCommand: "npm test",
+      metadata: { pipeline: { formation: "pair", herdrFlow: { cwd: "/repos/a", maxFixRounds: 3 } } },
+    });
+    const input = repoRecognitionMessage(task, repos, "关注排队模块", crypto.randomUUID());
+    const home: IntakeProvider = {
+      kind: "agent_home", isAvailable: async () => true,
+      converse: async (message) => {
+        assert.ok(message.text.includes(task.title) && message.text.includes("关注排队模块") && message.text.includes("project-b"));
+        assert.equal(message.projectHint, undefined);
+        return { botName: "项目 Bot", reply: "仓库：project-b\n排队模块由该项目维护。", proposal: null };
+      },
+    };
+    const intake = new IntakeAgentService({ db: fx.store.db, board: fx.board, providers: { agent_home: home } });
+    const session = await intake.sendMessage("founder", input);
+    const result = readRepoRecommendation(session, input.id, repos);
+    assert.deepEqual(result.repo, repos[1]);
+    assert.match(result.reason, /排队模块/);
+    assert.equal(fx.board.listTasks().length, 1);
+    assert.equal(fx.board.getTask(task.id).project, "project-a");
+    assert.equal((await intake.getSession("founder", "global")).turns.length, 0);
+    const service = new ExecutionPipelineService({ db: fx.store.db, taskPlanning: fx.board });
+    const saved = service.updateTaskPipelineConfig(task.id, repoRecommendationPatch(result.repo!, extractTaskPipelineMetadata(task.metadata)));
+    const metadata = extractTaskPipelineMetadata(saved.metadata);
+    assert.equal(metadata.herdrFlow?.cwd, "/repos/b");
+    assert.equal(metadata.formation, "pair");
+    assert.equal(metadata.herdrFlow?.maxFixRounds, 3);
+    assert.deepEqual([saved.project, saved.title, saved.description, saved.verifyCommand], ["project-b", task.title, task.description, task.verifyCommand]);
+    const turn = session.turns[0];
+    const withReply = (reply: string): IntakeSessionView => ({ ...session, turns: [{ ...turn, reply }] });
+    for (const reply of ["仓库：/unregistered/path", "需要改的是哪个模块？", "仓库：project-a\n仓库：project-b"]) {
+      assert.equal(readRepoRecommendation(withReply(reply), input.id, repos).repo, null);
+    }
+    assert.equal(readRepoRecommendation(session, input.id, [...repos, { name: "project-b", repoPath: "/alternate" }]).repo, null);
+    assert.throws(() => readRepoRecommendation(session, "previous-turn", repos));
+    assert.throws(() => readRepoRecommendation({ ...session, turns: [{ ...turn, providerUsed: "local_pm_cli" }] }, input.id, repos));
+    const long = repoRecognitionMessage({ ...task, description: "文".repeat(3000) }, Array(150).fill(repos[1]), "a".repeat(600), input.id);
+    assert.ok(long.text.length <= 2000);
+  } finally {
+    fx.cleanup();
+  }
+});
 
 test("Regression F4-A: parses nested hc get --json status object, handles pre-existing dirty files on merge, and auto-cleans Herdr tab", async () => {
   assert.equal(extractHcStatusState({ app: "claude-code", state: "done" }), "done");

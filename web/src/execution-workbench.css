@@ -594,6 +594,22 @@
   font-family: var(--mono, ui-monospace, monospace);
   font-size: 12.5px;
 }
+.ewb-directory-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 6px 8px;
+}
+.ewb-repo-lookup { display: contents; }
+.ewb-repo-lookup-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ewb-repo-lookup-result, .ewb-repo-hint { grid-column: 1 / -1; min-width: 0; }
+.ewb-repo-lookup-result:empty { display: none; }
+.ewb-repo-lookup-result p { margin: 0; white-space: pre-line; }
+.ewb-repo-lookup-result { font-size: 13px; overflow-wrap: anywhere; }
+.ewb-repo-suggestion { display: grid; gap: 5px; padding: 9px 11px; border-left: 3px solid var(--ewb-forest); background: var(--ewb-inset); }
+@media (max-width: 500px) {
+  .ewb-directory-field { grid-template-columns: minmax(0, 1fr); }
+}
 .ewb-repo-match-bar {
   display: flex;
   flex-wrap: wrap;

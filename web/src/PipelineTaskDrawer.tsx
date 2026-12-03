@@ -34,6 +34,8 @@ import {
 import type { PlanningTask } from "../../src/task-planning-types";
 import { request } from "./api";
 import { HflowGraphPanel } from "./HflowGraphPanel";
+import { RepoRecognition } from "./RepoRecognition";
+import { repoRecommendationPatch } from "./repo-recognition";
 
 export interface RepoDeliveryPolicyItem {
   repo: string;
@@ -238,7 +240,7 @@ function OpenTaskDrawer({
   const repoCandidates = (pipeline.repoCandidates ?? []).slice(0, 4);
   const showRepoMatch = Boolean(repoMatchBadge || pipeline.repoMatchReason || repoCandidates.length > 0 || availableRepos.length > 0);
   const matchedCatalogRepo = useMemo(
-    () => availableRepos.find((r) => r.repoPath === cwd.trim() || r.name.toLowerCase() === task.project.trim().toLowerCase()) ?? null,
+    () => availableRepos.find((r) => cwd.trim() ? r.repoPath === cwd.trim() : r.name.toLowerCase() === task.project.trim().toLowerCase()) ?? null,
     [availableRepos, cwd, task.project],
   );
 
@@ -410,13 +412,26 @@ function OpenTaskDrawer({
       await request(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
       if (successMsg) setNotice(successMsg);
       await onRefresh();
+      return true;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "操作失败");
+      return false;
     } finally {
       setBusy(false);
     }
   };
   const post = (suffix: string, body?: unknown, successMsg?: string) => run(`${BASE}${id}/${suffix}`, "POST", body, successMsg);
+
+  const applyRepoRecommendation = async (repo: AvailableRepoOption) => {
+    const saved = await run(`${BASE}${id}/config`, "PATCH", repoRecommendationPatch(repo, pipeline),
+      `已采用 ${repo.name}，${direct ? "下次派发将使用此目录" : "已更新目标工作目录"}。`);
+    if (saved) {
+      cwdEditedRef.current = false;
+      setCwd(repo.repoPath);
+      setRepoJustSwitched(false);
+    }
+    return saved;
+  };
 
   const persistConfig = async (overrides?: {
     executorId?: string;
@@ -973,25 +988,28 @@ function OpenTaskDrawer({
               </p>
             )}
 
-            <label>
-              目标工作目录{isBotSelected ? "（可选，供 Bot 参考）" : "（Herdr 将在此目录启动）"}
-              <input
-                aria-label="工作目录"
-                className="ewb-cwd-input"
-                value={cwd}
-                disabled={busy}
-                placeholder="自动识别项目路径，也可直接粘贴目录绝对路径"
-                onChange={(event) => {
-                  cwdEditedRef.current = true;
-                  setCwd(event.target.value);
-                }}
-                onBlur={() => {
-                  if (cwdEditedRef.current) {
-                    void persistConfig({ herdrFlow: buildHerdrFlowPayload({ includeExplicitCwd: true }) });
-                  }
-                }}
-              />
-            </label>
+            <div className="ewb-directory-field">
+              <label>目标工作目录{isBotSelected ? "（可选，供 Bot 参考）" : "（Herdr 将在此目录启动）"}
+                <input
+                  aria-label="工作目录"
+                  className="ewb-cwd-input"
+                  value={cwd}
+                  disabled={busy}
+                  placeholder="自动识别项目路径，也可直接粘贴目录绝对路径"
+                  onChange={(event) => {
+                    cwdEditedRef.current = true;
+                    setCwd(event.target.value);
+                  }}
+                  onBlur={() => {
+                    if (cwdEditedRef.current) {
+                      void persistConfig({ herdrFlow: buildHerdrFlowPayload({ includeExplicitCwd: true }) });
+                    }
+                  }}
+                />
+              </label>
+              <RepoRecognition key={JSON.stringify([task.title, task.description, task.project, cwd])}
+                task={task} repos={availableRepos} cwd={cwd} busy={busy} dispatched={Boolean(direct)} onApply={applyRepoRecommendation} />
+            </div>
             {showRepoMatch && (
               <div className="ewb-repo-match-bar">
                 <div className="ewb-repo-match-meta">
