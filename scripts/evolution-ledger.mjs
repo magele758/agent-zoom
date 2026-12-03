@@ -12,8 +12,8 @@
  * Prevents silent cross-model drift and conflicting rules across model switches.
  */
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -184,7 +184,7 @@ function requiredIsoTimestamp(value, label) {
   return out;
 }
 
-function compareTimestamps(a, b) {
+export function compareTimestamps(a, b) {
   const pa = Date.parse(a);
   const pb = Date.parse(b);
   if (Number.isFinite(pa) && Number.isFinite(pb)) {
@@ -427,18 +427,66 @@ export function loadLedgerFile(filePath) {
   return parseLedgerJsonl(readFileSync(filePath, "utf8"));
 }
 
-export function saveLedgerFile(filePath, entries) {
+export function fileContentHash(filePath) {
+  if (!existsSync(filePath)) return null;
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+export function readLedgerSnapshot(filePath) {
+  if (!existsSync(filePath)) return { hash: null, entries: [] };
+  const raw = readFileSync(filePath);
+  const hash = createHash("sha256").update(raw).digest("hex");
+  const entries = parseLedgerJsonl(raw.toString("utf8"));
+  return { hash, entries };
+}
+
+export function writeTempLedgerFile(filePath, entries) {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
   try {
     writeFileSync(tmp, serializeLedgerJsonl(entries), "utf8");
+    return tmp;
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
+export function saveLedgerFile(filePath, entries) {
+  const tmp = writeTempLedgerFile(filePath, entries);
+  try {
     renameSync(tmp, filePath);
   } finally {
     rmSync(tmp, { force: true });
   }
 }
 
-function buildSupersedesClosure(byId) {
+export function withLedgerFileLock(filePath, fn) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const lockPath = `${filePath}.lock`;
+  let fd;
+  try {
+    fd = openSync(lockPath, "wx");
+  } catch (error) {
+    if (error && error.code === "EEXIST") {
+      const lockErr = new Error("账本文件正在被其他进程写入或同步，请稍后重试。");
+      lockErr.code = "LEDGER_LOCKED";
+      throw lockErr;
+    }
+    throw error;
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (fd !== undefined) closeSync(fd);
+    } finally {
+      rmSync(lockPath, { force: true });
+    }
+  }
+}
+
+export function buildSupersedesClosure(byId) {
   const closure = new Map();
   for (const id of byId.keys()) {
     const visited = new Set();
@@ -463,7 +511,7 @@ function hasSupersedesLink(closure, a, b) {
   return Boolean(closure.get(a)?.has(b) || closure.get(b)?.has(a));
 }
 
-function latestValidationByModel(entry) {
+export function latestValidationByModel(entry) {
   const latest = new Map();
   for (const rec of entry.modelValidations) {
     const key = normalizeModelKey(rec.model);
@@ -473,7 +521,7 @@ function latestValidationByModel(entry) {
   return latest;
 }
 
-function hasLatestValidationFailure(entry) {
+export function hasLatestValidationFailure(entry) {
   for (const rec of latestValidationByModel(entry).values()) {
     if (rec.status !== "pass") return true;
   }
@@ -698,7 +746,31 @@ export function checkDiffCoverage(changedPaths, entries, options = {}) {
   };
 }
 
-function sameCorePayload(a, b, explicitVerifiedAt = false) {
+export function summarizeLedger(entries, conflicts) {
+  const byStatus = { active: 0, superseded: 0, reverted: 0, needs_revalidation: 0 };
+  const byTargetKind = { skill: 0, harness_script: 0, agents_rule: 0, hook: 0, prompt: 0, workflow: 0 };
+  const models = new Set();
+  const clusters = new Set();
+  for (const entry of entries) {
+    byStatus[entry.status] += 1;
+    byTargetKind[entry.targetKind] += 1;
+    models.add(entry.evalContext.model);
+    for (const v of entry.modelValidations) models.add(v.model);
+    clusters.add(entry.problemCluster);
+  }
+  return {
+    total: entries.length,
+    byStatus,
+    byTargetKind,
+    models: [...models].sort(),
+    clusters: [...clusters].sort(),
+    conflictCount: conflicts.length,
+    highSeverityConflictCount: conflicts.filter((c) => c.severity === "high").length,
+  };
+}
+
+export function sameCorePayload(a, b, options = {}) {
+  const opts = typeof options === "boolean" ? { explicitVerifiedAt: options } : options;
   const sorted = (arr) => JSON.stringify([...arr].sort());
   return (
     a.targetKind === b.targetKind &&
@@ -715,7 +787,8 @@ function sameCorePayload(a, b, explicitVerifiedAt = false) {
     (a.evalContext.benchmarkOrSuite ?? null) === (b.evalContext.benchmarkOrSuite ?? null) &&
     (a.evalContext.verifyCommand ?? null) === (b.evalContext.verifyCommand ?? null) &&
     (a.evalContext.commitSha ?? null) === (b.evalContext.commitSha ?? null) &&
-    (!explicitVerifiedAt || (a.evalContext.verifiedAt ?? null) === (b.evalContext.verifiedAt ?? null)) &&
+    (!opts.explicitVerifiedAt || (a.evalContext.verifiedAt ?? null) === (b.evalContext.verifiedAt ?? null)) &&
+    (!opts.includeCreatedAt || a.createdAt === b.createdAt) &&
     a.status === b.status &&
     a.author === b.author &&
     JSON.stringify(a.modelValidations) === JSON.stringify(b.modelValidations) &&
@@ -915,48 +988,54 @@ export function runCli(argv, io = {}) {
 
       const explicitVerifiedAt = Boolean(rawInput?.evalContext?.verifiedAt);
       const entry = validateEntry(rawInput);
-      const entries = loadLedgerFile(ledgerFile);
-      const byId = new Map(entries.map((item) => [item.id, item]));
-      const existing = byId.get(entry.id);
-      if (existing) {
-        if (sameCorePayload(existing, entry, explicitVerifiedAt)) {
-          return emit(
-            { entry: existing, created: false, filePath: ledgerFile },
-            `已存在相同演化条目（幂等跳过）：${existing.id}`,
-            0,
-            values.json,
-          );
+      const outcome = withLedgerFileLock(ledgerFile, () => {
+        const entries = loadLedgerFile(ledgerFile);
+        const byId = new Map(entries.map((item) => [item.id, item]));
+        const existing = byId.get(entry.id);
+        if (existing) {
+          if (sameCorePayload(existing, entry, { explicitVerifiedAt })) {
+            return { entry: existing, created: false };
+          }
+          throw new Error(`条目 ID ${entry.id} 已存在且内容不同`);
         }
-        throw new Error(`条目 ID ${entry.id} 已存在且内容不同`);
-      }
 
-      for (const depId of entry.supersedes) {
-        if (!byId.has(depId)) throw new Error(`supersedes 引用的条目不存在：${depId}`);
-      }
-      byId.set(entry.id, entry);
-      if (buildSupersedesClosure(byId).get(entry.id)?.has(entry.id)) {
-        throw new Error(`条目 ${entry.id} 的 supersedes 关系形成环路`);
-      }
-
-      const now = entry.updatedAt;
-      const keepActive = Boolean(values["keep-superseded-active"] || rawInput.keepSupersededActive);
-      const isLiveEntry = entry.status === "active" || entry.status === "needs_revalidation";
-      const updated = entries.map((item) => {
-        if (
-          !keepActive &&
-          isLiveEntry &&
-          entry.supersedes.includes(item.id) &&
-          (item.status === "active" || item.status === "needs_revalidation")
-        ) {
-          return { ...item, status: "superseded", updatedAt: now };
+        for (const depId of entry.supersedes) {
+          if (!byId.has(depId)) throw new Error(`supersedes 引用的条目不存在：${depId}`);
         }
-        return item;
+        byId.set(entry.id, entry);
+        if (buildSupersedesClosure(byId).get(entry.id)?.has(entry.id)) {
+          throw new Error(`条目 ${entry.id} 的 supersedes 关系形成环路`);
+        }
+
+        const now = entry.updatedAt;
+        const keepActive = Boolean(values["keep-superseded-active"] || rawInput.keepSupersededActive);
+        const isLiveEntry = entry.status === "active" || entry.status === "needs_revalidation";
+        const updated = entries.map((item) => {
+          if (
+            !keepActive &&
+            isLiveEntry &&
+            entry.supersedes.includes(item.id) &&
+            (item.status === "active" || item.status === "needs_revalidation")
+          ) {
+            return { ...item, status: "superseded", updatedAt: now };
+          }
+          return item;
+        });
+        updated.push(entry);
+        saveLedgerFile(ledgerFile, updated);
+        return { entry, created: true };
       });
-      updated.push(entry);
-      saveLedgerFile(ledgerFile, updated);
+      if (!outcome.created) {
+        return emit(
+          { entry: outcome.entry, created: false, filePath: ledgerFile },
+          `已存在相同演化条目（幂等跳过）：${outcome.entry.id}`,
+          0,
+          values.json,
+        );
+      }
       return emit(
-        { entry, created: true, filePath: ledgerFile },
-        `已记录 SIM 演化原因条目 ${entry.id} -> ${ledgerFile}\n${formatEntryHuman(entry)}`,
+        { entry: outcome.entry, created: true, filePath: ledgerFile },
+        `已记录 SIM 演化原因条目 ${outcome.entry.id} -> ${ledgerFile}\n${formatEntryHuman(outcome.entry)}`,
         0,
         values.json,
       );
@@ -983,28 +1062,31 @@ export function runCli(argv, io = {}) {
         throw new Error(`status 仅支持：${ENTRY_STATUSES.join(", ")}`);
       }
       const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
-      const entries = loadLedgerFile(ledgerFile);
-      const idx = entries.findIndex((item) => item.id === id);
-      if (idx < 0) throw new Error(`找不到演化账本条目：${id}`);
-      const now = new Date().toISOString();
-      const current = entries[idx];
-      const nextStatus = values.status ?? current.status;
-      if (nextStatus === "active" && hasLatestValidationFailure(current)) {
-        throw new Error(`条目 ${id} 仍存在未解决的 fail/degraded 跨模型复验，无法直接置回 active`);
-      }
-      const next = {
-        ...current,
-        observedOutcome,
-        evalContext: {
-          ...current.evalContext,
-          commitSha: commitSha ?? current.evalContext.commitSha,
-          verifiedAt: now,
-        },
-        status: nextStatus,
-        updatedAt: now,
-      };
-      entries[idx] = next;
-      saveLedgerFile(ledgerFile, entries);
+      const next = withLedgerFileLock(ledgerFile, () => {
+        const entries = loadLedgerFile(ledgerFile);
+        const idx = entries.findIndex((item) => item.id === id);
+        if (idx < 0) throw new Error(`找不到演化账本条目：${id}`);
+        const now = new Date().toISOString();
+        const current = entries[idx];
+        const nextStatus = values.status ?? current.status;
+        if (nextStatus === "active" && hasLatestValidationFailure(current)) {
+          throw new Error(`条目 ${id} 仍存在未解决的 fail/degraded 跨模型复验，无法直接置回 active`);
+        }
+        const updatedEntry = {
+          ...current,
+          observedOutcome,
+          evalContext: {
+            ...current.evalContext,
+            commitSha: commitSha ?? current.evalContext.commitSha,
+            verifiedAt: now,
+          },
+          status: nextStatus,
+          updatedAt: now,
+        };
+        entries[idx] = updatedEntry;
+        saveLedgerFile(ledgerFile, entries);
+        return updatedEntry;
+      });
       return emit(
         { entry: next, filePath: ledgerFile },
         `已更新 ${next.id} 实测变化：\n${formatEntryHuman(next)}`,
@@ -1036,28 +1118,31 @@ export function runCli(argv, io = {}) {
       const observedOutcome = requiredText(values.observed, 2000, "observed");
       const verifyCommand = optionalText(values.verify, 500, "verify");
       const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
-      const entries = loadLedgerFile(ledgerFile);
-      const idx = entries.findIndex((item) => item.id === id);
-      if (idx < 0) throw new Error(`找不到演化账本条目：${id}`);
+      const { next, record } = withLedgerFileLock(ledgerFile, () => {
+        const entries = loadLedgerFile(ledgerFile);
+        const idx = entries.findIndex((item) => item.id === id);
+        if (idx < 0) throw new Error(`找不到演化账本条目：${id}`);
 
-      const now = new Date().toISOString();
-      const current = entries[idx];
-      if (current.status !== "active" && current.status !== "needs_revalidation") {
-        throw new Error(`条目 ${id} 当前状态为 ${current.status}，无法直接追加跨模型复验`);
-      }
-      const record = { model, status: vStatus, observedOutcome, verifyCommand, verifiedAt: now };
-      const nextValidations = [...current.modelValidations, record];
-      if (nextValidations.length > MAX_MODEL_VALIDATIONS) {
-        throw new Error(`单条目 modelValidations 最多保留 ${MAX_MODEL_VALIDATIONS} 条，请创建新演化条目 supersedes 本条目`);
-      }
-      const latestMap = latestValidationByModel({ modelValidations: nextValidations });
-      const nextStatus = [...latestMap.values()].some((v) => v.status !== "pass") ? "needs_revalidation" : "active";
-      const next = { ...current, modelValidations: nextValidations, status: nextStatus, updatedAt: now };
-      entries[idx] = next;
-      saveLedgerFile(ledgerFile, entries);
+        const now = new Date().toISOString();
+        const current = entries[idx];
+        if (current.status !== "active" && current.status !== "needs_revalidation") {
+          throw new Error(`条目 ${id} 当前状态为 ${current.status}，无法直接追加跨模型复验`);
+        }
+        const validationRecord = { model, status: vStatus, observedOutcome, verifyCommand, verifiedAt: now };
+        const nextValidations = [...current.modelValidations, validationRecord];
+        if (nextValidations.length > MAX_MODEL_VALIDATIONS) {
+          throw new Error(`单条目 modelValidations 最多保留 ${MAX_MODEL_VALIDATIONS} 条，请创建新演化条目 supersedes 本条目`);
+        }
+        const latestMap = latestValidationByModel({ modelValidations: nextValidations });
+        const nextStatus = [...latestMap.values()].some((v) => v.status !== "pass") ? "needs_revalidation" : "active";
+        const updatedEntry = { ...current, modelValidations: nextValidations, status: nextStatus, updatedAt: now };
+        entries[idx] = updatedEntry;
+        saveLedgerFile(ledgerFile, entries);
+        return { next: updatedEntry, record: validationRecord };
+      });
       return emit(
         { entry: next, validation: record, filePath: ledgerFile },
-        `已登记跨模型复验（${model}: ${vStatus} -> 条目状态 ${nextStatus}）：\n${formatEntryHuman(next)}`,
+        `已登记跨模型复验（${model}: ${vStatus} -> 条目状态 ${next.status}）：\n${formatEntryHuman(next)}`,
         0,
         values.json,
       );
