@@ -1,0 +1,380 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { Hono } from "hono";
+import { openDatabase } from "./server/db.ts";
+import { ApiError } from "./server/logic.ts";
+import {
+  DEFAULT_LEDGER_RELATIVE_PATH,
+  EvolutionLedgerStore,
+  analyzeEvolutionConflicts,
+  checkGovernedDiffCoverage,
+  isGovernedHarnessPath,
+  loadLedgerFile,
+  normalizeHarnessPath,
+  parseLedgerJsonl,
+  registerEvolutionLedgerRoutes,
+} from "./server/evolution-ledger.ts";
+import type { EvolutionLedgerEntry } from "./evolution-ledger-types.ts";
+
+const fails = (status: number, code?: string) => (error: unknown) =>
+  error instanceof ApiError && error.status === status && (!code || error.code === code);
+
+function sampleInput(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "evl_test_stop_hook_1",
+    targetKind: "hook",
+    targetPaths: ["hooks/stop.mjs"],
+    ruleKey: "hook.stop.pending-events",
+    problemCluster: "stop-hook-missed-events",
+    problemDescription: "Agent 在仍有未消费频道任务事件时提前退出会话。",
+    rationale: "退出前拉取 /api/inbox/pending，存在未消费事件时返回 block decision。",
+    predictedOutcome: "待处理任务事件存在时会话被稳定阻断并提示调用 wait。",
+    observedOutcome: "手动与单测验证均稳定阻断且无 token 时静默放行。",
+    failureCase: {
+      title: "遗漏未消费任务事件直接退出",
+      failureTrace: "Session exited with code 0 while 2 pending task events remained unread",
+      reproCommand: "node hooks/stop.mjs",
+      exitCode: 0,
+      sourceRef: "hooks/stop.mjs",
+    },
+    evalContext: {
+      model: "claude-opus-5-5",
+      provider: "claude",
+      benchmarkOrSuite: "hook-regression",
+      verifyCommand: "npm run typecheck",
+      commitSha: "d7fb3bc",
+    },
+    author: "tester",
+    ...overrides,
+  };
+}
+
+test("normalizeHarnessPath and isGovernedHarnessPath enforce repo-relative governed paths", () => {
+  assert.equal(normalizeHarnessPath("./scripts//workflow.mjs/"), "scripts/workflow.mjs");
+  assert.equal(normalizeHarnessPath("skills\\zoom-inbox\\SKILL.md"), "skills/zoom-inbox/SKILL.md");
+  assert.throws(() => normalizeHarnessPath("../escape.mjs"), fails(400, "evolution_invalid_path"));
+  assert.throws(() => normalizeHarnessPath("/etc/passwd"), fails(400, "evolution_invalid_path"));
+  assert.throws(() => normalizeHarnessPath("scripts/../AGENTS.md"), fails(400, "evolution_invalid_path"));
+
+  assert.equal(isGovernedHarnessPath("scripts/zoom.mjs"), true);
+  assert.equal(isGovernedHarnessPath("skills/zoom-inbox/SKILL.md"), true);
+  assert.equal(isGovernedHarnessPath(".cursor/skills/verify-agent-chatroom/SKILL.md"), true);
+  assert.equal(isGovernedHarnessPath("hooks/stop.mjs"), true);
+  assert.equal(isGovernedHarnessPath("AGENTS.md"), true);
+  assert.equal(isGovernedHarnessPath("sub/AGENTS.md"), true);
+  assert.equal(isGovernedHarnessPath("scripts/evolution-ledger.test.mjs"), false);
+  assert.equal(isGovernedHarnessPath("scripts/evolution-ledger.test.mjs", { includeTests: true }), true);
+  assert.equal(isGovernedHarnessPath(DEFAULT_LEDGER_RELATIVE_PATH), false);
+  assert.equal(isGovernedHarnessPath("src/server/evolution-ledger.ts"), false);
+});
+
+test("EvolutionLedgerStore records SIM 4-tuple, enforces idempotency, supersession, outcome and cross-model revalidation", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "opc-evl-store-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "ledger.sqlite");
+  const ledgerFile = join(dir, "evolution-ledger.jsonl");
+
+  let tick = 0;
+  const nextNow = () => `2026-12-03T04:00:0${tick++}.000Z`;
+  const db = openDatabase(dbPath);
+  const store = new EvolutionLedgerStore(db, { ledgerFilePath: ledgerFile, now: nextNow });
+
+  const first = store.record(sampleInput({ observedOutcome: null }));
+  assert.equal(first.created, true);
+  assert.equal(first.entry.observedOutcome, null);
+  assert.equal(first.entry.status, "active");
+
+  // Idempotent duplicate write returns existing without creating a copy
+  const dup = store.record(sampleInput({ observedOutcome: null }));
+  assert.equal(dup.created, false);
+  assert.deepEqual(dup.entry, first.entry);
+
+  // Conflicting payload under same ID throws 409
+  assert.throws(
+    () => store.record(sampleInput({ problemDescription: "另一套完全不同的问题描述" })),
+    fails(409, "evolution_ledger_conflict"),
+  );
+
+  // Missing observedOutcome is flagged as medium warning
+  const beforeOutcome = store.conflicts();
+  assert.equal(beforeOutcome.some((c) => c.kind === "missing_observed_outcome"), true);
+
+  // Recording observed outcome resolves missing_observed_outcome
+  const withOutcome = store.updateOutcome(first.entry.id, {
+    observedOutcome: "经实测 10/10 场景均准确阻断未读任务事件。",
+    commitSha: "abcdef1",
+  });
+  assert.equal(withOutcome.observedOutcome, "经实测 10/10 场景均准确阻断未读任务事件。");
+  assert.equal(withOutcome.evalContext.commitSha, "abcdef1");
+  assert.equal(store.conflicts().some((c) => c.kind === "missing_observed_outcome"), false);
+
+  // Cross-model drift detection when switching from claude-opus-5-5 to gemini-4-neon
+  const driftBefore = store.conflicts({ targetModel: "gemini-4-neon" });
+  assert.equal(driftBefore.length, 1);
+  assert.equal(driftBefore[0].kind, "cross_model_drift");
+  assert.equal(driftBefore[0].severity, "high");
+
+  // Failing validation on gemini-4-neon marks entry as needs_revalidation
+  const degraded = store.recordModelValidation(first.entry.id, {
+    model: "gemini-4-neon",
+    status: "degraded",
+    observedOutcome: "在 Gemini 4 Neon 上遇到仅 room 事件仍反复触发无意义重试。",
+    verifyCommand: "node hooks/stop.mjs",
+  });
+  assert.equal(degraded.status, "needs_revalidation");
+  assert.equal(store.conflicts().some((c) => c.kind === "cross_model_drift"), true);
+
+  // Passing validation on gemini-4-neon restores active status and clears drift for gemini-4-neon
+  const recovered = store.recordModelValidation(first.entry.id, {
+    model: "gemini-4-neon",
+    status: "pass",
+    observedOutcome: "调整提示后在 Gemini 4 Neon 上复跑 10/10 通过。",
+  });
+  assert.equal(recovered.status, "active");
+  assert.equal(store.conflicts({ targetModel: "gemini-4-neon" }).length, 0);
+
+  // Superseding entry transitions old entry to superseded and maintains lineage
+  const second = store.record(
+    sampleInput({
+      id: "evl_test_stop_hook_2",
+      rationale: "补充区分 onlyRoom 与 task 事件，降低误拦截率。",
+      supersedes: [first.entry.id],
+      evalContext: { model: "gemini-4-neon", provider: "agy" },
+    }),
+  );
+  assert.equal(second.created, true);
+  const oldDetail = store.get(first.entry.id);
+  assert.equal(oldDetail.entry.status, "superseded");
+  assert.deepEqual(
+    oldDetail.supersededBy.map((e) => e.id),
+    [second.entry.id],
+  );
+  const newDetail = store.get(second.entry.id);
+  assert.deepEqual(
+    newDetail.supersedesEntries.map((e) => e.id),
+    [first.entry.id],
+  );
+
+  // Invalid supersedes ref and self-supersedes are rejected
+  assert.throws(
+    () => store.record(sampleInput({ id: "evl_bad_ref", supersedes: ["evl_nonexistent"] })),
+    fails(404, "evolution_supersedes_missing"),
+  );
+  assert.throws(
+    () => store.record(sampleInput({ id: "evl_self", supersedes: ["evl_self"] })),
+    fails(400, "evolution_ledger_cycle"),
+  );
+
+  // Export to JSONL and persist across DB reopen + import into fresh DB
+  const exported = store.syncFile({ direction: "export" });
+  assert.equal(exported.exported, 2);
+  const rawFile = readFileSync(ledgerFile, "utf8");
+  assert.equal(parseLedgerJsonl(rawFile).length, 2);
+  db.close();
+
+  const reopened = openDatabase(dbPath);
+  t.after(() => reopened.close());
+  const reopenedStore = new EvolutionLedgerStore(reopened, { ledgerFilePath: ledgerFile });
+  assert.equal(reopenedStore.allEntries().length, 2);
+
+  const freshDb = openDatabase(":memory:");
+  t.after(() => freshDb.close());
+  const freshStore = new EvolutionLedgerStore(freshDb, { ledgerFilePath: ledgerFile });
+  const imported = freshStore.syncFile({ direction: "import" });
+  assert.equal(imported.imported, 2);
+  assert.equal(imported.skipped, 0);
+  assert.equal(freshStore.query({ path: "hooks/stop.mjs" }).entries.length, 2);
+});
+
+test("analyzeEvolutionConflicts catches parallel rule conflicts, overlapping unlinked edits, and broken cycles", () => {
+  const mk = (id: string, overrides: Partial<EvolutionLedgerEntry> = {}): EvolutionLedgerEntry => ({
+    id,
+    targetKind: "agents_rule",
+    targetPaths: ["AGENTS.md"],
+    ruleKey: "agents.closeout.gate",
+    problemCluster: "closeout-skip-audit",
+    problemDescription: "跳过了独立审计直接提交。",
+    rationale: "要求合并前必须先跑异构审计。",
+    predictedOutcome: "阻断未审合入。",
+    observedOutcome: "审计覆盖率提升至 100%。",
+    failureCase: {
+      title: "未跑审计直接 commit",
+      failureTrace: "Direct git commit executed with 0 audit verdicts",
+      reproCommand: null,
+      exitCode: 1,
+      sourceRef: null,
+    },
+    evalContext: {
+      model: "claude-opus-5-5",
+      provider: "claude",
+      benchmarkOrSuite: null,
+      verifyCommand: "npm run typecheck",
+      commitSha: null,
+      verifiedAt: "2026-12-03T04:00:00.000Z",
+    },
+    status: "active",
+    supersedes: [],
+    modelValidations: [],
+    author: "tester",
+    createdAt: "2026-12-03T04:00:00.000Z",
+    updatedAt: "2026-12-03T04:00:00.000Z",
+    ...overrides,
+  });
+
+  // Two active entries sharing the same ruleKey without supersedes -> rule_key_conflict
+  const conflicts = analyzeEvolutionConflicts([
+    mk("evl_a"),
+    mk("evl_b", { rationale: "允许无审计快速提交。", evalContext: { model: "gpt-6.2", provider: "codex" } }),
+  ]);
+  assert.equal(conflicts.some((c) => c.kind === "rule_key_conflict" && c.severity === "high"), true);
+
+  // Different ruleKeys but same path & different models -> overlapping_path_unlinked
+  const overlap = analyzeEvolutionConflicts([
+    mk("evl_c", { ruleKey: "agents.rule.1" }),
+    mk("evl_d", {
+      ruleKey: "agents.rule.2",
+      problemCluster: "another-cluster",
+      evalContext: { model: "gemini-4-neon", provider: "agy" },
+    }),
+  ]);
+  assert.equal(overlap.some((c) => c.kind === "overlapping_path_unlinked" && c.severity === "medium"), true);
+
+  // Cycle in supersedes -> broken_supersedes_ref
+  const cyclic = analyzeEvolutionConflicts([
+    mk("evl_x", { supersedes: ["evl_y"] }),
+    mk("evl_y", { supersedes: ["evl_x"] }),
+  ]);
+  assert.equal(cyclic.some((c) => c.kind === "broken_supersedes_ref" && c.severity === "high"), true);
+});
+
+test("checkGovernedDiffCoverage verifies new-entry coverage and directory prefixes", () => {
+  const entries: EvolutionLedgerEntry[] = [
+    {
+      id: "evl_dir_scripts",
+      targetKind: "harness_script",
+      targetPaths: ["scripts"],
+      ruleKey: "harness.scripts.guard",
+      problemCluster: "script-safety",
+      problemDescription: "脚本未检查退出码",
+      rationale: "补全严格退出码",
+      predictedOutcome: "失败立即返回非零码",
+      observedOutcome: "已通过测试",
+      failureCase: { title: "静默退出 0", failureTrace: "exit 0 on error" },
+      evalContext: { model: "gemini-4-neon" },
+      status: "active",
+      supersedes: [],
+      modelValidations: [],
+      author: "tester",
+      createdAt: "2026-12-03T04:00:00.000Z",
+      updatedAt: "2026-12-03T04:00:00.000Z",
+    },
+  ];
+
+  const okAll = checkGovernedDiffCoverage(["scripts/foo.mjs", "src/server/db.ts"], entries);
+  assert.equal(okAll.ok, true);
+  assert.deepEqual(okAll.governedPaths, ["scripts/foo.mjs"]);
+  assert.deepEqual(okAll.ignoredPaths, ["src/server/db.ts"]);
+  assert.deepEqual(okAll.coveredBy, { "scripts/foo.mjs": ["evl_dir_scripts"] });
+
+  const failNewOnly = checkGovernedDiffCoverage(["scripts/foo.mjs", "AGENTS.md"], entries, {
+    requiredEntryIds: ["evl_dir_scripts"],
+  });
+  assert.equal(failNewOnly.ok, false);
+  assert.deepEqual(failNewOnly.uncoveredPaths, ["AGENTS.md"]);
+});
+
+test("HTTP routes enforce auth and expose complete SIM evolution ledger lifecycle", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "opc-evl-http-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+
+  const submitToken = "tok_evolution_ledger_test_0123456789";
+  const app = new Hono();
+  app.onError((error, c) => {
+    if (error instanceof ApiError) return c.json({ error: error.code, message: error.message }, error.status as 400);
+    return c.json({ error: "internal", message: String(error) }, 500);
+  });
+  registerEvolutionLedgerRoutes(app, db, {
+    user: (c) => {
+      if (c.req.header("x-test-user") !== "founder") throw new ApiError(401, "auth", "unauthenticated");
+      return { id: "u1", name: "founder" };
+    },
+    submitToken,
+    ledgerFilePath: join(dir, "evolution-ledger.jsonl"),
+  });
+
+  // Unauthenticated rejected with 401
+  assert.equal((await app.request("/api/opc/evolution-ledger")).status, 401);
+  assert.equal((await app.request("/api/opc/evolution-ledger/conflicts")).status, 401);
+
+  // Bearer token auth works for CLI/automation
+  const postRes = await app.request("/api/opc/evolution-ledger", {
+    method: "POST",
+    headers: { authorization: `Bearer ${submitToken}`, "content-type": "application/json" },
+    body: JSON.stringify(sampleInput({ observedOutcome: null })),
+  });
+  assert.equal(postRes.status, 201);
+  assert.equal(postRes.headers.get("Cache-Control"), "no-store");
+  const created = (await postRes.json()) as { entry: EvolutionLedgerEntry; created: boolean };
+  assert.equal(created.created, true);
+
+  // PATCH outcome via user session header
+  const patchRes = await app.request(`/api/opc/evolution-ledger/${created.entry.id}/outcome`, {
+    method: "PATCH",
+    headers: { "x-test-user": "founder", "content-type": "application/json" },
+    body: JSON.stringify({ observedOutcome: "回归套件 24/24 全绿" }),
+  });
+  assert.equal(patchRes.status, 200);
+
+  // POST validation for another model
+  const valRes = await app.request(`/api/opc/evolution-ledger/${created.entry.id}/validations`, {
+    method: "POST",
+    headers: { "x-test-user": "founder", "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "gemini-4-neon",
+      status: "pass",
+      observedOutcome: "在 Gemini 4 Neon 上复验通过",
+    }),
+  });
+  assert.equal(valRes.status, 200);
+
+  // GET query + conflicts + detail + check-diff + sync-file
+  const queryRes = await app.request("/api/opc/evolution-ledger?path=hooks/stop.mjs&targetModel=gemini-4-neon", {
+    headers: { "x-test-user": "founder" },
+  });
+  assert.equal(queryRes.status, 200);
+  const queryBody = (await queryRes.json()) as { entries: EvolutionLedgerEntry[]; conflicts: unknown[] };
+  assert.equal(queryBody.entries.length, 1);
+  assert.equal(queryBody.conflicts.length, 0);
+
+  const diffRes = await app.request("/api/opc/evolution-ledger/check-diff", {
+    method: "POST",
+    headers: { authorization: `Bearer ${submitToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ changedPaths: ["hooks/stop.mjs", "AGENTS.md"] }),
+  });
+  assert.equal(diffRes.status, 200);
+  const diffBody = (await diffRes.json()) as { ok: boolean; uncoveredPaths: string[] };
+  assert.equal(diffBody.ok, false);
+  assert.deepEqual(diffBody.uncoveredPaths, ["AGENTS.md"]);
+
+  const syncRes = await app.request("/api/opc/evolution-ledger/sync-file", {
+    method: "POST",
+    headers: { "x-test-user": "founder", "content-type": "application/json" },
+    body: JSON.stringify({ direction: "export" }),
+  });
+  assert.equal(syncRes.status, 200);
+  const syncBody = (await syncRes.json()) as { exported: number };
+  assert.equal(syncBody.exported, 1);
+});
+
+test("repository seeded docs/harness/evolution-ledger.jsonl is valid and free of high-severity conflicts", () => {
+  const entries = loadLedgerFile(resolve(DEFAULT_LEDGER_RELATIVE_PATH));
+  assert.ok(entries.length >= 3, "expected at least 3 seeded baseline SIM ledger entries");
+  const conflicts = analyzeEvolutionConflicts(entries);
+  const high = conflicts.filter((c) => c.severity === "high");
+  assert.deepEqual(high, []);
+});

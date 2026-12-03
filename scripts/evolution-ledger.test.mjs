@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { runCli } from "./evolution-ledger.mjs";
+
+function invoke(args, cwd) {
+  let stdout = "";
+  let stderr = "";
+  const code = runCli(args, {
+    cwd,
+    stdout: (chunk) => {
+      stdout += chunk;
+    },
+    stderr: (chunk) => {
+      stderr += chunk;
+    },
+  });
+  return { code, stdout, stderr };
+}
+
+function initTempGitRepo(t) {
+  const dir = mkdtempSync(join(tmpdir(), "opc-evl-cli-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir });
+  writeFileSync(join(dir, "README.md"), "# temp repo\n", "utf8");
+  execFileSync("git", ["add", "README.md"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+  return dir;
+}
+
+test("CLI supports record, outcome, validate, query, show, and strict cross-model drift gating", (t) => {
+  const dir = initTempGitRepo(t);
+
+  const rec1 = invoke(
+    [
+      "record",
+      "--json",
+      "--id",
+      "evl_cli_rule_1",
+      "--target-kind",
+      "agents_rule",
+      "--path",
+      "AGENTS.md",
+      "--rule-key",
+      "agents.verify.before-merge",
+      "--cluster",
+      "skipped-verify-on-merge",
+      "--problem",
+      "模型在未运行 typecheck 的情况下直接合并分支",
+      "--rationale",
+      "在 AGENTS.md 中强制要求合并前附带退出码为 0 的硬验收记录",
+      "--predicted",
+      "合并前必须先通过 npm run typecheck",
+      "--failure-title",
+      "未执行验收直接合入坏代码",
+      "--failure-trace",
+      "TS2307 error after blind merge",
+      "--exit-code",
+      "2",
+      "--model",
+      "claude-opus-5-5",
+      "--verify",
+      "npm run typecheck",
+    ],
+    dir,
+  );
+  assert.equal(rec1.code, 0, rec1.stderr);
+  const rec1Json = JSON.parse(rec1.stdout);
+  assert.equal(rec1Json.created, true);
+  assert.equal(rec1Json.entry.id, "evl_cli_rule_1");
+
+  // Outcome update
+  const out = invoke(
+    ["outcome", "evl_cli_rule_1", "--json", "--observed", "后续 15 次任务合并前均先通过 typecheck"],
+    dir,
+  );
+  assert.equal(out.code, 0, out.stderr);
+  assert.equal(JSON.parse(out.stdout).entry.observedOutcome, "后续 15 次任务合并前均先通过 typecheck");
+
+  // Strict conflict check against another unverified model exits with code 2 (drift gate)
+  const drift = invoke(["conflicts", "--json", "--target-model", "gpt-6.2", "--strict"], dir);
+  assert.equal(drift.code, 2);
+  const driftJson = JSON.parse(drift.stdout);
+  assert.equal(driftJson.ok, false);
+  assert.equal(driftJson.conflicts[0].kind, "cross_model_drift");
+
+  // Cross-model pass validation clears the drift gate
+  const val = invoke(
+    [
+      "validate",
+      "evl_cli_rule_1",
+      "--json",
+      "--model",
+      "gpt-6.2",
+      "--status",
+      "pass",
+      "--observed",
+      "在 GPT-6.2 上复测 5 次均遵守合并前 typecheck 规则",
+    ],
+    dir,
+  );
+  assert.equal(val.code, 0, val.stderr);
+
+  const afterVal = invoke(["conflicts", "--json", "--target-model", "gpt-6.2", "--strict"], dir);
+  assert.equal(afterVal.code, 0);
+  assert.equal(JSON.parse(afterVal.stdout).conflictCount, 0);
+
+  // Recording a parallel conflicting rule with same ruleKey (without --supersedes) triggers exit code 2
+  const rec2 = invoke(
+    [
+      "record",
+      "--json",
+      "--id",
+      "evl_cli_rule_2",
+      "--target-kind",
+      "agents_rule",
+      "--path",
+      "AGENTS.md",
+      "--rule-key",
+      "agents.verify.before-merge",
+      "--cluster",
+      "skipped-verify-on-merge",
+      "--problem",
+      "冲突的并行规则条目",
+      "--rationale",
+      "未声明 supersedes 直接写入相同 ruleKey",
+      "--predicted",
+      "测试冲突检测",
+      "--observed",
+      "已观测",
+      "--failure-title",
+      "冲突测试",
+      "--failure-trace",
+      "duplicate rule key",
+      "--model",
+      "gpt-6.2",
+    ],
+    dir,
+  );
+  assert.equal(rec2.code, 0, rec2.stderr);
+
+  const conflictRes = invoke(["conflicts", "--json", "--strict"], dir);
+  assert.equal(conflictRes.code, 2);
+  assert.equal(JSON.parse(conflictRes.stdout).conflicts.some((c) => c.kind === "rule_key_conflict"), true);
+
+  // Query & show work as expected
+  const queryRes = invoke(["query", "--json", "--path", "AGENTS.md", "--q", "typecheck"], dir);
+  assert.equal(queryRes.code, 0);
+  assert.equal(JSON.parse(queryRes.stdout).entries.length, 1);
+
+  const showRes = invoke(["show", "evl_cli_rule_1", "--json"], dir);
+  assert.equal(showRes.code, 0);
+  assert.equal(JSON.parse(showRes.stdout).entry.id, "evl_cli_rule_1");
+});
+
+test("CLI check-diff --staged --strict enforces newly staged SIM entries for governed files only", (t) => {
+  const dir = initTempGitRepo(t);
+  mkdirSync(join(dir, "scripts"), { recursive: true });
+  mkdirSync(join(dir, "src"), { recursive: true });
+
+  // Non-governed source file passes immediately
+  writeFileSync(join(dir, "src/feature.ts"), "export const x = 1;\n", "utf8");
+  execFileSync("git", ["add", "src/feature.ts"], { cwd: dir });
+  const nonGov = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(nonGov.code, 0);
+  assert.equal(JSON.parse(nonGov.stdout).ok, true);
+
+  // Staging a governed script without a SIM ledger entry fails with exit code 2
+  writeFileSync(join(dir, "scripts/runner.mjs"), "console.log('hi');\n", "utf8");
+  execFileSync("git", ["add", "scripts/runner.mjs"], { cwd: dir });
+  const missingEntry = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(missingEntry.code, 2);
+  assert.deepEqual(JSON.parse(missingEntry.stdout).uncoveredPaths, ["scripts/runner.mjs"]);
+
+  // Recording entry on disk WITHOUT staging the ledger file still fails --staged --strict
+  const rec = invoke(
+    [
+      "record",
+      "--id",
+      "evl_runner_1",
+      "--target-kind",
+      "harness_script",
+      "--path",
+      "scripts/runner.mjs",
+      "--cluster",
+      "runner-init",
+      "--problem",
+      "缺少执行脚本入口",
+      "--rationale",
+      "提供最小可复现 runner",
+      "--predicted",
+      "脚本可执行",
+      "--observed",
+      "node scripts/runner.mjs 输出 hi",
+      "--failure-title",
+      "runner missing",
+      "--failure-trace",
+      "ENOENT scripts/runner.mjs",
+      "--model",
+      "gemini-4-neon",
+    ],
+    dir,
+  );
+  assert.equal(rec.code, 0, rec.stderr);
+
+  const unstagedLedger = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(unstagedLedger.code, 2);
+
+  // Staging the ledger file makes --staged --strict pass with exit code 0
+  execFileSync("git", ["add", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
+  const stagedOk = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(stagedOk.code, 0, stagedOk.stderr);
+  assert.deepEqual(JSON.parse(stagedOk.stdout).coveredBy, { "scripts/runner.mjs": ["evl_runner_1"] });
+
+  // Commit both, then modify scripts/runner.mjs again without a new ledger entry -> must fail again!
+  execFileSync("git", ["commit", "-q", "-m", "add runner and ledger"], { cwd: dir });
+  writeFileSync(join(dir, "scripts/runner.mjs"), "console.log('hi v2');\n", "utf8");
+  execFileSync("git", ["add", "scripts/runner.mjs"], { cwd: dir });
+  const secondEditBlocked = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(secondEditBlocked.code, 2);
+
+  // Recording a superseding entry and staging it passes again
+  const rec2 = invoke(
+    [
+      "record",
+      "--id",
+      "evl_runner_2",
+      "--target-kind",
+      "harness_script",
+      "--path",
+      "scripts/runner.mjs",
+      "--cluster",
+      "runner-v2",
+      "--problem",
+      "输出缺少版本标识",
+      "--rationale",
+      "补充 v2 标识便于排查",
+      "--predicted",
+      "输出包含 v2",
+      "--observed",
+      "实测输出 hi v2",
+      "--failure-title",
+      "日志无法区分版本",
+      "--failure-trace",
+      "stdout='hi' ambiguous",
+      "--model",
+      "gemini-4-neon",
+      "--supersedes",
+      "evl_runner_1",
+    ],
+    dir,
+  );
+  assert.equal(rec2.code, 0, rec2.stderr);
+  execFileSync("git", ["add", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
+  const secondEditPass = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(secondEditPass.code, 0, secondEditPass.stderr);
+  assert.deepEqual(JSON.parse(secondEditPass.stdout).coveredBy, { "scripts/runner.mjs": ["evl_runner_2"] });
+});

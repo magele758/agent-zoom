@@ -48,6 +48,7 @@ import { registerPlannotatorBridgeRoutes } from "./plannotator-bridge.ts";
 import { registerClassificationRoutes } from "./workspace-classifier.ts";
 import { registerWorkstreamRoutes } from "./workstreams.ts";
 import { registerHerdrControlRoutes } from "./herdr-control.ts";
+import { registerEvolutionLedgerRoutes } from "./evolution-ledger.ts";
 import type { addActivityIndex } from "./company-activity-index.ts";
 import { bootstrapCompanyRuntime, type CompanyRuntime } from "../kernel/bootstrap.ts";
 import type { DecisionOption } from "../kernel/types.ts";
@@ -942,6 +943,10 @@ export function addZoomRoutes(app: Hono, store: Store, options: {
   });
 
   registerHerdrControlRoutes(app, options.user);
+  const evolutionLedger = registerEvolutionLedgerRoutes(app, store.db, {
+    user: options.user,
+    submitToken: options.submitToken,
+  });
 
   registerWorkstreamRoutes(app, store.db, {
     user: options.user,
@@ -1025,5 +1030,6 @@ export function addZoomRoutes(app: Hono, store: Store, options: {
     taskTriage,
     botArbitrator,
     plannotatorBridge,
+    evolutionLedger,
   };
 }

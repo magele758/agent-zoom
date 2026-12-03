@@ -1,0 +1,1113 @@
+#!/usr/bin/env node
+/**
+ * Local Skill / Harness Evolution Reason Ledger CLI (Google SIM 4-Tuple).
+ *
+ * Tracks every evolution of `scripts/`, `skills/`, `hooks/`, and `AGENTS.md` with:
+ *   1. Problem description & cluster
+ *   2. Modification rationale & underlying assumption
+ *   3. Predicted outcome
+ *   4. Observed outcome (measured delta)
+ *   + Concrete triggering failureCase & model evalContext
+ *
+ * Prevents silent cross-model drift and conflicting rules across model switches.
+ */
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+
+export const DEFAULT_LEDGER_RELATIVE_PATH = "docs/harness/evolution-ledger.jsonl";
+export const TARGET_KINDS = ["skill", "harness_script", "agents_rule", "hook", "prompt", "workflow"];
+export const ENTRY_STATUSES = ["active", "superseded", "reverted", "needs_revalidation"];
+export const VALIDATION_STATUSES = ["pass", "fail", "degraded"];
+
+const ENTRY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,79}$/;
+const RULE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,119}$/;
+const CLUSTER_RE = /^[a-zA-Z0-9\u4e00-\u9fff][a-zA-Z0-9\u4e00-\u9fff._:/ -]{1,119}$/;
+const COMMIT_SHA_RE = /^[a-f0-9]{7,40}$/i;
+
+export const USAGE = `opc-os Skill / Harness 演化原因账本（Google SIM 四元组 CLI）
+
+用法:
+  node scripts/evolution-ledger.mjs <command> [options]
+
+子命令:
+  record      记录一条 Skill / Harness / AGENTS 规则演化四元组及触发故障用例
+              必填: --target-kind, --path (可重复), --cluster, --problem, --rationale,
+                    --predicted, --failure-title, --failure-trace, --model
+              可选: --id, --rule-key, --observed, --repro, --exit-code, --source-ref,
+                    --provider, --suite, --verify, --commit, --supersedes (可重复),
+                    --keep-superseded-active, --author, --json-input <file|->
+  outcome     为已有条目补录实测变化（SIM #4 observedOutcome）
+              用法: outcome <id> --observed <实测变化> [--commit <sha>] [--status <status>]
+  validate    记录换模型后的跨模型复验结果（fail/degraded 自动置 needs_revalidation）
+              用法: validate <id> --model <model> --status <pass|fail|degraded> --observed <实测变化> [--verify <cmd>]
+  query|list  修改规则/脚本前检索历史演化原因
+              选项: [--path <p>] [--rule-key <k>] [--cluster <c>] [--model <m>] [--status <s>]
+                    [--target-kind <k>] [--q <关键词>] [--target-model <model>]
+  show        查看单条记录及其 supersedes / supersededBy 演化链
+              用法: show <id>
+  conflicts   检测并行规则冲突、未验证假设及跨模型漂移
+              选项: [--target-model <model>] [--path <p>] [--strict] [--fail-on-medium]
+              注: --strict 发现 high 级问题时返回退出码 2（适合作为门禁拦截）
+  check-diff  校验 Git 变更中的受治理 Skill/Harness/AGENTS 文件是否同步登记了账本条目
+              选项: [--staged | --base <ref> | --paths <p1,p2>] [--allow-existing] [--include-tests] [--strict]
+              注: --strict 发现未登记受治理变更时返回退出码 2
+  help        显示本帮助
+
+通用选项:
+  --file <path>   指定账本 JSONL 文件路径（默认 <repo>/docs/harness/evolution-ledger.jsonl）
+  --json          输出结构化 JSON`;
+
+export function normalizeHarnessPath(raw) {
+  if (typeof raw !== "string") throw new Error("目标路径必须为字符串");
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0")) throw new Error("目标路径不能为空或包含非法字符");
+  const slashed = trimmed.replaceAll("\\", "/");
+  if (slashed.startsWith("/") || /^[a-zA-Z]:\//.test(slashed) || isAbsolute(trimmed)) {
+    throw new Error(`目标路径必须为仓库相对路径：${raw}`);
+  }
+  const stripped = slashed.replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+  if (!stripped) throw new Error(`无效的目标路径：${raw}`);
+  const segments = stripped.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+    throw new Error(`目标路径不能包含目录穿越段：${raw}`);
+  }
+  return stripped;
+}
+
+function normalizeKey(value) {
+  return String(value).trim().toLowerCase();
+}
+
+function normalizeModelKey(model) {
+  return String(model).trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function isTestFilePath(normalizedPath) {
+  return /(?:^|\/)(?:__tests__\/.*|.*\.(?:test|spec)\.[a-z0-9]+)$/i.test(normalizedPath);
+}
+
+export function isGovernedHarnessPath(rawPath, options = {}) {
+  let normalized;
+  try {
+    normalized = normalizeHarnessPath(rawPath);
+  } catch {
+    return false;
+  }
+  if (normalized === DEFAULT_LEDGER_RELATIVE_PATH || normalized === "docs/harness/EVOLUTION_LEDGER.md") {
+    return false;
+  }
+  if (!options.includeTests && isTestFilePath(normalized)) return false;
+  if (
+    normalized === "AGENTS.md" ||
+    normalized.endsWith("/AGENTS.md") ||
+    normalized === "CLAUDE.md" ||
+    normalized.endsWith("/CLAUDE.md") ||
+    normalized === "SKILL.md" ||
+    normalized.endsWith("/SKILL.md")
+  ) {
+    return true;
+  }
+  return (
+    normalized.startsWith("scripts/") ||
+    normalized.startsWith("skills/") ||
+    normalized.startsWith(".cursor/skills/") ||
+    normalized.startsWith(".claude/skills/") ||
+    normalized.startsWith(".agents/skills/") ||
+    normalized.startsWith("hooks/")
+  );
+}
+
+export function pathsOverlap(a, b) {
+  const na = normalizeHarnessPath(a);
+  const nb = normalizeHarnessPath(b);
+  return na === nb || na.startsWith(nb + "/") || nb.startsWith(na + "/");
+}
+
+function pathCovers(entryTargetPath, changedPath) {
+  const target = normalizeHarnessPath(entryTargetPath);
+  const changed = normalizeHarnessPath(changedPath);
+  return target === changed || changed.startsWith(target + "/");
+}
+
+function optionalText(value, max, label) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") throw new Error(`${label} 必须为字符串`);
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > max) throw new Error(`${label} 长度不能超过 ${max}`);
+  return trimmed;
+}
+
+function requiredText(value, max, label) {
+  const out = optionalText(value, max, label);
+  if (!out) throw new Error(`${label} 不能为空`);
+  return out;
+}
+
+export function validateEntry(raw, { requireTimestamps = false } = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("条目必须为 JSON 对象");
+  }
+  const now = new Date().toISOString();
+  const id = raw.id !== undefined ? requiredText(raw.id, 80, "id") : `evl_${randomBytes(6).toString("hex")}`;
+  if (!ENTRY_ID_RE.test(id)) throw new Error(`无效条目 ID：${id}`);
+
+  const targetKind = requiredText(raw.targetKind, 40, "targetKind");
+  if (!TARGET_KINDS.includes(targetKind)) {
+    throw new Error(`targetKind 仅支持：${TARGET_KINDS.join(", ")}`);
+  }
+
+  if (!Array.isArray(raw.targetPaths) || raw.targetPaths.length === 0) {
+    throw new Error("至少需要一个 targetPaths 仓库相对路径");
+  }
+  const targetPaths = [...new Set(raw.targetPaths.map((p) => normalizeHarnessPath(p)))];
+
+  const ruleKey = optionalText(raw.ruleKey, 120, "ruleKey");
+  if (ruleKey && !RULE_KEY_RE.test(ruleKey)) throw new Error(`无效的 ruleKey：${ruleKey}`);
+
+  const problemCluster = requiredText(raw.problemCluster, 120, "problemCluster");
+  if (!CLUSTER_RE.test(problemCluster)) throw new Error(`无效的 problemCluster：${problemCluster}`);
+
+  const problemDescription = requiredText(raw.problemDescription, 2000, "problemDescription");
+  const rationale = requiredText(raw.rationale, 2000, "rationale");
+  const predictedOutcome = requiredText(raw.predictedOutcome, 2000, "predictedOutcome");
+  const observedOutcome = optionalText(raw.observedOutcome, 2000, "observedOutcome");
+
+  if (!raw.failureCase || typeof raw.failureCase !== "object" || Array.isArray(raw.failureCase)) {
+    throw new Error("failureCase（触发改动的具体故障用例）不能为空");
+  }
+  let exitCode = null;
+  if (raw.failureCase.exitCode !== undefined && raw.failureCase.exitCode !== null && raw.failureCase.exitCode !== "") {
+    const parsedExit = Number(raw.failureCase.exitCode);
+    if (!Number.isInteger(parsedExit) || parsedExit < -255 || parsedExit > 65535) {
+      throw new Error("failureCase.exitCode 必须为整数");
+    }
+    exitCode = parsedExit;
+  }
+  const failureCase = {
+    title: requiredText(raw.failureCase.title, 200, "failureCase.title"),
+    failureTrace: requiredText(raw.failureCase.failureTrace, 4000, "failureCase.failureTrace"),
+    reproCommand: optionalText(raw.failureCase.reproCommand, 500, "failureCase.reproCommand"),
+    exitCode,
+    sourceRef: optionalText(raw.failureCase.sourceRef, 300, "failureCase.sourceRef"),
+  };
+
+  if (!raw.evalContext || typeof raw.evalContext !== "object" || Array.isArray(raw.evalContext)) {
+    throw new Error("evalContext（评测模型与上下文）不能为空");
+  }
+  const commitSha = optionalText(raw.evalContext.commitSha, 40, "evalContext.commitSha");
+  if (commitSha && !COMMIT_SHA_RE.test(commitSha)) {
+    throw new Error("evalContext.commitSha 需为 7-40 位十六进制 SHA");
+  }
+  const evalContext = {
+    model: requiredText(raw.evalContext.model, 120, "evalContext.model"),
+    provider: optionalText(raw.evalContext.provider, 80, "evalContext.provider"),
+    benchmarkOrSuite: optionalText(raw.evalContext.benchmarkOrSuite, 200, "evalContext.benchmarkOrSuite"),
+    verifyCommand: optionalText(raw.evalContext.verifyCommand, 500, "evalContext.verifyCommand"),
+    commitSha,
+    verifiedAt:
+      optionalText(raw.evalContext.verifiedAt, 64, "evalContext.verifiedAt") ?? (observedOutcome ? now : null),
+  };
+
+  const status = raw.status !== undefined ? requiredText(raw.status, 40, "status") : "active";
+  if (!ENTRY_STATUSES.includes(status)) {
+    throw new Error(`status 仅支持：${ENTRY_STATUSES.join(", ")}`);
+  }
+
+  const supersedesRaw = raw.supersedes ?? [];
+  if (!Array.isArray(supersedesRaw)) throw new Error("supersedes 必须为数组");
+  const supersedes = [...new Set(supersedesRaw.map((item) => requiredText(item, 80, "supersedes item")))];
+  for (const dep of supersedes) {
+    if (!ENTRY_ID_RE.test(dep)) throw new Error(`supersedes 包含无效条目 ID：${dep}`);
+    if (dep === id) throw new Error(`条目 ${id} 不能 supersedes 自身`);
+  }
+
+  const validationsRaw = raw.modelValidations ?? [];
+  if (!Array.isArray(validationsRaw)) throw new Error("modelValidations 必须为数组");
+  const modelValidations = validationsRaw.map((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`modelValidations[${idx}] 必须为对象`);
+    }
+    const vStatus = requiredText(item.status, 20, `modelValidations[${idx}].status`);
+    if (!VALIDATION_STATUSES.includes(vStatus)) {
+      throw new Error(`modelValidations[${idx}].status 仅支持：${VALIDATION_STATUSES.join(", ")}`);
+    }
+    return {
+      model: requiredText(item.model, 120, `modelValidations[${idx}].model`),
+      status: vStatus,
+      observedOutcome: requiredText(item.observedOutcome, 2000, `modelValidations[${idx}].observedOutcome`),
+      verifyCommand: optionalText(item.verifyCommand, 500, `modelValidations[${idx}].verifyCommand`),
+      verifiedAt: requiredText(item.verifiedAt, 64, `modelValidations[${idx}].verifiedAt`),
+    };
+  });
+
+  const createdAt = requireTimestamps
+    ? requiredText(raw.createdAt, 64, "createdAt")
+    : optionalText(raw.createdAt, 64, "createdAt") ?? now;
+  const updatedAt = requireTimestamps
+    ? requiredText(raw.updatedAt, 64, "updatedAt")
+    : optionalText(raw.updatedAt, 64, "updatedAt") ?? now;
+  const author = optionalText(raw.author, 120, "author") ?? "agent";
+
+  return {
+    id,
+    targetKind,
+    targetPaths,
+    ruleKey,
+    problemCluster,
+    problemDescription,
+    rationale,
+    predictedOutcome,
+    observedOutcome,
+    failureCase,
+    evalContext,
+    status,
+    supersedes,
+    modelValidations,
+    author,
+    createdAt,
+    updatedAt,
+  };
+}
+
+export function parseLedgerJsonl(raw) {
+  const entries = [];
+  const seen = new Set();
+  const lines = String(raw).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith("#")) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (error) {
+      throw new Error(`账本第 ${i + 1} 行 JSON 解析失败：${error.message}`);
+    }
+    const entry = validateEntry(parsed, { requireTimestamps: true });
+    if (seen.has(entry.id)) throw new Error(`账本第 ${i + 1} 行存在重复条目 ID：${entry.id}`);
+    seen.add(entry.id);
+    entries.push(entry);
+  }
+  return entries;
+}
+
+export function serializeLedgerJsonl(entries) {
+  if (!entries.length) return "";
+  return entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+}
+
+export function loadLedgerFile(filePath) {
+  if (!existsSync(filePath)) return [];
+  return parseLedgerJsonl(readFileSync(filePath, "utf8"));
+}
+
+export function saveLedgerFile(filePath, entries) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmp, serializeLedgerJsonl(entries), "utf8");
+    renameSync(tmp, filePath);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+function buildSupersedesClosure(byId) {
+  const closure = new Map();
+  for (const id of byId.keys()) {
+    const visited = new Set();
+    const stack = [...(byId.get(id)?.supersedes ?? [])];
+    while (stack.length) {
+      const curr = stack.pop();
+      if (visited.has(curr)) continue;
+      visited.add(curr);
+      const next = byId.get(curr);
+      if (next) {
+        for (const dep of next.supersedes) {
+          if (!visited.has(dep)) stack.push(dep);
+        }
+      }
+    }
+    closure.set(id, visited);
+  }
+  return closure;
+}
+
+function hasSupersedesLink(closure, a, b) {
+  return Boolean(closure.get(a)?.has(b) || closure.get(b)?.has(a));
+}
+
+function latestValidationByModel(entry) {
+  const latest = new Map();
+  for (const rec of entry.modelValidations) {
+    const key = normalizeModelKey(rec.model);
+    const prev = latest.get(key);
+    if (!prev || rec.verifiedAt >= prev.verifiedAt) latest.set(key, rec);
+  }
+  return latest;
+}
+
+export function analyzeConflicts(entries, options = {}) {
+  const findings = [];
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const closure = buildSupersedesClosure(byId);
+  const filterPath = options.path?.trim() ? normalizeHarnessPath(options.path) : null;
+  const targetModel = options.targetModel?.trim() || null;
+  const targetModelKey = targetModel ? normalizeModelKey(targetModel) : null;
+
+  const matchesPath = (entry) => !filterPath || entry.targetPaths.some((p) => pathsOverlap(p, filterPath));
+
+  for (const entry of entries) {
+    if (!matchesPath(entry)) continue;
+    const missing = entry.supersedes.filter((dep) => !byId.has(dep));
+    if (missing.length) {
+      findings.push({
+        kind: "broken_supersedes_ref",
+        severity: "high",
+        entryIds: [entry.id, ...missing],
+        paths: [...entry.targetPaths],
+        ruleKey: entry.ruleKey,
+        problemCluster: entry.problemCluster,
+        targetModel: null,
+        message: `条目 ${entry.id} 引用了不存在的 supersedes 历史条目：${missing.join(", ")}`,
+        recommendation: "修正 supersedes 字段为已存在的条目 ID，或补齐历史账本记录。",
+      });
+    }
+    if (closure.get(entry.id)?.has(entry.id)) {
+      findings.push({
+        kind: "broken_supersedes_ref",
+        severity: "high",
+        entryIds: [entry.id],
+        paths: [...entry.targetPaths],
+        ruleKey: entry.ruleKey,
+        problemCluster: entry.problemCluster,
+        targetModel: null,
+        message: `条目 ${entry.id} 的 supersedes 链存在环路引用。`,
+        recommendation: "保持 supersedes 为严格有向无环图（新条目指向旧条目）。",
+      });
+    }
+  }
+
+  const activeEntries = entries.filter((e) => e.status === "active" && matchesPath(e));
+  const liveEntries = entries.filter(
+    (e) => (e.status === "active" || e.status === "needs_revalidation") && matchesPath(e),
+  );
+
+  const byRuleKey = new Map();
+  for (const entry of activeEntries) {
+    if (!entry.ruleKey) continue;
+    const key = normalizeKey(entry.ruleKey);
+    const list = byRuleKey.get(key) ?? [];
+    list.push(entry);
+    byRuleKey.set(key, list);
+  }
+  const reportedPairs = new Set();
+  for (const group of byRuleKey.values()) {
+    if (group.length < 2) continue;
+    const unlinked = [];
+    for (let i = 0; i < group.length; i += 1) {
+      for (let j = i + 1; j < group.length; j += 1) {
+        const left = group[i];
+        const right = group[j];
+        if (!hasSupersedesLink(closure, left.id, right.id)) {
+          if (!unlinked.includes(left)) unlinked.push(left);
+          if (!unlinked.includes(right)) unlinked.push(right);
+          reportedPairs.add([left.id, right.id].sort().join("::"));
+        }
+      }
+    }
+    if (unlinked.length >= 2) {
+      findings.push({
+        kind: "rule_key_conflict",
+        severity: "high",
+        entryIds: unlinked.map((e) => e.id),
+        paths: [...new Set(unlinked.flatMap((e) => e.targetPaths))],
+        ruleKey: unlinked[0].ruleKey,
+        problemCluster: unlinked[0].problemCluster,
+        targetModel: null,
+        message: `规则 ${unlinked[0].ruleKey} 存在 ${unlinked.length} 条并行 active 且未建立 supersedes 关系的条目：${unlinked.map((e) => e.id).join(", ")}`,
+        recommendation: "核对这些规则是否存在互相覆盖或矛盾，并用新条目 supersedes 旧条目。",
+      });
+    }
+  }
+
+  for (let i = 0; i < activeEntries.length; i += 1) {
+    for (let j = i + 1; j < activeEntries.length; j += 1) {
+      const left = activeEntries[i];
+      const right = activeEntries[j];
+      const pairKey = [left.id, right.id].sort().join("::");
+      if (reportedPairs.has(pairKey) || hasSupersedesLink(closure, left.id, right.id)) continue;
+      const overlappingPaths = left.targetPaths.filter((lp) => right.targetPaths.some((rp) => pathsOverlap(lp, rp)));
+      if (!overlappingPaths.length) continue;
+      const sameCluster = normalizeKey(left.problemCluster) === normalizeKey(right.problemCluster);
+      const diffModels = normalizeModelKey(left.evalContext.model) !== normalizeModelKey(right.evalContext.model);
+      if (!sameCluster && !diffModels) continue;
+      const reason = sameCluster
+        ? `同一故障聚簇「${left.problemCluster}」`
+        : `不同基座模型（${left.evalContext.model} vs ${right.evalContext.model}）`;
+      findings.push({
+        kind: "overlapping_path_unlinked",
+        severity: "medium",
+        entryIds: [left.id, right.id],
+        paths: [...new Set(overlappingPaths)],
+        ruleKey: left.ruleKey ?? right.ruleKey,
+        problemCluster: sameCluster ? left.problemCluster : `${left.problemCluster} | ${right.problemCluster}`,
+        targetModel: null,
+        message: `路径 ${overlappingPaths.join(", ")} 上存在未关联 supersedes 的两条 active 规则（${left.id}、${right.id}），涉及${reason}。`,
+        recommendation: "变更前先核对两条规则的前提假设是否冲突；如后者替代前者，请补录 supersedes。",
+      });
+    }
+  }
+
+  for (const entry of activeEntries) {
+    if (!entry.observedOutcome?.trim()) {
+      findings.push({
+        kind: "missing_observed_outcome",
+        severity: "medium",
+        entryIds: [entry.id],
+        paths: [...entry.targetPaths],
+        ruleKey: entry.ruleKey,
+        problemCluster: entry.problemCluster,
+        targetModel: null,
+        message: `条目 ${entry.id}（${entry.problemCluster}）尚未填写实测变化（observedOutcome）。`,
+        recommendation: `跑通验证命令后执行 outcome 补录实测结果（verify: ${entry.evalContext.verifyCommand ?? "请补充验收命令"}）。`,
+      });
+    }
+  }
+
+  for (const entry of liveEntries) {
+    const latestMap = latestValidationByModel(entry);
+    if (targetModel && targetModelKey) {
+      const latestForTarget = latestMap.get(targetModelKey);
+      if (latestForTarget) {
+        if (latestForTarget.status !== "pass") {
+          findings.push({
+            kind: "cross_model_drift",
+            severity: "high",
+            entryIds: [entry.id],
+            paths: [...entry.targetPaths],
+            ruleKey: entry.ruleKey,
+            problemCluster: entry.problemCluster,
+            targetModel,
+            message: `条目 ${entry.id}（${entry.problemCluster}）在目标模型 ${targetModel} 上的最新复验状态为 ${latestForTarget.status}：${latestForTarget.observedOutcome}`,
+            recommendation: `基于原故障用例「${entry.failureCase.title}」在 ${targetModel} 上复现并演化替代规则。`,
+          });
+        }
+      } else if (normalizeModelKey(entry.evalContext.model) !== targetModelKey) {
+        findings.push({
+          kind: "cross_model_drift",
+          severity: "high",
+          entryIds: [entry.id],
+          paths: [...entry.targetPaths],
+          ruleKey: entry.ruleKey,
+          problemCluster: entry.problemCluster,
+          targetModel,
+          message: `条目 ${entry.id}（${entry.problemCluster}）仅在模型 ${entry.evalContext.model} 上验证过，尚未在目标模型 ${targetModel} 上复验。`,
+          recommendation: `切到 ${targetModel} 后，重跑故障用例「${entry.failureCase.title}」并用 validate 子命令登记复验。`,
+        });
+      }
+    } else if (entry.status === "needs_revalidation") {
+      const failingModels = [...latestMap.values()]
+        .filter((v) => v.status !== "pass")
+        .map((v) => `${v.model}(${v.status})`);
+      findings.push({
+        kind: "cross_model_drift",
+        severity: "high",
+        entryIds: [entry.id],
+        paths: [...entry.targetPaths],
+        ruleKey: entry.ruleKey,
+        problemCluster: entry.problemCluster,
+        targetModel: null,
+        message: `条目 ${entry.id}（${entry.problemCluster}）已标记为 needs_revalidation${failingModels.length ? `（退化模型：${failingModels.join(", ")}）` : ""}。`,
+        recommendation: `复验故障用例「${entry.failureCase.title}」，修复后登记 pass 或用新条目 supersedes。`,
+      });
+    }
+  }
+
+  return findings;
+}
+
+export function checkDiffCoverage(changedPaths, entries, options = {}) {
+  const uniquePaths = [...new Set(changedPaths.filter((p) => String(p).trim()).map((p) => normalizeHarnessPath(p)))];
+  const governedPaths = [];
+  const ignoredPaths = [];
+  for (const p of uniquePaths) {
+    if (isGovernedHarnessPath(p, { includeTests: options.includeTests })) governedPaths.push(p);
+    else ignoredPaths.push(p);
+  }
+
+  const requiredSet = options.requiredEntryIds ? new Set(options.requiredEntryIds) : null;
+  const eligible = entries.filter((entry) => {
+    if (entry.status !== "active" && entry.status !== "needs_revalidation") return false;
+    if (requiredSet) return requiredSet.has(entry.id);
+    return true;
+  });
+
+  const coveredBy = {};
+  const uncoveredPaths = [];
+  for (const p of governedPaths) {
+    const hits = eligible.filter((e) => e.targetPaths.some((tp) => pathCovers(tp, p))).map((e) => e.id);
+    if (hits.length) coveredBy[p] = hits;
+    else uncoveredPaths.push(p);
+  }
+
+  const ok = uncoveredPaths.length === 0;
+  const message = !governedPaths.length
+    ? "本次变更未涉及受治理的 Skill / Harness / AGENTS 规则文件。"
+    : ok
+      ? `已校验 ${governedPaths.length} 个受治理 Skill/Harness 文件，均已关联 SIM 演化原因账本条目。`
+      : `有 ${uncoveredPaths.length} 个受治理文件缺少 SIM 演化原因账本记录：${uncoveredPaths.join(", ")}`;
+
+  return {
+    ok,
+    governedPaths,
+    ignoredPaths,
+    uncoveredPaths,
+    coveredBy,
+    requiredNewEntryMode: Boolean(requiredSet),
+    message,
+  };
+}
+
+function sameCorePayload(a, b) {
+  return (
+    a.targetKind === b.targetKind &&
+    JSON.stringify(a.targetPaths) === JSON.stringify(b.targetPaths) &&
+    a.ruleKey === b.ruleKey &&
+    a.problemCluster === b.problemCluster &&
+    a.problemDescription === b.problemDescription &&
+    a.rationale === b.rationale &&
+    a.predictedOutcome === b.predictedOutcome &&
+    JSON.stringify(a.failureCase) === JSON.stringify(b.failureCase) &&
+    a.evalContext.model === b.evalContext.model &&
+    JSON.stringify(a.supersedes) === JSON.stringify(b.supersedes)
+  );
+}
+
+function detectRepoRoot(cwd = process.cwd()) {
+  try {
+    return execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return resolve(cwd);
+  }
+}
+
+function readGitBlob(repoRoot, spec) {
+  try {
+    return execFileSync("git", ["show", spec], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return "";
+  }
+}
+
+function diffAddedOrUpdatedEntryIds(beforeEntries, afterEntries) {
+  const beforeMap = new Map(beforeEntries.map((e) => [e.id, JSON.stringify(e)]));
+  const changed = [];
+  for (const entry of afterEntries) {
+    const prev = beforeMap.get(entry.id);
+    if (!prev || prev !== JSON.stringify(entry)) {
+      changed.push(entry.id);
+    }
+  }
+  return changed;
+}
+
+function formatEntryHuman(entry) {
+  const lines = [
+    `[${entry.id}] (${entry.status} · ${entry.targetKind}) cluster=${entry.problemCluster}${entry.ruleKey ? ` rule=${entry.ruleKey}` : ""}`,
+    `  paths: ${entry.targetPaths.join(", ")}`,
+    `  1) 问题描述: ${entry.problemDescription}`,
+    `  2) 修改动机: ${entry.rationale}`,
+    `  3) 预期结果: ${entry.predictedOutcome}`,
+    `  4) 实测变化: ${entry.observedOutcome ?? "(待补录 outcome)"}`,
+    `  故障用例: ${entry.failureCase.title}${entry.failureCase.exitCode !== null ? ` [exit=${entry.failureCase.exitCode}]` : ""}`,
+    `  评测模型: ${entry.evalContext.model}${entry.modelValidations.length ? ` | 跨模型复验: ${entry.modelValidations.map((v) => `${v.model}:${v.status}`).join(", ")}` : ""}`,
+  ];
+  if (entry.supersedes.length) lines.push(`  supersedes: ${entry.supersedes.join(", ")}`);
+  return lines.join("\n");
+}
+
+function parseListOption(value) {
+  if (!value) return [];
+  const raw = Array.isArray(value) ? value : [value];
+  return raw
+    .flatMap((item) => String(item).split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function runCli(argv, io = {}) {
+  const cwd = io.cwd ?? process.cwd();
+  const stdout = io.stdout ?? ((text) => process.stdout.write(text));
+  const stderr = io.stderr ?? ((text) => process.stderr.write(text));
+  const [command = "help", ...rest] = argv;
+
+  if (command === "help" || command === "-h" || command === "--help") {
+    stdout(USAGE + "\n");
+    return 0;
+  }
+
+  const repoRoot = detectRepoRoot(cwd);
+  const emit = (payload, humanText, exitCode = 0, asJson = false) => {
+    stdout(asJson ? JSON.stringify(payload, null, 2) + "\n" : humanText + "\n");
+    return exitCode;
+  };
+
+  try {
+    if (command === "record") {
+      const { values } = parseArgs({
+        args: rest,
+        allowPositionals: false,
+        options: {
+          file: { type: "string" },
+          json: { type: "boolean", default: false },
+          "json-input": { type: "string" },
+          id: { type: "string" },
+          "target-kind": { type: "string" },
+          path: { type: "string", multiple: true },
+          "rule-key": { type: "string" },
+          cluster: { type: "string" },
+          problem: { type: "string" },
+          rationale: { type: "string" },
+          predicted: { type: "string" },
+          observed: { type: "string" },
+          "failure-title": { type: "string" },
+          "failure-trace": { type: "string" },
+          repro: { type: "string" },
+          "exit-code": { type: "string" },
+          "source-ref": { type: "string" },
+          model: { type: "string" },
+          provider: { type: "string" },
+          suite: { type: "string" },
+          verify: { type: "string" },
+          commit: { type: "string" },
+          supersedes: { type: "string", multiple: true },
+          "keep-superseded-active": { type: "boolean", default: false },
+          author: { type: "string" },
+        },
+      });
+      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      let rawInput;
+      if (values["json-input"]) {
+        const rawText =
+          values["json-input"] === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(cwd, values["json-input"]), "utf8");
+        rawInput = JSON.parse(rawText);
+      } else {
+        rawInput = {
+          ...(values.id ? { id: values.id } : {}),
+          targetKind: values["target-kind"],
+          targetPaths: parseListOption(values.path),
+          ruleKey: values["rule-key"] ?? null,
+          problemCluster: values.cluster,
+          problemDescription: values.problem,
+          rationale: values.rationale,
+          predictedOutcome: values.predicted,
+          observedOutcome: values.observed ?? null,
+          failureCase: {
+            title: values["failure-title"],
+            failureTrace: values["failure-trace"],
+            reproCommand: values.repro ?? null,
+            exitCode: values["exit-code"] !== undefined ? Number(values["exit-code"]) : null,
+            sourceRef: values["source-ref"] ?? null,
+          },
+          evalContext: {
+            model: values.model,
+            provider: values.provider ?? null,
+            benchmarkOrSuite: values.suite ?? null,
+            verifyCommand: values.verify ?? null,
+            commitSha: values.commit ?? null,
+          },
+          supersedes: parseListOption(values.supersedes),
+          author: values.author ?? "agent",
+        };
+      }
+
+      const entry = validateEntry(rawInput);
+      const entries = loadLedgerFile(ledgerFile);
+      const byId = new Map(entries.map((item) => [item.id, item]));
+      const existing = byId.get(entry.id);
+      if (existing) {
+        if (sameCorePayload(existing, entry)) {
+          return emit(
+            { entry: existing, created: false, filePath: ledgerFile },
+            `已存在相同演化条目（幂等跳过）：${existing.id}`,
+            0,
+            values.json,
+          );
+        }
+        throw new Error(`条目 ID ${entry.id} 已存在且内容不同`);
+      }
+
+      for (const depId of entry.supersedes) {
+        if (!byId.has(depId)) throw new Error(`supersedes 引用的条目不存在：${depId}`);
+      }
+      byId.set(entry.id, entry);
+      if (buildSupersedesClosure(byId).get(entry.id)?.has(entry.id)) {
+        throw new Error(`条目 ${entry.id} 的 supersedes 关系形成环路`);
+      }
+
+      const now = entry.updatedAt;
+      const keepActive = Boolean(values["keep-superseded-active"] || rawInput.keepSupersededActive);
+      const updated = entries.map((item) => {
+        if (!keepActive && entry.supersedes.includes(item.id) && (item.status === "active" || item.status === "needs_revalidation")) {
+          return { ...item, status: "superseded", updatedAt: now };
+        }
+        return item;
+      });
+      updated.push(entry);
+      saveLedgerFile(ledgerFile, updated);
+      return emit(
+        { entry, created: true, filePath: ledgerFile },
+        `已记录 SIM 演化原因条目 ${entry.id} -> ${ledgerFile}\n${formatEntryHuman(entry)}`,
+        0,
+        values.json,
+      );
+    }
+
+    if (command === "outcome") {
+      const { values, positionals } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: {
+          file: { type: "string" },
+          json: { type: "boolean", default: false },
+          observed: { type: "string" },
+          commit: { type: "string" },
+          status: { type: "string" },
+        },
+      });
+      const id = positionals[0];
+      if (!id) throw new Error("用法: outcome <id> --observed <实测变化> [--commit <sha>] [--status <status>]");
+      const observedOutcome = requiredText(values.observed, 2000, "observed");
+      const commitSha = optionalText(values.commit, 40, "commit");
+      if (commitSha && !COMMIT_SHA_RE.test(commitSha)) throw new Error("commit 需为 7-40 位十六进制 SHA");
+      if (values.status && !ENTRY_STATUSES.includes(values.status)) {
+        throw new Error(`status 仅支持：${ENTRY_STATUSES.join(", ")}`);
+      }
+      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      const entries = loadLedgerFile(ledgerFile);
+      const idx = entries.findIndex((item) => item.id === id);
+      if (idx < 0) throw new Error(`找不到演化账本条目：${id}`);
+      const now = new Date().toISOString();
+      const current = entries[idx];
+      const next = {
+        ...current,
+        observedOutcome,
+        evalContext: {
+          ...current.evalContext,
+          commitSha: commitSha ?? current.evalContext.commitSha,
+          verifiedAt: now,
+        },
+        status: values.status ?? current.status,
+        updatedAt: now,
+      };
+      entries[idx] = next;
+      saveLedgerFile(ledgerFile, entries);
+      return emit(
+        { entry: next, filePath: ledgerFile },
+        `已更新 ${next.id} 实测变化：\n${formatEntryHuman(next)}`,
+        0,
+        values.json,
+      );
+    }
+
+    if (command === "validate") {
+      const { values, positionals } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: {
+          file: { type: "string" },
+          json: { type: "boolean", default: false },
+          model: { type: "string" },
+          status: { type: "string" },
+          observed: { type: "string" },
+          verify: { type: "string" },
+        },
+      });
+      const id = positionals[0];
+      if (!id) throw new Error("用法: validate <id> --model <model> --status <pass|fail|degraded> --observed <实测变化>");
+      const model = requiredText(values.model, 120, "model");
+      const vStatus = requiredText(values.status, 20, "status");
+      if (!VALIDATION_STATUSES.includes(vStatus)) {
+        throw new Error(`status 仅支持：${VALIDATION_STATUSES.join(", ")}`);
+      }
+      const observedOutcome = requiredText(values.observed, 2000, "observed");
+      const verifyCommand = optionalText(values.verify, 500, "verify");
+      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      const entries = loadLedgerFile(ledgerFile);
+      const idx = entries.findIndex((item) => item.id === id);
+      if (idx < 0) throw new Error(`找不到演化账本条目：${id}`);
+
+      const now = new Date().toISOString();
+      const current = entries[idx];
+      const record = { model, status: vStatus, observedOutcome, verifyCommand, verifiedAt: now };
+      const nextValidations = [...current.modelValidations, record];
+      let nextStatus = current.status;
+      if ((vStatus === "fail" || vStatus === "degraded") && current.status === "active") {
+        nextStatus = "needs_revalidation";
+      } else if (vStatus === "pass" && current.status === "needs_revalidation") {
+        const latestMap = latestValidationByModel({ ...current, modelValidations: nextValidations });
+        if (![...latestMap.values()].some((v) => v.status !== "pass")) {
+          nextStatus = "active";
+        }
+      }
+      const next = { ...current, modelValidations: nextValidations, status: nextStatus, updatedAt: now };
+      entries[idx] = next;
+      saveLedgerFile(ledgerFile, entries);
+      return emit(
+        { entry: next, validation: record, filePath: ledgerFile },
+        `已登记跨模型复验（${model}: ${vStatus} -> 条目状态 ${nextStatus}）：\n${formatEntryHuman(next)}`,
+        0,
+        values.json,
+      );
+    }
+
+    if (command === "list" || command === "query") {
+      const { values } = parseArgs({
+        args: rest,
+        allowPositionals: false,
+        options: {
+          file: { type: "string" },
+          json: { type: "boolean", default: false },
+          path: { type: "string" },
+          "rule-key": { type: "string" },
+          cluster: { type: "string" },
+          model: { type: "string" },
+          status: { type: "string" },
+          "target-kind": { type: "string" },
+          q: { type: "string" },
+          "target-model": { type: "string" },
+        },
+      });
+      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      const all = loadLedgerFile(ledgerFile);
+      const filterPath = values.path?.trim() ? normalizeHarnessPath(values.path) : null;
+      const filterRule = values["rule-key"]?.trim() ? normalizeKey(values["rule-key"]) : null;
+      const filterCluster = values.cluster?.trim() ? normalizeKey(values.cluster) : null;
+      const filterModel = values.model?.trim() ? normalizeModelKey(values.model) : null;
+      const q = values.q?.trim().toLowerCase() || null;
+
+      const filtered = all.filter((entry) => {
+        if (filterPath && !entry.targetPaths.some((p) => pathsOverlap(p, filterPath))) return false;
+        if (filterRule && (!entry.ruleKey || normalizeKey(entry.ruleKey) !== filterRule)) return false;
+        if (filterCluster && normalizeKey(entry.problemCluster) !== filterCluster) return false;
+        if (filterModel) {
+          const primaryMatch = normalizeModelKey(entry.evalContext.model) === filterModel;
+          const valMatch = entry.modelValidations.some((v) => normalizeModelKey(v.model) === filterModel);
+          if (!primaryMatch && !valMatch) return false;
+        }
+        if (values.status && entry.status !== values.status) return false;
+        if (values["target-kind"] && entry.targetKind !== values["target-kind"]) return false;
+        if (q) {
+          const hay = [
+            entry.id,
+            entry.ruleKey ?? "",
+            entry.problemCluster,
+            entry.problemDescription,
+            entry.rationale,
+            entry.predictedOutcome,
+            entry.observedOutcome ?? "",
+            entry.failureCase.title,
+            entry.failureCase.failureTrace,
+            entry.evalContext.model,
+            ...entry.targetPaths,
+          ]
+            .join("\n")
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      const ordered = [...filtered].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+      const conflicts = analyzeConflicts(all, { targetModel: values["target-model"], path: filterPath ?? undefined });
+      const payload = { entries: ordered, total: ordered.length, conflicts, filePath: ledgerFile };
+      const human =
+        ordered.length === 0
+          ? `未命中演化原因账本记录（账本文件：${ledgerFile}）。`
+          : `命中 ${ordered.length} 条演化原因记录（冲突/漂移提示：${conflicts.length}）：\n\n` +
+            ordered.map(formatEntryHuman).join("\n\n");
+      return emit(payload, human, 0, values.json);
+    }
+
+    if (command === "show") {
+      const { values, positionals } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: {
+          file: { type: "string" },
+          json: { type: "boolean", default: false },
+        },
+      });
+      const id = positionals[0];
+      if (!id) throw new Error("用法: show <id>");
+      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      const all = loadLedgerFile(ledgerFile);
+      const byId = new Map(all.map((item) => [item.id, item]));
+      const entry = byId.get(id);
+      if (!entry) throw new Error(`找不到演化账本条目：${id}`);
+      const supersedesEntries = entry.supersedes.map((dep) => byId.get(dep)).filter(Boolean);
+      const supersededBy = all.filter((item) => item.supersedes.includes(id));
+      const payload = { entry, supersedesEntries, supersededBy };
+      const human = [
+        formatEntryHuman(entry),
+        supersedesEntries.length ? `取代上游: ${supersedesEntries.map((e) => e.id).join(", ")}` : null,
+        supersededBy.length ? `已被取代: ${supersededBy.map((e) => e.id).join(", ")}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      return emit(payload, human, 0, values.json);
+    }
+
+    if (command === "conflicts") {
+      const { values } = parseArgs({
+        args: rest,
+        allowPositionals: false,
+        options: {
+          file: { type: "string" },
+          json: { type: "boolean", default: false },
+          "target-model": { type: "string" },
+          path: { type: "string" },
+          strict: { type: "boolean", default: false },
+          "fail-on-medium": { type: "boolean", default: false },
+        },
+      });
+      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      const all = loadLedgerFile(ledgerFile);
+      const conflicts = analyzeConflicts(all, { targetModel: values["target-model"], path: values.path });
+      const highCount = conflicts.filter((c) => c.severity === "high").length;
+      const blocking = values.strict && (highCount > 0 || (values["fail-on-medium"] && conflicts.length > 0));
+      const payload = {
+        ok: !blocking,
+        conflicts,
+        conflictCount: conflicts.length,
+        highSeverityConflictCount: highCount,
+        filePath: ledgerFile,
+      };
+      const human =
+        conflicts.length === 0
+          ? `未检测到规则冲突或跨模型漂移（已扫描 ${all.length} 条账本记录）。`
+          : `检测到 ${conflicts.length} 项问题（高危 ${highCount}）：\n` +
+            conflicts
+              .map((c, i) => `${i + 1}. [${c.severity.toUpperCase()}][${c.kind}] ${c.message}\n   建议: ${c.recommendation}`)
+              .join("\n");
+      return emit(payload, human, blocking ? 2 : 0, values.json);
+    }
+
+    if (command === "check-diff") {
+      const { values } = parseArgs({
+        args: rest,
+        allowPositionals: false,
+        options: {
+          file: { type: "string" },
+          json: { type: "boolean", default: false },
+          staged: { type: "boolean", default: false },
+          base: { type: "string" },
+          paths: { type: "string" },
+          path: { type: "string", multiple: true },
+          "allow-existing": { type: "boolean", default: false },
+          "include-tests": { type: "boolean", default: false },
+          strict: { type: "boolean", default: false },
+        },
+      });
+      const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
+      const ledgerRelPath = relative(repoRoot, ledgerFile).replaceAll("\\", "/");
+      const explicitPaths = [...parseListOption(values.paths), ...parseListOption(values.path)];
+      const modeCount = Number(Boolean(values.staged)) + Number(Boolean(values.base)) + Number(explicitPaths.length > 0);
+      if (modeCount > 1) throw new Error("--staged、--base、--paths/--path 不能同时混用");
+
+      let changedPaths = explicitPaths;
+      let entries = loadLedgerFile(ledgerFile);
+      let requiredEntryIds;
+
+      if (values.staged) {
+        const diffOut = execFileSync("git", ["diff", "--cached", "--name-only", "--diff-filter=ACMR"], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        });
+        changedPaths = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const ledgerInRepo = !ledgerRelPath.startsWith("..") && !isAbsolute(ledgerRelPath);
+        if (ledgerInRepo) {
+          const stagedLedgerText = readGitBlob(repoRoot, `:0:${ledgerRelPath}`);
+          entries = stagedLedgerText ? parseLedgerJsonl(stagedLedgerText) : [];
+        }
+        if (!values["allow-existing"]) {
+          const headLedgerText = ledgerInRepo ? readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`) : "";
+          const headEntries = headLedgerText ? parseLedgerJsonl(headLedgerText) : [];
+          requiredEntryIds = diffAddedOrUpdatedEntryIds(headEntries, entries);
+        }
+      } else if (values.base) {
+        const diffOut = execFileSync("git", ["diff", "--name-only", "--diff-filter=ACMR", values.base], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        });
+        const untrackedOut = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        });
+        changedPaths = [
+          ...diffOut.split(/\r?\n/),
+          ...untrackedOut.split(/\r?\n/),
+        ]
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (!values["allow-existing"]) {
+          const baseLedgerText = readGitBlob(repoRoot, `${values.base}:${ledgerRelPath}`);
+          const baseEntries = baseLedgerText ? parseLedgerJsonl(baseLedgerText) : [];
+          requiredEntryIds = diffAddedOrUpdatedEntryIds(baseEntries, entries);
+        }
+      } else if (explicitPaths.length === 0) {
+        const diffOut = execFileSync("git", ["diff", "--name-only", "--diff-filter=ACMR", "HEAD"], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        });
+        const untrackedOut = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        });
+        changedPaths = [...diffOut.split(/\r?\n/), ...untrackedOut.split(/\r?\n/)]
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (!values["allow-existing"]) {
+          const headLedgerText = readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`);
+          const headEntries = headLedgerText ? parseLedgerJsonl(headLedgerText) : [];
+          requiredEntryIds = diffAddedOrUpdatedEntryIds(headEntries, entries);
+        }
+      }
+
+      const result = checkDiffCoverage(changedPaths, entries, {
+        requiredEntryIds,
+        includeTests: values["include-tests"],
+      });
+      const exitCode = values.strict && !result.ok ? 2 : 0;
+      const lines = [result.message];
+      if (result.uncoveredPaths.length) {
+        lines.push(
+          "请先使用以下命令补录 SIM 四元组演化原因与具体故障用例：",
+          `  node scripts/evolution-ledger.mjs record --target-kind harness_script --path ${result.uncoveredPaths[0]} --cluster <cluster> --problem <问题描述> --rationale <修改动机> --predicted <预期结果> --failure-title <故障用例> --failure-trace <故障证据> --model <模型>`,
+        );
+      }
+      return emit({ ...result, filePath: ledgerFile }, lines.join("\n"), exitCode, values.json);
+    }
+
+    throw new Error(`未知子命令：${command}\n\n${USAGE}`);
+  } catch (error) {
+    stderr(`错误：${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  process.exitCode = runCli(process.argv.slice(2));
+}
