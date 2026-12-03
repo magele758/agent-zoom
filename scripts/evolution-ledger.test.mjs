@@ -327,4 +327,18 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   const deletionAndTimestampOnly = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
   assert.equal(deletionAndTimestampOnly.code, 2);
   assert.deepEqual(JSON.parse(deletionAndTimestampOnly.stdout).uncoveredPaths, [utf8Path]);
+
+  // Renaming a governed file into a non-governed directory still flags the governed source removal via --no-renames
+  execFileSync("git", ["reset", "--hard", "-q", "HEAD"], { cwd: dir });
+  execFileSync("git", ["mv", "scripts/runner.mjs", "src/moved-runner.mjs"], { cwd: dir });
+  const renameOutOfGoverned = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(renameOutOfGoverned.code, 2);
+  assert.deepEqual(JSON.parse(renameOutOfGoverned.stdout).uncoveredPaths, ["scripts/runner.mjs"]);
+
+  // Unknown extra keys in JSONL are rejected consistently with TypeScript strict schema
+  const extraKeyLine = JSON.stringify({ ...lines[0], unexpectedKey: true });
+  writeFileSync(ledgerPath, extraKeyLine + "\n", "utf8");
+  const badKeyQuery = invoke(["query", "--file", ledgerPath], dir);
+  assert.equal(badKeyQuery.code, 1);
+  assert.match(badKeyQuery.stderr, /未定义字段/);
 });

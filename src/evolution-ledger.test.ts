@@ -445,6 +445,34 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
   });
   saveLedgerFile(ledgerFile, cleanDisk);
   assert.throws(() => store.syncFile({ direction: "export" }), fails(409, "evolution_sync_conflict"));
+
+  // JSONL with broken supersedes ref is rejected by syncFile with 422
+  const brokenRefDisk = [
+    {
+      ...cleanDisk[0],
+      id: "evl_broken_ref_import",
+      supersedes: ["evl_nonexistent_parent"],
+    },
+  ];
+  saveLedgerFile(ledgerFile, brokenRefDisk);
+  assert.throws(() => store.syncFile({ direction: "import" }), fails(422, "evolution_ledger_corrupt"));
+
+  // JSONL claiming status="active" despite a failing latest validation is rejected by parseLedgerJsonl
+  const corruptActiveLine = JSON.stringify({
+    ...cleanDisk[0],
+    id: "evl_corrupt_active",
+    status: "active",
+    modelValidations: [
+      {
+        model: "gpt-6.2",
+        status: "fail",
+        observedOutcome: "still failing",
+        verifyCommand: null,
+        verifiedAt: "2026-12-03T05:00:00.000Z",
+      },
+    ],
+  });
+  assert.throws(() => parseLedgerJsonl(corruptActiveLine), fails(422, "evolution_ledger_corrupt"));
 });
 
 test("strict ISO timestamps, backdated revalidations, non-live supersession, and active-only diff coverage", (t) => {

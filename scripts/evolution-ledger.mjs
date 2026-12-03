@@ -190,10 +190,49 @@ function compareTimestamps(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const ALLOWED_ENTRY_KEYS = new Set([
+  "id",
+  "targetKind",
+  "targetPaths",
+  "ruleKey",
+  "problemCluster",
+  "problemDescription",
+  "rationale",
+  "predictedOutcome",
+  "observedOutcome",
+  "failureCase",
+  "evalContext",
+  "status",
+  "supersedes",
+  "modelValidations",
+  "author",
+  "createdAt",
+  "updatedAt",
+]);
+const ALLOWED_FAILURE_CASE_KEYS = new Set(["title", "failureTrace", "reproCommand", "exitCode", "sourceRef"]);
+const ALLOWED_EVAL_CONTEXT_KEYS = new Set([
+  "model",
+  "provider",
+  "benchmarkOrSuite",
+  "verifyCommand",
+  "commitSha",
+  "verifiedAt",
+]);
+const ALLOWED_VALIDATION_KEYS = new Set(["model", "status", "observedOutcome", "verifyCommand", "verifiedAt"]);
+
+function assertAllowedKeys(obj, allowed, label, extraAllowed = []) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key) && !extraAllowed.includes(key)) {
+      throw new Error(`${label} 包含未定义字段：${key}`);
+    }
+  }
+}
+
 export function validateEntry(raw, { requireTimestamps = false } = {}) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("条目必须为 JSON 对象");
   }
+  assertAllowedKeys(raw, ALLOWED_ENTRY_KEYS, "条目", requireTimestamps ? [] : ["keepSupersededActive"]);
   const now = new Date().toISOString();
   const id = raw.id !== undefined ? requiredText(raw.id, 80, "id") : `evl_${randomBytes(6).toString("hex")}`;
   if (!ENTRY_ID_RE.test(id)) throw new Error(`无效条目 ID：${id}`);
@@ -206,7 +245,17 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
   if (!Array.isArray(raw.targetPaths) || raw.targetPaths.length === 0) {
     throw new Error("至少需要一个 targetPaths 仓库相对路径");
   }
-  const targetPaths = [...new Set(raw.targetPaths.map((p) => normalizeHarnessPath(p)))];
+  if (raw.targetPaths.length > 24) {
+    throw new Error("targetPaths 最多允许 24 个路径");
+  }
+  const targetPaths = [
+    ...new Set(
+      raw.targetPaths.map((p) => {
+        if (typeof p === "string" && p.length > 260) throw new Error("targetPaths 单条路径长度不能超过 260");
+        return normalizeHarnessPath(p);
+      }),
+    ),
+  ];
 
   const ruleKey = optionalText(raw.ruleKey, 120, "ruleKey");
   if (ruleKey && !RULE_KEY_RE.test(ruleKey)) throw new Error(`无效的 ruleKey：${ruleKey}`);
@@ -222,6 +271,7 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
   if (!raw.failureCase || typeof raw.failureCase !== "object" || Array.isArray(raw.failureCase)) {
     throw new Error("failureCase（触发改动的具体故障用例）不能为空");
   }
+  assertAllowedKeys(raw.failureCase, ALLOWED_FAILURE_CASE_KEYS, "failureCase");
   let exitCode = null;
   if (raw.failureCase.exitCode !== undefined && raw.failureCase.exitCode !== null && raw.failureCase.exitCode !== "") {
     if (typeof raw.failureCase.exitCode === "string" && !/^-?\d+$/.test(raw.failureCase.exitCode.trim())) {
@@ -244,6 +294,7 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
   if (!raw.evalContext || typeof raw.evalContext !== "object" || Array.isArray(raw.evalContext)) {
     throw new Error("evalContext（评测模型与上下文）不能为空");
   }
+  assertAllowedKeys(raw.evalContext, ALLOWED_EVAL_CONTEXT_KEYS, "evalContext");
   const commitSha = optionalText(raw.evalContext.commitSha, 40, "evalContext.commitSha");
   if (commitSha && !COMMIT_SHA_RE.test(commitSha)) {
     throw new Error("evalContext.commitSha 需为 7-40 位十六进制 SHA");
@@ -260,6 +311,7 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
 
   const supersedesRaw = raw.supersedes ?? [];
   if (!Array.isArray(supersedesRaw)) throw new Error("supersedes 必须为数组");
+  if (supersedesRaw.length > 20) throw new Error("supersedes 最多允许 20 个历史条目");
   const supersedes = [...new Set(supersedesRaw.map((item) => requiredText(item, 80, "supersedes item")))];
   for (const dep of supersedes) {
     if (!ENTRY_ID_RE.test(dep)) throw new Error(`supersedes 包含无效条目 ID：${dep}`);
@@ -275,6 +327,7 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new Error(`modelValidations[${idx}] 必须为对象`);
     }
+    assertAllowedKeys(item, ALLOWED_VALIDATION_KEYS, `modelValidations[${idx}]`);
     const vStatus = requiredText(item.status, 20, `modelValidations[${idx}].status`);
     if (!VALIDATION_STATUSES.includes(vStatus)) {
       throw new Error(`modelValidations[${idx}].status 仅支持：${VALIDATION_STATUSES.join(", ")}`);
@@ -295,8 +348,8 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
     if (!ENTRY_STATUSES.includes(status)) {
       throw new Error(`status 仅支持：${ENTRY_STATUSES.join(", ")}`);
     }
-    if (!requireTimestamps && hasFailingValidation && status === "active") {
-      throw new Error("条目包含未解决的 fail/degraded 跨模型复验记录，不能以 active 状态入库");
+    if (hasFailingValidation && status === "active") {
+      throw new Error("条目包含未解决的 fail/degraded 跨模型复验记录，不能以 active 状态入库或落盘");
     }
   } else {
     status = hasFailingValidation ? "needs_revalidation" : "active";
@@ -1167,7 +1220,14 @@ export function runCli(argv, io = {}) {
         if (!ledgerInRepo && !values["allow-existing"]) {
           throw new Error("使用 --staged 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
         }
-        changedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACDMR"]);
+        changedPaths = readGitNullDelimited(repoRoot, [
+          "diff",
+          "--cached",
+          "--no-renames",
+          "--name-only",
+          "-z",
+          "--diff-filter=ACDMR",
+        ]);
         if (ledgerInRepo) {
           const stagedLedgerText = readGitBlob(repoRoot, `:0:${ledgerRelPath}`);
           entries = stagedLedgerText ? parseLedgerJsonl(stagedLedgerText) : [];
@@ -1180,11 +1240,22 @@ export function runCli(argv, io = {}) {
           requiredEntryIds = diffAddedOrUpdatedEntryIds(headEntries, entries);
         }
       } else if (values.base) {
+        if (values.base.startsWith("-")) {
+          throw new Error(`无效的 --base Git 引用：${values.base}`);
+        }
         if (!ledgerInRepo && !values["allow-existing"]) {
           throw new Error("使用 --base 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
         }
         entries = loadLedgerFile(ledgerFile);
-        const diffPaths = readGitNullDelimited(repoRoot, ["diff", "--name-only", "-z", "--diff-filter=ACDMR", values.base]);
+        const diffPaths = readGitNullDelimited(repoRoot, [
+          "diff",
+          "--no-renames",
+          "--name-only",
+          "-z",
+          "--diff-filter=ACDMR",
+          values.base,
+          "--",
+        ]);
         const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
         changedPaths = [...diffPaths, ...untrackedPaths];
         if (!values["allow-existing"]) {
@@ -1193,11 +1264,14 @@ export function runCli(argv, io = {}) {
           requiredEntryIds = diffAddedOrUpdatedEntryIds(baseEntries, entries);
         }
       } else if (explicitPaths.length === 0) {
+        if (!ledgerInRepo && !values["allow-existing"]) {
+          throw new Error("默认按 HEAD 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
+        }
         entries = loadLedgerFile(ledgerFile);
         const hasHead = hasGitHead(repoRoot);
         const diffPaths = hasHead
-          ? readGitNullDelimited(repoRoot, ["diff", "--name-only", "-z", "--diff-filter=ACDMR", "HEAD"])
-          : readGitNullDelimited(repoRoot, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACDMR"]);
+          ? readGitNullDelimited(repoRoot, ["diff", "--no-renames", "--name-only", "-z", "--diff-filter=ACDMR", "HEAD", "--"])
+          : readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z", "--diff-filter=ACDMR"]);
         const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
         changedPaths = [...diffPaths, ...untrackedPaths];
         if (!values["allow-existing"]) {

@@ -114,7 +114,7 @@ const storedModelValidationSchema = z.strictObject({
   model: z.string().trim().min(1).max(120),
   status: z.enum(MODEL_VALIDATION_STATUSES),
   observedOutcome: z.string().trim().min(1).max(2000),
-  verifyCommand: z.string().trim().max(500).nullable().optional(),
+  verifyCommand: nullableShort(500),
   verifiedAt: isoTimestamp("modelValidations.verifiedAt"),
 });
 
@@ -709,8 +709,16 @@ export function parseLedgerJsonl(raw: string): EvolutionLedgerEntry[] {
     if (seenIds.has(parsed.data.id)) {
       throw new ApiError(422, "evolution_ledger_corrupt", `账本文件第 ${i + 1} 行存在重复条目 ID：${parsed.data.id}`);
     }
-    seenIds.add(parsed.data.id);
-    entries.push(normalizeEntryObject(parsed.data));
+    const entry = normalizeEntryObject(parsed.data);
+    if (entry.status === "active" && hasLatestValidationFailure(entry)) {
+      throw new ApiError(
+        422,
+        "evolution_ledger_corrupt",
+        `账本文件第 ${i + 1} 行条目 ${entry.id} 包含未解决的 fail/degraded 复验，不能标记为 active。`,
+      );
+    }
+    seenIds.add(entry.id);
+    entries.push(entry);
   }
   return entries;
 }
@@ -806,6 +814,14 @@ function sameCorePayload(
     JSON.stringify(existing.modelValidations) === JSON.stringify(next.modelValidations) &&
     sorted(existing.supersedes) === sorted(next.supersedes)
   );
+}
+
+function readLedgerSnapshot(filePath: string): { hash: string | null; entries: EvolutionLedgerEntry[] } {
+  if (!existsSync(filePath)) return { hash: null, entries: [] };
+  const raw = readFileSync(filePath);
+  const hash = createHash("sha256").update(raw).digest("hex");
+  const entries = parseLedgerJsonl(raw.toString("utf8"));
+  return { hash, entries };
 }
 
 function fileContentHash(filePath: string): string | null {
@@ -1217,8 +1233,7 @@ export class EvolutionLedgerStore {
     let totalInStore = 0;
 
     this.atomic(() => {
-      const initialHash = fileContentHash(this.ledgerFilePath);
-      const fileEntries = loadLedgerFile(this.ledgerFilePath);
+      const { hash: initialHash, entries: fileEntries } = readLedgerSnapshot(this.ledgerFilePath);
       const existingMap = new Map(this.allEntries().map((e) => [e.id, e]));
 
       if (direction === "export") {
@@ -1262,7 +1277,16 @@ export class EvolutionLedgerStore {
           }
         }
         const closure = buildSupersedesClosure(mergedMap);
-        for (const id of mergedMap.keys()) {
+        for (const [id, mergedEntry] of mergedMap.entries()) {
+          for (const depId of mergedEntry.supersedes) {
+            if (!mergedMap.has(depId)) {
+              throw new ApiError(
+                422,
+                "evolution_ledger_corrupt",
+                `同步后的账本条目 ${id} 引用了不存在的 supersedes 条目：${depId}`,
+              );
+            }
+          }
           if (closure.get(id)?.has(id)) {
             throw new ApiError(422, "evolution_ledger_corrupt", `同步后的账本存在 supersedes 环路引用：${id}`);
           }
