@@ -108,7 +108,9 @@ function normalizeModelKey(model) {
 }
 
 function isTestFilePath(normalizedPath) {
-  return /(?:^|\/)(?:__tests__\/.*|.*\.(?:test|spec)\.[a-z0-9]+)$/i.test(normalizedPath);
+  return /(?:^|\/)(?:__tests__\/.*\.(?:[cm]?[jt]sx?|py|sh|go|rs)|.*\.(?:test|spec)\.(?:[cm]?[jt]sx?|py|sh|go|rs))$/i.test(
+    normalizedPath,
+  );
 }
 
 export function isGovernedHarnessPath(rawPath, options = {}) {
@@ -118,27 +120,28 @@ export function isGovernedHarnessPath(rawPath, options = {}) {
   } catch {
     return false;
   }
-  if (normalized === DEFAULT_LEDGER_RELATIVE_PATH || normalized === "docs/harness/EVOLUTION_LEDGER.md") {
+  const lower = normalized.toLowerCase();
+  if (lower === DEFAULT_LEDGER_RELATIVE_PATH || lower === "docs/harness/evolution_ledger.md") {
     return false;
   }
   if (!options.includeTests && isTestFilePath(normalized)) return false;
   if (
-    normalized === "AGENTS.md" ||
-    normalized.endsWith("/AGENTS.md") ||
-    normalized === "CLAUDE.md" ||
-    normalized.endsWith("/CLAUDE.md") ||
-    normalized === "SKILL.md" ||
-    normalized.endsWith("/SKILL.md")
+    lower === "agents.md" ||
+    lower.endsWith("/agents.md") ||
+    lower === "claude.md" ||
+    lower.endsWith("/claude.md") ||
+    lower === "skill.md" ||
+    lower.endsWith("/skill.md")
   ) {
     return true;
   }
   return (
-    normalized.startsWith("scripts/") ||
-    normalized.startsWith("skills/") ||
-    normalized.startsWith(".cursor/skills/") ||
-    normalized.startsWith(".claude/skills/") ||
-    normalized.startsWith(".agents/skills/") ||
-    normalized.startsWith("hooks/")
+    lower.startsWith("scripts/") ||
+    lower.startsWith("skills/") ||
+    lower.startsWith(".cursor/skills/") ||
+    lower.startsWith(".claude/skills/") ||
+    lower.startsWith(".agents/skills/") ||
+    lower.startsWith("hooks/")
   );
 }
 
@@ -257,8 +260,13 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
     ),
   ];
 
-  const ruleKey = optionalText(raw.ruleKey, 120, "ruleKey");
-  if (ruleKey && !RULE_KEY_RE.test(ruleKey)) throw new Error(`无效的 ruleKey：${ruleKey}`);
+  let ruleKey = null;
+  if (raw.ruleKey !== undefined && raw.ruleKey !== null) {
+    if (typeof raw.ruleKey !== "string") throw new Error("ruleKey 必须为字符串");
+    const trimmedRule = raw.ruleKey.trim();
+    if (!trimmedRule || !RULE_KEY_RE.test(trimmedRule)) throw new Error(`无效的 ruleKey：${raw.ruleKey}`);
+    ruleKey = trimmedRule;
+  }
 
   const problemCluster = requiredText(raw.problemCluster, 120, "problemCluster");
   if (!CLUSTER_RE.test(problemCluster)) throw new Error(`无效的 problemCluster：${problemCluster}`);
@@ -273,15 +281,14 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
   }
   assertAllowedKeys(raw.failureCase, ALLOWED_FAILURE_CASE_KEYS, "failureCase");
   let exitCode = null;
-  if (raw.failureCase.exitCode !== undefined && raw.failureCase.exitCode !== null && raw.failureCase.exitCode !== "") {
-    if (typeof raw.failureCase.exitCode === "string" && !/^-?\d+$/.test(raw.failureCase.exitCode.trim())) {
+  if (raw.failureCase.exitCode !== undefined && raw.failureCase.exitCode !== null) {
+    if (typeof raw.failureCase.exitCode !== "number" || !Number.isInteger(raw.failureCase.exitCode)) {
       throw new Error("failureCase.exitCode 必须为整数");
     }
-    const parsedExit = Number(raw.failureCase.exitCode);
-    if (!Number.isInteger(parsedExit) || parsedExit < -255 || parsedExit > 65535) {
+    if (raw.failureCase.exitCode < -255 || raw.failureCase.exitCode > 65535) {
       throw new Error("failureCase.exitCode 必须为整数");
     }
-    exitCode = parsedExit;
+    exitCode = raw.failureCase.exitCode;
   }
   const failureCase = {
     title: requiredText(raw.failureCase.title, 200, "failureCase.title"),
@@ -295,18 +302,23 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
     throw new Error("evalContext（评测模型与上下文）不能为空");
   }
   assertAllowedKeys(raw.evalContext, ALLOWED_EVAL_CONTEXT_KEYS, "evalContext");
-  const commitSha = optionalText(raw.evalContext.commitSha, 40, "evalContext.commitSha");
-  if (commitSha && !COMMIT_SHA_RE.test(commitSha)) {
-    throw new Error("evalContext.commitSha 需为 7-40 位十六进制 SHA");
+  let commitSha = null;
+  if (raw.evalContext.commitSha !== undefined && raw.evalContext.commitSha !== null) {
+    if (typeof raw.evalContext.commitSha !== "string") throw new Error("evalContext.commitSha 必须为字符串");
+    const trimmedCommit = raw.evalContext.commitSha.trim();
+    if (!trimmedCommit || !COMMIT_SHA_RE.test(trimmedCommit)) {
+      throw new Error("evalContext.commitSha 需为 7-40 位十六进制 SHA");
+    }
+    commitSha = trimmedCommit;
   }
+  const parsedVerifiedAt = optionalIsoTimestamp(raw.evalContext.verifiedAt, "evalContext.verifiedAt");
   const evalContext = {
     model: requiredText(raw.evalContext.model, 120, "evalContext.model"),
     provider: optionalText(raw.evalContext.provider, 80, "evalContext.provider"),
     benchmarkOrSuite: optionalText(raw.evalContext.benchmarkOrSuite, 200, "evalContext.benchmarkOrSuite"),
     verifyCommand: optionalText(raw.evalContext.verifyCommand, 500, "evalContext.verifyCommand"),
     commitSha,
-    verifiedAt:
-      optionalIsoTimestamp(raw.evalContext.verifiedAt, "evalContext.verifiedAt") ?? (observedOutcome ? now : null),
+    verifiedAt: requireTimestamps ? parsedVerifiedAt : parsedVerifiedAt ?? (observedOutcome ? now : null),
   };
 
   const supersedesRaw = raw.supersedes ?? [];
@@ -361,7 +373,7 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
   const updatedAt = requireTimestamps
     ? requiredIsoTimestamp(raw.updatedAt, "updatedAt")
     : optionalIsoTimestamp(raw.updatedAt, "updatedAt") ?? now;
-  const author = optionalText(raw.author, 120, "author") ?? "agent";
+  const author = raw.author === undefined ? "agent" : requiredText(raw.author, 120, "author");
 
   return {
     id,
@@ -745,14 +757,18 @@ function hasGitHead(repoRoot) {
 
 function readGitBlob(repoRoot, spec) {
   try {
-    return execFileSync("git", ["show", spec], {
+    execFileSync("git", ["cat-file", "-e", spec], {
       cwd: repoRoot,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "ignore", "ignore"],
     });
   } catch {
     return "";
   }
+  return execFileSync("git", ["show", spec], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 }
 
 function substantiveFingerprint(entry) {
@@ -860,6 +876,14 @@ export function runCli(argv, io = {}) {
           values["json-input"] === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(cwd, values["json-input"]), "utf8");
         rawInput = JSON.parse(rawText);
       } else {
+        let parsedExitCode = null;
+        if (values["exit-code"] !== undefined) {
+          const trimmedExit = values["exit-code"].trim();
+          if (trimmedExit !== "") {
+            if (!/^-?\d+$/.test(trimmedExit)) throw new Error("failureCase.exitCode 必须为整数");
+            parsedExitCode = Number(trimmedExit);
+          }
+        }
         rawInput = {
           ...(values.id ? { id: values.id } : {}),
           targetKind: values["target-kind"],
@@ -874,7 +898,7 @@ export function runCli(argv, io = {}) {
             title: values["failure-title"],
             failureTrace: values["failure-trace"],
             reproCommand: values.repro ?? null,
-            exitCode: values["exit-code"] !== undefined && values["exit-code"].trim() !== "" ? values["exit-code"].trim() : null,
+            exitCode: parsedExitCode,
             sourceRef: values["source-ref"] ?? null,
           },
           evalContext: {
@@ -1220,14 +1244,7 @@ export function runCli(argv, io = {}) {
         if (!ledgerInRepo && !values["allow-existing"]) {
           throw new Error("使用 --staged 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
         }
-        changedPaths = readGitNullDelimited(repoRoot, [
-          "diff",
-          "--cached",
-          "--no-renames",
-          "--name-only",
-          "-z",
-          "--diff-filter=ACDMR",
-        ]);
+        changedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"]);
         if (ledgerInRepo) {
           const stagedLedgerText = readGitBlob(repoRoot, `:0:${ledgerRelPath}`);
           entries = stagedLedgerText ? parseLedgerJsonl(stagedLedgerText) : [];
@@ -1247,17 +1264,10 @@ export function runCli(argv, io = {}) {
           throw new Error("使用 --base 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
         }
         entries = loadLedgerFile(ledgerFile);
-        const diffPaths = readGitNullDelimited(repoRoot, [
-          "diff",
-          "--no-renames",
-          "--name-only",
-          "-z",
-          "--diff-filter=ACDMR",
-          values.base,
-          "--",
-        ]);
+        const worktreePaths = readGitNullDelimited(repoRoot, ["diff", "--no-renames", "--name-only", "-z", values.base, "--"]);
+        const stagedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z", values.base, "--"]);
         const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
-        changedPaths = [...diffPaths, ...untrackedPaths];
+        changedPaths = [...worktreePaths, ...stagedPaths, ...untrackedPaths];
         if (!values["allow-existing"]) {
           const baseLedgerText = ledgerInRepo ? readGitBlob(repoRoot, `${values.base}:${ledgerRelPath}`) : "";
           const baseEntries = baseLedgerText ? parseLedgerJsonl(baseLedgerText) : [];
@@ -1269,11 +1279,12 @@ export function runCli(argv, io = {}) {
         }
         entries = loadLedgerFile(ledgerFile);
         const hasHead = hasGitHead(repoRoot);
-        const diffPaths = hasHead
-          ? readGitNullDelimited(repoRoot, ["diff", "--no-renames", "--name-only", "-z", "--diff-filter=ACDMR", "HEAD", "--"])
-          : readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z", "--diff-filter=ACDMR"]);
+        const worktreePaths = hasHead
+          ? readGitNullDelimited(repoRoot, ["diff", "--no-renames", "--name-only", "-z", "HEAD", "--"])
+          : [];
+        const stagedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"]);
         const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
-        changedPaths = [...diffPaths, ...untrackedPaths];
+        changedPaths = [...worktreePaths, ...stagedPaths, ...untrackedPaths];
         if (!values["allow-existing"]) {
           const headLedgerText = hasHead && ledgerInRepo ? readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`) : "";
           const headEntries = headLedgerText ? parseLedgerJsonl(headLedgerText) : [];

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { Context, Hono } from "hono";
@@ -234,7 +234,9 @@ function normalizeModelKey(model: string): string {
 }
 
 function isTestFilePath(normalizedPath: string): boolean {
-  return /(?:^|\/)(?:__tests__\/.*|.*\.(?:test|spec)\.[a-z0-9]+)$/i.test(normalizedPath);
+  return /(?:^|\/)(?:__tests__\/.*\.(?:[cm]?[jt]sx?|py|sh|go|rs)|.*\.(?:test|spec)\.(?:[cm]?[jt]sx?|py|sh|go|rs))$/i.test(
+    normalizedPath,
+  );
 }
 
 /**
@@ -247,29 +249,30 @@ export function isGovernedHarnessPath(rawPath: string, options: { includeTests?:
   } catch {
     return false;
   }
-  if (normalized === DEFAULT_LEDGER_RELATIVE_PATH || normalized === "docs/harness/EVOLUTION_LEDGER.md") {
+  const lower = normalized.toLowerCase();
+  if (lower === DEFAULT_LEDGER_RELATIVE_PATH || lower === "docs/harness/evolution_ledger.md") {
     return false;
   }
   if (!options.includeTests && isTestFilePath(normalized)) {
     return false;
   }
   if (
-    normalized === "AGENTS.md" ||
-    normalized.endsWith("/AGENTS.md") ||
-    normalized === "CLAUDE.md" ||
-    normalized.endsWith("/CLAUDE.md") ||
-    normalized === "SKILL.md" ||
-    normalized.endsWith("/SKILL.md")
+    lower === "agents.md" ||
+    lower.endsWith("/agents.md") ||
+    lower === "claude.md" ||
+    lower.endsWith("/claude.md") ||
+    lower === "skill.md" ||
+    lower.endsWith("/skill.md")
   ) {
     return true;
   }
   return (
-    normalized.startsWith("scripts/") ||
-    normalized.startsWith("skills/") ||
-    normalized.startsWith(".cursor/skills/") ||
-    normalized.startsWith(".claude/skills/") ||
-    normalized.startsWith(".agents/skills/") ||
-    normalized.startsWith("hooks/")
+    lower.startsWith("scripts/") ||
+    lower.startsWith("skills/") ||
+    lower.startsWith(".cursor/skills/") ||
+    lower.startsWith(".claude/skills/") ||
+    lower.startsWith(".agents/skills/") ||
+    lower.startsWith("hooks/")
   );
 }
 
@@ -710,6 +713,9 @@ export function parseLedgerJsonl(raw: string): EvolutionLedgerEntry[] {
       throw new ApiError(422, "evolution_ledger_corrupt", `账本文件第 ${i + 1} 行存在重复条目 ID：${parsed.data.id}`);
     }
     const entry = normalizeEntryObject(parsed.data);
+    if (entry.supersedes.includes(entry.id)) {
+      throw new ApiError(422, "evolution_ledger_corrupt", `账本文件第 ${i + 1} 行条目 ${entry.id} 不能 supersedes 自身。`);
+    }
     if (entry.status === "active" && hasLatestValidationFailure(entry)) {
       throw new ApiError(
         422,
@@ -733,14 +739,48 @@ export function loadLedgerFile(filePath: string): EvolutionLedgerEntry[] {
   return parseLedgerJsonl(readFileSync(filePath, "utf8"));
 }
 
-export function saveLedgerFile(filePath: string, entries: readonly EvolutionLedgerEntry[]): void {
+function writeTempLedgerFile(filePath: string, entries: readonly EvolutionLedgerEntry[]): string {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
   try {
     writeFileSync(tmpPath, serializeLedgerJsonl(entries), "utf8");
+    return tmpPath;
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
+export function saveLedgerFile(filePath: string, entries: readonly EvolutionLedgerEntry[]): void {
+  const tmpPath = writeTempLedgerFile(filePath, entries);
+  try {
     renameSync(tmpPath, filePath);
   } finally {
     rmSync(tmpPath, { force: true });
+  }
+}
+
+function withLedgerFileLock<T>(filePath: string, fn: () => T): T {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const lockPath = `${filePath}.lock`;
+  let fd: number | undefined;
+  try {
+    fd = openSync(lockPath, "wx");
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === "EEXIST") {
+      throw new ApiError(409, "evolution_sync_conflict", "账本文件正在被其他同步进程占用，请稍后重试。");
+    }
+    throw error;
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (fd !== undefined) closeSync(fd);
+    } finally {
+      rmSync(lockPath, { force: true });
+    }
   }
 }
 
@@ -1232,78 +1272,124 @@ export class EvolutionLedgerStore {
     let exported = 0;
     let totalInStore = 0;
 
-    this.atomic(() => {
-      const { hash: initialHash, entries: fileEntries } = readLedgerSnapshot(this.ledgerFilePath);
-      const existingMap = new Map(this.allEntries().map((e) => [e.id, e]));
+    withLedgerFileLock(this.ledgerFilePath, () => {
+      let stagedTmpPath: string | null = null;
+      let initialHash: string | null = null;
+      try {
+        this.atomic(() => {
+          const snapshot = readLedgerSnapshot(this.ledgerFilePath);
+          initialHash = snapshot.hash;
+          const fileEntries = snapshot.entries;
+          const existingMap = new Map(this.allEntries().map((e) => [e.id, e]));
 
-      if (direction === "export") {
-        for (const item of fileEntries) {
-          const existing = existingMap.get(item.id);
-          if (!existing) {
-            throw new ApiError(
-              409,
-              "evolution_sync_conflict",
-              `账本文件存在数据库尚未收录的条目 ${item.id}，直接 export 会丢弃本地记录，请改用 direction='both' 合并。`,
-            );
-          }
-          const cmp = compareTimestamps(item.updatedAt, existing.updatedAt);
-          if (cmp > 0 || (cmp === 0 && !sameCorePayload(existing, item, { explicitVerifiedAt: true, includeCreatedAt: true }))) {
-            throw new ApiError(
-              409,
-              "evolution_sync_conflict",
-              `账本文件中的条目 ${item.id} 更新于数据库或存在同时间戳分歧，直接 export 会丢弃本地修改，请改用 direction='both' 处理。`,
-            );
-          }
-        }
-      }
-
-      if (direction === "import" || direction === "both") {
-        const mergedMap = new Map(existingMap);
-        for (const item of fileEntries) {
-          const existing = existingMap.get(item.id);
-          if (!existing) {
-            mergedMap.set(item.id, item);
-            continue;
-          }
-          const cmp = compareTimestamps(item.updatedAt, existing.updatedAt);
-          if (cmp > 0) {
-            mergedMap.set(item.id, item);
-          } else if (cmp === 0 && !sameCorePayload(existing, item, { explicitVerifiedAt: true, includeCreatedAt: true })) {
-            throw new ApiError(
-              409,
-              "evolution_sync_conflict",
-              `条目 ${item.id} 在数据库与 JSONL 文件中具有相同的 updatedAt（${item.updatedAt}）但内容不一致，已中止同步以防静默覆盖。`,
-            );
-          }
-        }
-        const closure = buildSupersedesClosure(mergedMap);
-        for (const [id, mergedEntry] of mergedMap.entries()) {
-          for (const depId of mergedEntry.supersedes) {
-            if (!mergedMap.has(depId)) {
-              throw new ApiError(
-                422,
-                "evolution_ledger_corrupt",
-                `同步后的账本条目 ${id} 引用了不存在的 supersedes 条目：${depId}`,
-              );
+          if (direction === "export") {
+            for (const item of fileEntries) {
+              const existing = existingMap.get(item.id);
+              if (!existing) {
+                throw new ApiError(
+                  409,
+                  "evolution_sync_conflict",
+                  `账本文件存在数据库尚未收录的条目 ${item.id}，直接 export 会丢弃本地记录，请改用 direction='both' 合并。`,
+                );
+              }
+              const cmp = compareTimestamps(item.updatedAt, existing.updatedAt);
+              if (
+                cmp > 0 ||
+                (cmp === 0 && !sameCorePayload(existing, item, { explicitVerifiedAt: true, includeCreatedAt: true }))
+              ) {
+                throw new ApiError(
+                  409,
+                  "evolution_sync_conflict",
+                  `账本文件中的条目 ${item.id} 更新于数据库或存在同时间戳分歧，直接 export 会丢弃本地修改，请改用 direction='both' 处理。`,
+                );
+              }
             }
           }
-          if (closure.get(id)?.has(id)) {
-            throw new ApiError(422, "evolution_ledger_corrupt", `同步后的账本存在 supersedes 环路引用：${id}`);
-          }
-        }
-        for (const item of fileEntries) {
-          const existing = existingMap.get(item.id);
-          if (existing) {
-            if (compareTimestamps(item.updatedAt, existing.updatedAt) > 0) {
+
+          if (direction === "import" || direction === "both") {
+            const mergedMap = new Map(existingMap);
+            for (const item of fileEntries) {
+              const existing = existingMap.get(item.id);
+              if (!existing) {
+                mergedMap.set(item.id, item);
+                continue;
+              }
+              const cmp = compareTimestamps(item.updatedAt, existing.updatedAt);
+              if (cmp > 0) {
+                mergedMap.set(item.id, item);
+              } else if (
+                cmp === 0 &&
+                !sameCorePayload(existing, item, { explicitVerifiedAt: true, includeCreatedAt: true })
+              ) {
+                throw new ApiError(
+                  409,
+                  "evolution_sync_conflict",
+                  `条目 ${item.id} 在数据库与 JSONL 文件中具有相同的 updatedAt（${item.updatedAt}）但内容不一致，已中止同步以防静默覆盖。`,
+                );
+              }
+            }
+            const closure = buildSupersedesClosure(mergedMap);
+            for (const [id, mergedEntry] of mergedMap.entries()) {
+              for (const depId of mergedEntry.supersedes) {
+                if (!mergedMap.has(depId)) {
+                  throw new ApiError(
+                    422,
+                    "evolution_ledger_corrupt",
+                    `同步后的账本条目 ${id} 引用了不存在的 supersedes 条目：${depId}`,
+                  );
+                }
+              }
+              if (closure.get(id)?.has(id)) {
+                throw new ApiError(422, "evolution_ledger_corrupt", `同步后的账本存在 supersedes 环路引用：${id}`);
+              }
+            }
+            for (const item of fileEntries) {
+              const existing = existingMap.get(item.id);
+              if (existing) {
+                if (compareTimestamps(item.updatedAt, existing.updatedAt) > 0) {
+                  this.db
+                    .prepare(
+                      `UPDATE opc_evolution_ledger SET
+                        target_kind=?, target_paths_json=?, rule_key=?, problem_cluster=?, problem_description=?,
+                        rationale=?, predicted_outcome=?, observed_outcome=?, failure_case_json=?, eval_context_json=?,
+                        status=?, supersedes_json=?, model_validations_json=?, author=?, created_at=?, updated_at=?
+                      WHERE id=?`,
+                    )
+                    .run(
+                      item.targetKind,
+                      JSON.stringify(item.targetPaths),
+                      item.ruleKey,
+                      item.problemCluster,
+                      item.problemDescription,
+                      item.rationale,
+                      item.predictedOutcome,
+                      item.observedOutcome,
+                      JSON.stringify(item.failureCase),
+                      JSON.stringify(item.evalContext),
+                      item.status,
+                      JSON.stringify(item.supersedes),
+                      JSON.stringify(item.modelValidations),
+                      item.author,
+                      item.createdAt,
+                      item.updatedAt,
+                      item.id,
+                    );
+                  updated += 1;
+                } else {
+                  skipped += 1;
+                }
+                continue;
+              }
               this.db
                 .prepare(
-                  `UPDATE opc_evolution_ledger SET
-                    target_kind=?, target_paths_json=?, rule_key=?, problem_cluster=?, problem_description=?,
-                    rationale=?, predicted_outcome=?, observed_outcome=?, failure_case_json=?, eval_context_json=?,
-                    status=?, supersedes_json=?, model_validations_json=?, author=?, created_at=?, updated_at=?
-                  WHERE id=?`,
+                  `INSERT INTO opc_evolution_ledger (
+                    id, target_kind, target_paths_json, rule_key, problem_cluster, problem_description,
+                    rationale, predicted_outcome, observed_outcome, failure_case_json, eval_context_json,
+                    status, supersedes_json, model_validations_json, author, created_at, updated_at
+                  ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
                 )
                 .run(
+                  item.id,
                   item.targetKind,
                   JSON.stringify(item.targetPaths),
                   item.ruleKey,
@@ -1320,60 +1406,44 @@ export class EvolutionLedgerStore {
                   item.author,
                   item.createdAt,
                   item.updatedAt,
-                  item.id,
                 );
-              updated += 1;
-            } else {
-              skipped += 1;
+              imported += 1;
             }
-            continue;
           }
-          this.db
-            .prepare(
-              `INSERT INTO opc_evolution_ledger (
-                id, target_kind, target_paths_json, rule_key, problem_cluster, problem_description,
-                rationale, predicted_outcome, observed_outcome, failure_case_json, eval_context_json,
-                status, supersedes_json, model_validations_json, author, created_at, updated_at
-              ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-            )
-            .run(
-              item.id,
-              item.targetKind,
-              JSON.stringify(item.targetPaths),
-              item.ruleKey,
-              item.problemCluster,
-              item.problemDescription,
-              item.rationale,
-              item.predictedOutcome,
-              item.observedOutcome,
-              JSON.stringify(item.failureCase),
-              JSON.stringify(item.evalContext),
-              item.status,
-              JSON.stringify(item.supersedes),
-              JSON.stringify(item.modelValidations),
-              item.author,
-              item.createdAt,
-              item.updatedAt,
-            );
-          imported += 1;
-        }
-      }
 
-      const all = this.allEntries();
-      totalInStore = all.length;
-      if (direction === "export" || direction === "both") {
-        if (fileContentHash(this.ledgerFilePath) !== initialHash) {
-          throw new ApiError(
-            409,
-            "evolution_sync_conflict",
-            "同步写入前检测到账本 JSONL 文件在外部被并发修改，已回滚本次同步以防覆盖。",
-          );
+          const all = this.allEntries();
+          totalInStore = all.length;
+          if (direction === "export" || direction === "both") {
+            if (fileContentHash(this.ledgerFilePath) !== initialHash) {
+              throw new ApiError(
+                409,
+                "evolution_sync_conflict",
+                "同步写入前检测到账本 JSONL 文件在外部被并发修改，已回滚本次同步以防覆盖。",
+              );
+            }
+            const ordered = [...all].sort(
+              (a, b) => compareTimestamps(a.createdAt, b.createdAt) || a.id.localeCompare(b.id),
+            );
+            // Stage temp file BEFORE commit so write errors roll back DB without publishing uncommitted state.
+            stagedTmpPath = writeTempLedgerFile(this.ledgerFilePath, ordered);
+            exported = ordered.length;
+          }
+        });
+
+        // Publish staged file atomically ONLY after DB transaction commits cleanly.
+        if (stagedTmpPath) {
+          if (fileContentHash(this.ledgerFilePath) !== initialHash) {
+            throw new ApiError(
+              409,
+              "evolution_sync_conflict",
+              "提交后检测到账本 JSONL 文件被外部修改，已中止覆盖写入。",
+            );
+          }
+          renameSync(stagedTmpPath, this.ledgerFilePath);
+          stagedTmpPath = null;
         }
-        const ordered = [...all].sort(
-          (a, b) => compareTimestamps(a.createdAt, b.createdAt) || a.id.localeCompare(b.id),
-        );
-        saveLedgerFile(this.ledgerFilePath, ordered);
-        exported = ordered.length;
+      } finally {
+        if (stagedTmpPath) rmSync(stagedTmpPath, { force: true });
       }
     });
 
