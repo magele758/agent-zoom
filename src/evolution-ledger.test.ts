@@ -548,6 +548,26 @@ test("strict ISO timestamps, backdated revalidations, non-live supersession, and
   assert.equal(isValidIsoTimestamp("2026"), false);
   assert.equal(isValidIsoTimestamp("2026-02-30T00:00:00Z"), false);
   assert.equal(isValidIsoTimestamp("2026-12-03 04:00:00"), false);
+  assert.equal(isValidIsoTimestamp("9999-12-31T23:59:59.999Z"), true);
+  assert.equal(isValidIsoTimestamp("9999-12-31T23:59:59.999-01:00"), false);
+  assert.equal(isValidIsoTimestamp("0000-01-01T00:00:00.000+01:00"), false);
+
+  // Upper-boundary timestamp overflow is rejected cleanly instead of emitting +010000-... and corrupting JSONL
+  const maxTsDb = openDatabase(":memory:");
+  t.after(() => maxTsDb.close());
+  const maxTsStore = new EvolutionLedgerStore(maxTsDb, { now: () => "2026-12-03T04:00:00.000Z" });
+  maxTsStore.record(
+    sampleInput({
+      id: "evl_max_ts",
+      createdAt: "9999-12-31T23:59:59.999Z",
+      updatedAt: "9999-12-31T23:59:59.999Z",
+    }),
+  );
+  assert.throws(
+    () => maxTsStore.updateOutcome("evl_max_ts", { observedOutcome: "bump past 9999" }),
+    fails(409, "evolution_timestamp_overflow"),
+  );
+  assert.equal(maxTsStore.get("evl_max_ts").entry.updatedAt, "9999-12-31T23:59:59.999Z");
 
   const db = openDatabase(":memory:");
   t.after(() => db.close());

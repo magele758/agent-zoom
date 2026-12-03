@@ -35,7 +35,7 @@ import {
   isValidIsoTimestamp,
   latestValidationByModel,
   loadLedgerFile as loadLedgerFileRaw,
-  nextMonotonicTimestamp,
+  nextMonotonicTimestamp as nextMonotonicTimestampRaw,
   normalizeHarnessPath as normalizeHarnessPathRaw,
   parseLedgerJsonl as parseLedgerJsonlRaw,
   pathsOverlap as pathsOverlapRaw,
@@ -142,6 +142,14 @@ export function loadLedgerFile(filePath: string): EvolutionLedgerEntry[] {
     return loadLedgerFileRaw(filePath);
   } catch (error) {
     throw new ApiError(422, "evolution_ledger_corrupt", error instanceof Error ? error.message : String(error));
+  }
+}
+
+function nextMonotonicTimestamp(prevUpdatedAt: string, candidateNow: string): string {
+  try {
+    return nextMonotonicTimestampRaw(prevUpdatedAt, candidateNow);
+  } catch (error) {
+    throw new ApiError(409, "evolution_timestamp_overflow", error instanceof Error ? error.message : String(error));
   }
 }
 

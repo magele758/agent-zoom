@@ -30,11 +30,25 @@ const CLUSTER_RE = /^[a-zA-Z0-9\u4e00-\u9fff][a-zA-Z0-9\u4e00-\u9fff._:/ -]{1,11
 const COMMIT_SHA_RE = /^[a-f0-9]{7,40}$/i;
 const ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
+const MIN_LEDGER_TIMESTAMP_MS = Date.parse("0000-01-01T00:00:00.000Z");
+const MAX_LEDGER_TIMESTAMP_MS = Date.parse("9999-12-31T23:59:59.999Z");
+
 export function nextMonotonicTimestamp(prevUpdatedAt, candidateNow) {
   const prevMs = Date.parse(prevUpdatedAt);
   const nowMs = Date.parse(candidateNow);
   if (Number.isFinite(prevMs) && (!Number.isFinite(nowMs) || nowMs <= prevMs)) {
-    return new Date(prevMs + 1).toISOString();
+    const bumpedMs = prevMs + 1;
+    if (bumpedMs > MAX_LEDGER_TIMESTAMP_MS) {
+      throw new Error(`时间戳已达到受支持上限（${prevUpdatedAt}），无法继续单调递增 updatedAt`);
+    }
+    const bumpedIso = new Date(bumpedMs).toISOString();
+    if (!isValidIsoTimestamp(bumpedIso)) {
+      throw new Error(`单调递增后的时间戳超出受支持 ISO-8601 格式：${bumpedIso}`);
+    }
+    return bumpedIso;
+  }
+  if (!isValidIsoTimestamp(candidateNow)) {
+    throw new Error(`无效的 ISO-8601 时间戳：${candidateNow}`);
   }
   return candidateNow;
 }
@@ -56,7 +70,8 @@ export function isValidIsoTimestamp(raw) {
     const tzMin = Number(m[10]);
     if (tzHour > 23 || tzMin > 59) return false;
   }
-  return Number.isFinite(Date.parse(raw));
+  const parsedMs = Date.parse(raw);
+  return Number.isFinite(parsedMs) && parsedMs >= MIN_LEDGER_TIMESTAMP_MS && parsedMs <= MAX_LEDGER_TIMESTAMP_MS;
 }
 
 export const USAGE = `opc-os Skill / Harness 演化原因账本（Google SIM 四元组 CLI）
