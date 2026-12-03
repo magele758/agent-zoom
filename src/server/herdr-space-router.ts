@@ -34,7 +34,7 @@ export async function listHerdrSpaces(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<HerdrSpaceSummary[]> {
   try {
-    const { stdout } = await exec(herdrApp, ["ls"], { timeout: 1500, maxBuffer: 1024 * 1024, env });
+    const { stdout } = await exec(herdrApp, ["ls"], { timeout: 3500, maxBuffer: 1024 * 1024, env });
     const parsed = JSON.parse(stdout) as {
       spaces?: Array<{ id?: unknown; name?: unknown; folder?: unknown }>;
     };
@@ -77,33 +77,29 @@ export async function resolveProjectHerdrSpace(input: {
   );
 
   const spaces = await listHerdrSpaces(input.herdrApp, input.env);
+  const isDisposable = (name: string) => /^(?:OPC OS|昆仑)\s*·\s*[a-f0-9]{6,}/i.test(name);
+  const isGenericSpaceName = (name: string) => !name.trim() || /^(?:space|workspace|tab|default|\d+)$/i.test(name.trim());
+  const matchesCandidateName = (name: string) => {
+    const lower = name.trim().toLowerCase();
+    return Boolean(lower && candidateNames.has(lower));
+  };
 
-  // 1. Exact folder match with an existing non-disposable project Space
-  if (targetDir) {
-    const byFolder = spaces.find(
-      (s) =>
-        s.folder &&
-        s.folder === targetDir &&
-        !/^(?:OPC OS|昆仑)\s*·\s*[a-f0-9]{6,}/i.test(s.name),
-    );
-    if (byFolder) {
-      return { spaceId: byFolder.id, spaceName: byFolder.name || dirLeaf || projectLeaf || byFolder.id, reused: true };
-    }
-  }
-
-  // 2. Name match with an existing project Space (e.g., Space "chrome-plugin-gemini" whose folder is ~)
+  // 1. Prefer an existing project Space whose name matches this project/repo
+  //    (Herdr Desktop Spaces can retain stale folders after project switches, so name wins over stale folder).
   if (candidateNames.size > 0) {
-    const byName = spaces.find(
-      (s) =>
-        s.name &&
-        candidateNames.has(s.name.trim().toLowerCase()),
-    );
+    const byNameAndFolder = targetDir
+      ? spaces.find((s) => s.name && !isDisposable(s.name) && matchesCandidateName(s.name) && s.folder === targetDir)
+      : undefined;
+    if (byNameAndFolder) {
+      return { spaceId: byNameAndFolder.id, spaceName: byNameAndFolder.name, reused: true };
+    }
+    const byName = spaces.find((s) => s.name && !isDisposable(s.name) && matchesCandidateName(s.name));
     if (byName) {
       return { spaceId: byName.id, spaceName: byName.name, reused: true };
     }
   }
 
-  // 3. Reuse an existing stable `OPC OS · <project>` Space if already open
+  // 2. Reuse an existing stable `OPC OS · <project>` Space if already open
   const cleanProjLabel = projectLeaf || dirLeaf || canonical.worktreeProjectHint;
   if (cleanProjLabel) {
     const expectedName = `OPC OS · ${cleanProjLabel}`;
@@ -111,9 +107,28 @@ export async function resolveProjectHerdrSpace(input: {
     if (byOpcProj) {
       return { spaceId: byOpcProj.id, spaceName: byOpcProj.name, reused: true };
     }
+  }
+
+  // 3. Exact folder match ONLY when the Space is unnamed/generic or matches our candidate name
+  //    (never hijack a differently named project Space such as `bazi-kanban` when dispatching `agent-chatroom`).
+  if (targetDir) {
+    const byFolder = spaces.find(
+      (s) =>
+        s.folder &&
+        s.folder === targetDir &&
+        !isDisposable(s.name) &&
+        (isGenericSpaceName(s.name) || matchesCandidateName(s.name)),
+    );
+    if (byFolder) {
+      return { spaceId: byFolder.id, spaceName: byFolder.name || dirLeaf || projectLeaf || byFolder.id, reused: true };
+    }
+  }
+
+  // 4. Create a deterministic project-scoped `OPC OS · <project>` Space
+  if (cleanProjLabel) {
     return {
       spaceId: slugSpaceId(cleanProjLabel),
-      spaceName: expectedName,
+      spaceName: `OPC OS · ${cleanProjLabel}`,
       reused: false,
     };
   }

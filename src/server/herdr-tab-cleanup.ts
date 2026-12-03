@@ -1,0 +1,105 @@
+/**
+ * Safe Herdr terminal & tab cleanup helper shared by feature dispatch
+ * (HerdrDirectDispatchService) and CLI intake (IntakeHerdrCliService).
+ *
+ * Guarantees we NEVER close unrelated user tabs: a tab is closed only when its
+ * ID explicitly matches the OPC-created tabId OR its terminals belong solely
+ * to the target OPC terminal.
+ */
+import type { DirectExecFn } from "./herdr-direct-dispatch.ts";
+
+const TERMINAL_RE = /^(?:[a-zA-Z0-9._-]+\/)?[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const TAB_ID_RE = /^[a-zA-Z0-9._-]{3,80}$/;
+
+export interface CloseHerdrTabParams {
+  execFn: DirectExecFn;
+  hcBin: string;
+  herdrAppBin: string;
+  env: NodeJS.ProcessEnv;
+  terminal?: string | null;
+  tabId?: string | null;
+}
+
+export interface CloseHerdrTabResult {
+  killedTerminal: boolean;
+  closedTab: boolean;
+  resolvedTabId: string | null;
+}
+
+interface HerdrLsTab {
+  id?: string;
+  terminals?: Array<{ terminal?: string }>;
+}
+
+interface HerdrLsSpace {
+  id?: string;
+  tabs?: HerdrLsTab[];
+}
+
+export async function closeHerdrTerminalAndTab(params: CloseHerdrTabParams): Promise<CloseHerdrTabResult> {
+  const { execFn, hcBin, herdrAppBin, env } = params;
+  const terminal = params.terminal?.trim() ?? "";
+  const explicitTabId = params.tabId?.trim() ?? "";
+
+  let resolvedTabId: string | null = explicitTabId && TAB_ID_RE.test(explicitTabId) ? explicitTabId : null;
+  let safeToCloseTab = Boolean(resolvedTabId);
+
+  // Inspect live Herdr layout before killing so we can:
+  // 1) discover tabId for older dispatches that only stored herdrTerminal
+  // 2) verify we never close a tab that holds unrelated user terminals
+  if ((terminal && TERMINAL_RE.test(terminal)) || resolvedTabId) {
+    try {
+      const { stdout } = await execFn(herdrAppBin, ["ls"], { timeout: 2500, env });
+      const parsed = JSON.parse(stdout) as { spaces?: HerdrLsSpace[] };
+      for (const space of parsed.spaces ?? []) {
+        for (const tab of space.tabs ?? []) {
+          const tid = typeof tab.id === "string" ? tab.id.trim() : "";
+          const terms = (tab.terminals ?? [])
+            .map((t) => (typeof t.terminal === "string" ? t.terminal.trim() : ""))
+            .filter(Boolean);
+
+          if (resolvedTabId && tid === resolvedTabId) {
+            safeToCloseTab = terms.length === 0 || !terminal || terms.every((t) => t === terminal);
+            break;
+          }
+          if (!resolvedTabId && terminal && terms.includes(terminal) && tid && TAB_ID_RE.test(tid)) {
+            if (terms.length <= 1) {
+              resolvedTabId = tid;
+              safeToCloseTab = true;
+            }
+            break;
+          }
+        }
+      }
+    } catch {
+      // Herdr desktop app may be closed/headless; keep explicitTabId best-effort
+    }
+  }
+
+  let killedTerminal = false;
+  if (terminal && TERMINAL_RE.test(terminal)) {
+    try {
+      await execFn(hcBin, ["kill", terminal], { timeout: 4000, env });
+      killedTerminal = true;
+    } catch {
+      // Terminal may already have exited; still try closing the tab shell
+    }
+  }
+
+  let closedTab = false;
+  if (resolvedTabId && safeToCloseTab) {
+    try {
+      await execFn(herdrAppBin, ["do", "tab.close", "--id", resolvedTabId, "--confirmed"], { timeout: 3000, env });
+      closedTab = true;
+    } catch {
+      try {
+        await execFn(herdrAppBin, ["do", "tab.close", "--id", resolvedTabId], { timeout: 3000, env });
+        closedTab = true;
+      } catch {
+        // Tab already closed or Herdr app unavailable
+      }
+    }
+  }
+
+  return { killedTerminal, closedTab, resolvedTabId };
+}

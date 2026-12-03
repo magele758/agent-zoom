@@ -136,6 +136,8 @@ async function start() {
   const workflow = workflowConfig(service);
   if (workflow) process.env.WORKFLOW_CONFIG = workflow;
   else delete process.env.WORKFLOW_CONFIG;
+  const discovery = process.env.OPC_DISCOVERY_CONFIG || service.OPC_DISCOVERY_CONFIG;
+  if (discovery) process.env.OPC_DISCOVERY_CONFIG = resolve(discovery);
   await import("tsx");
   await import("../src/server/index.ts");
 }

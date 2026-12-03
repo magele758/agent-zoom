@@ -1,5 +1,6 @@
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { createNodeWebSocket } from "@hono/node-ws";
@@ -14,6 +15,7 @@ import { CoordinatorService, type CoordinatorModel } from "./coordinator.ts";
 
 import { addWorkflowRoutes, type configureWorkflow } from "./workflow/http.ts";
 import { addOpportunityRoutes } from "./autonomy.ts";
+import { addSourceDiscoveryRoutes, SourceDiscovery } from "./source-discovery.ts";
 import { addHomeRoomRoutes } from "./home-room.ts";
 import { agentDelegationRoutes, type AgentDelegations } from "./delegated-agent.ts";
 import { addActivityIndex } from "./company-activity-index.ts";
@@ -21,6 +23,17 @@ import { addZoomRoutes } from "./zoom-http.ts";
 import { createPgPool, isPgDatabase, resolvePgUrl } from "./pg-db.ts";
 import { createKnowledgeCanvasProjector } from "./repo-architecture.ts";
 import { addRepoEvolutionRoutes, RepoEvolutionService, type PgPoolLike } from "./repo-evolution.ts";
+import { registerUnifiedDispatchRoutes, UnifiedDispatchService } from "./unified-dispatch.ts";
+import { DesignStageService, registerDesignStageRoutes } from "./design-stage.ts";
+import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./execution-pipeline.ts";
+import { GtmDiscoveryService, registerGtmDiscoveryRoutes } from "./gtm-discovery.ts";
+import { HerdrDirectDispatchService, registerHerdrDirectDispatchRoutes } from "./herdr-direct-dispatch.ts";
+import { TaskRepoMatcher, type TaskRepoProfile } from "./task-repo-matcher.ts";
+import { HflowBridgeService, registerHflowBridgeRoutes } from "./hflow-bridge.ts";
+import { IntakeAgentService, registerIntakeRoutes } from "./intake-agent.ts";
+import { IntakeHerdrCliService, registerIntakeHerdrCliRoutes } from "./intake-herdr-cli.ts";
+import { StageHomeClient } from "./stage-home-client.ts";
+import { extractTaskPipelineMetadata, mapTaskStatusToPipelineStage } from "../execution-pipeline-types.ts";
 
 const COOKIE = process.env.KUNLUN_SESSION_COOKIE || "ac_session";
 
@@ -33,6 +46,7 @@ export interface CreateAppOptions {
   pgPool?: PgPoolLike;
   pgUrl?: string;
   repoEvolution?: RepoEvolutionService;
+  callbackBaseUrl?: string;
 }
 
 export function createApp(store: Store, options: CreateAppOptions = {}) {
@@ -73,9 +87,13 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
   });
 
   addWorkflowRoutes(app, options.workflow, c => requireUser(getCookie(c, COOKIE)).name);
-  const opportunities = addOpportunityRoutes(app, store.db, options.workflow?.service,
-    options.workflow?.submitToken ?? process.env.WORKFLOW_SUBMIT_TOKEN, c => requireUser(getCookie(c, COOKIE)));
   const homeUser = (c: Context) => requireUser(getCookie(c, COOKIE));
+  const submitToken = options.workflow?.submitToken ?? process.env.WORKFLOW_SUBMIT_TOKEN;
+  const opportunities = addOpportunityRoutes(app, store.db, options.workflow?.service, submitToken, homeUser);
+  const discoveryConfig = process.env.OPC_DISCOVERY_CONFIG;
+  const sourceDiscovery = discoveryConfig && options.workflow
+    ? new SourceDiscovery(store.db, opportunities, discoveryConfig) : undefined;
+  addSourceDiscoveryRoutes(app, sourceDiscovery, submitToken, homeUser);
   const activityIndex = addActivityIndex(app, store.db, homeUser, options.activityIndexEnabled === true);
   const homeRooms = addHomeRoomRoutes(app, store, homeUser,
     c => c.req.header("authorization") ? requireAgent(c.req.header("authorization")) : homeUser(c));
@@ -135,7 +153,89 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     }
   }
 
+  const localRepoDirCache = new Map<string, string>();
+  let localRepoDirScannedAt = 0;
+  const findLocalDeveloperRepo = (name: string): string | null => {
+    const clean = name.trim().toLowerCase();
+    if (!clean) return null;
+    if (Date.now() - localRepoDirScannedAt > 60_000) {
+      localRepoDirCache.clear();
+      localRepoDirScannedAt = Date.now();
+      const devRoot = join(homedir(), "developer");
+      const skip = new Set(["node_modules", ".git", "dist", "build", "target", ".next", ".venv", "venv"]);
+      const walk = (dir: string, depth: number) => {
+        if (depth > 3 || !existsSync(dir)) return;
+        let entries: string[] = [];
+        try {
+          entries = readdirSync(dir);
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          if (entry.startsWith(".") || skip.has(entry)) continue;
+          const full = join(dir, entry);
+          let isDir = false;
+          try {
+            isDir = statSync(full).isDirectory();
+          } catch {
+            continue;
+          }
+          if (!isDir) continue;
+          const key = entry.toLowerCase();
+          if (existsSync(join(full, ".git"))) {
+            if (!localRepoDirCache.has(key)) localRepoDirCache.set(key, full);
+            continue;
+          }
+          if (!localRepoDirCache.has(key)) localRepoDirCache.set(key, full);
+          walk(full, depth + 1);
+        }
+      };
+      walk(devRoot, 0);
+    }
+    return localRepoDirCache.get(clean) ?? null;
+  };
+
+  const resolveRepoPathForDispatch = (project: string): string | null => {
+    const trimmed = project.trim();
+    if (!trimmed) return null;
+    const direct =
+      darkFactory.hooks.resolveRepoPath?.(trimmed) ??
+      options.workflow?.service.workspaceForProject(trimmed) ??
+      null;
+    if (direct) return direct;
+    const leaf = trimmed.split("/").filter(Boolean).at(-1)?.trim();
+    if (leaf && leaf !== trimmed) {
+      const byLeaf =
+        darkFactory.hooks.resolveRepoPath?.(leaf) ??
+        options.workflow?.service.workspaceForProject(leaf) ??
+        null;
+      if (byLeaf) return byLeaf;
+    }
+    return findLocalDeveloperRepo(leaf ?? trimmed);
+  };
+
+  const unifiedDispatch = new UnifiedDispatchService({
+    db: store.db,
+    kernel: company.kernel,
+    taskPlanning,
+    darkFactory,
+    resources: company.resources,
+    repoEvolution,
+    resolveRepoPath: resolveRepoPathForDispatch,
+  });
+
   if (repoEvolution) {
+    repoEvolution.attachTaskPlanning(taskPlanning);
+    repoEvolution.attachKernel(company.kernel);
+    repoEvolution.attachResolveRepoPath(resolveRepoPathForDispatch);
+    repoEvolution.attachTaskDispatcher(async (taskId, opts) => {
+      const receipt = await unifiedDispatch.dispatchExistingTask(taskId, {
+        autoCreatePr: opts?.autoCreatePr,
+        referenceRepos: opts?.referenceRepos,
+        triggeredBy: opts?.triggeredBy ?? "repo_evolution",
+      });
+      return { runId: receipt.runId, agentName: receipt.agentName };
+    });
     addRepoEvolutionRoutes(app, repoEvolution, homeUser);
   } else {
     const unavailable = (c: Context) => {
@@ -153,10 +253,354 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     app.all("/api/opc/repo-evolution/*", unavailable);
   }
 
+  registerUnifiedDispatchRoutes(app, unifiedDispatch, homeUser, submitToken);
+
+  // Execution Pipeline v2: Four-Stage Board + Dual-Engine Intake + Design Agent + GTM Discovery + hflow v2 Bridge
+  let executionPipelineRef: ExecutionPipelineService | null = null;
+  let designStageRef: DesignStageService | null = null;
+  let hflowBridgeRef: HflowBridgeService | null = null;
+  let gtmDiscoveryRef: GtmDiscoveryService | null = null;
+
+  const gtmDiscovery = new GtmDiscoveryService({
+    db: store.db,
+    taskPlanning,
+    isAutopilotEnabled: () => unifiedDispatch.getAutopilotConfig().enabled,
+    onAutoAdvanceTask: async (taskId, item) => {
+      await executionPipelineRef?.advanceFromTodo(taskId, {
+        targetStage: item.complexity === "complex" ? "design" : "working",
+        formation: item.recommendedFormation,
+        riskTier: item.riskTier,
+      });
+    },
+  });
+  gtmDiscoveryRef = gtmDiscovery;
+
+  const hflowBridge = new HflowBridgeService({
+    taskPlanning,
+    resolveRepoPath: resolveRepoPathForDispatch,
+    getRepoPolicy: (project) => {
+      const policy = executionPipelineRef?.getRepoPolicy(project);
+      return {
+        protectedRepo: policy?.protectedRepo ?? false,
+        autoPush: policy?.autoPush ?? false,
+        defaultHost: policy?.defaultHost ?? "auto",
+      };
+    },
+    onExecutionFinished: async ({ taskId, ok, execution }) => {
+      if (!ok || execution.closeout?.status === "pr_open") return;
+      try {
+        const task = taskPlanning.getTask(taskId);
+        if (task.sourceRef?.startsWith("gtm:")) {
+          gtmDiscoveryRef?.recordCompletionReceipt({
+            taskId,
+            sourceRef: task.sourceRef,
+            commitSha: execution.closeout?.commitSha ?? null,
+            prUrl: execution.closeout?.prUrl ?? task.prUrl ?? null,
+            summary: execution.closeout?.summary ?? "hflow v2 已完成验证与自动收尾",
+          });
+        }
+      } catch {
+        // ignore if task was deleted
+      }
+    },
+  });
+  hflowBridgeRef = hflowBridge;
+
+  const designStage = new DesignStageService({
+    taskPlanning,
+    plannotatorBridge,
+    resolveRepoPath: resolveRepoPathForDispatch,
+    onApprovedToWorking: async (taskId) => {
+      await executionPipelineRef?.advanceFromTodo(taskId, { targetStage: "working" });
+    },
+  });
+  designStageRef = designStage;
+
+  let stageHomeClientForDispatch: StageHomeClient | null = null;
+  try {
+    stageHomeClientForDispatch = new StageHomeClient();
+  } catch {
+    stageHomeClientForDispatch = null;
+  }
+
+  const taskRepoMatcher = new TaskRepoMatcher({
+    fallbackRepoPath: resolveRepoPathForDispatch("opc-os") ?? process.cwd(),
+    resolveProjectPath: resolveRepoPathForDispatch,
+    extraProfiles: () => {
+      try {
+        const profiles: TaskRepoProfile[] = [];
+        for (const asset of company.kernel.registry.listAssets()) {
+          const repoPath = asset.localRepoPath?.trim();
+          if (!repoPath) continue;
+          const aliases = [asset.slug, asset.name, asset.repoFullName]
+            .map((value) => value.trim())
+            .filter((value) => value.length > 0);
+          profiles.push({
+            name: asset.name.trim() || asset.slug.trim() || repoPath,
+            repoPath,
+            remoteSlug: asset.repoFullName.trim() || null,
+            aliases,
+          });
+        }
+        return profiles;
+      } catch {
+        return [];
+      }
+    },
+  });
+  const resolveTaskRepo = (
+    task: { project: string; title: string; description?: string | null; tags?: string[] | null; sourceRef?: string | null },
+    explicitCwd?: string | null,
+  ) => taskRepoMatcher.resolveForTask({
+    project: task.project,
+    title: task.title,
+    description: task.description,
+    tags: task.tags,
+    sourceRef: task.sourceRef,
+    explicitCwd,
+  });
+
+  const herdrDirectDispatch = new HerdrDirectDispatchService({
+    taskPlanning,
+    resolveRepoPath: resolveRepoPathForDispatch,
+    resolveTaskRepo,
+    getRepoPolicy: (project) => {
+      const policy = executionPipelineRef?.getRepoPolicy(project);
+      return {
+        protectedRepo: policy?.protectedRepo ?? false,
+        autoPush: policy?.autoPush ?? false,
+        defaultHost: policy?.defaultHost ?? "auto",
+      };
+    },
+    getDeliveryPolicy: (project, taskCloseout) => {
+      if (executionPipelineRef) {
+        return executionPipelineRef.resolveEffectiveDeliveryPolicy(project, taskCloseout);
+      }
+      return {
+        closeoutMode: "auto_merge",
+        qualityGate: "verify_and_audit",
+        protectedRepo: false,
+        autoPush: false,
+        defaultHost: "auto",
+        defaultVerifyCommand: null,
+        autoSyncFinish: true,
+        autoFallbackApply: true,
+        fallbackAuditOnError: true,
+        autoCleanupHerdrTab: true,
+        source: "global",
+      };
+    },
+    getDefaultExecutorId: () => executionPipelineRef?.getDeliverySettings().defaultExecutorId ?? null,
+    homeClient: stageHomeClientForDispatch,
+    callbackBaseUrl: options.callbackBaseUrl,
+    onTaskFinished: async (taskId, task) => {
+      if (task.sourceRef?.startsWith("gtm:")) {
+        const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+        gtmDiscovery.recordCompletionReceipt({
+          taskId,
+          sourceRef: task.sourceRef,
+          commitSha: pipe.directDispatch?.delivery?.commitSha ?? pipe.execution?.closeout?.commitSha ?? null,
+          prUrl: pipe.directDispatch?.delivery?.prUrl ?? task.prUrl ?? null,
+          summary: pipe.directDispatch?.delivery?.summary ?? "已通过 Herdr / Bot 完成验证并落盘合并",
+        });
+      }
+    },
+  });
+
+  const executionPipeline = new ExecutionPipelineService({
+    db: store.db,
+    taskPlanning,
+    isAutopilotEnabled: () => unifiedDispatch.getAutopilotConfig().enabled,
+    getAutopilotSummary: () => ({
+      config: unifiedDispatch.getAutopilotConfig(),
+      agentPool: unifiedDispatch.getAgentPool(),
+    }),
+    getFleetNodes: () => hflowBridge.probeFleetNodes(false),
+    getExecutors: () => herdrDirectDispatch.scanExecutors(false),
+    resolveRepoPath: resolveRepoPathForDispatch,
+    resolveTaskRepo,
+    getGtmStatus: () => gtmDiscovery.getStatus(),
+    startDesign: (taskId) => designStage.startDesign(taskId),
+    launchWorking: async (taskId, opts) => {
+      return await herdrDirectDispatch.dispatchTask(taskId, {
+        executorId: opts?.executorId,
+        herdrFlow: opts?.herdrFlow ?? {
+          mode: opts?.formation,
+          host: opts?.targetHost,
+          skipAudit: opts?.skipAudit,
+          maxFixRounds: opts?.maxFixRounds,
+        },
+      });
+    },
+    cleanupTaskTab: (taskId) => herdrDirectDispatch.closeTaskHerdrTab(taskId, { force: true }).catch(() => {}),
+    onTaskFinished: async (taskId, task) => {
+      if (task.sourceRef?.startsWith("gtm:")) {
+        gtmDiscovery.recordCompletionReceipt({
+          taskId,
+          sourceRef: task.sourceRef,
+          prUrl: task.prUrl ?? null,
+          summary: "PR 已合入并完成收尾清场",
+        });
+      }
+    },
+  });
+  executionPipelineRef = executionPipeline;
+
+  const intakeAgent = new IntakeAgentService({
+    db: store.db,
+    board: taskPlanning,
+    getDefaultExecutorId: () => executionPipeline.getDeliverySettings().defaultExecutorId ?? null,
+    loadContext: async () => {
+      const policyMap = new Map(executionPipeline.listRepoPolicies().map((p) => [p.repo, p]));
+      const names = new Set<string>(taskPlanning.listProjects());
+      try {
+        for (const asset of company.kernel.registry.listAssets()) {
+          if (asset.name) names.add(asset.name);
+        }
+      } catch {
+        // ignore
+      }
+      const projects = [...names].slice(0, 80).map((name) => ({
+        name,
+        repoPath: resolveRepoPathForDispatch(name),
+        protectedRepo: policyMap.get(name)?.protectedRepo ?? false,
+      }));
+      const activeTasks = taskPlanning
+        .listTasks({ includeSubtasks: false })
+        .filter((t) => !["done", "published", "archived"].includes(t.status))
+        .slice(0, 20)
+        .map((t) => ({
+          id: t.id,
+          project: t.project,
+          title: t.title,
+          stage: mapTaskStatusToPipelineStage(t.status, t.metadata),
+        }));
+      const gtm = gtmDiscovery.getStatus();
+      const pool = unifiedDispatch.getAgentPool();
+      const nodes = await hflowBridge.probeFleetNodes(false).catch(() => []);
+      return {
+        projects,
+        activeTasks,
+        pendingEvolutionCount: 0,
+        gtmSummaryNote: gtm.reachable
+          ? `GTM 雷达在线（上次同步 ${gtm.lastSyncedAt ?? "刚刚"}）`
+          : "GTM 雷达待连接",
+        availableAgents: pool.agents.filter((a) => a.eligible).map((a) => a.agentName),
+        fleetNodes: nodes.filter((n) => n.online).map((n) => n.hostAlias),
+      };
+    },
+    onConfirmTask: async ({ proposal, turnId, autoStart }) => {
+      const admitted = await executionPipeline.admitTask({
+        project: proposal.project,
+        title: proposal.title,
+        description: proposal.description,
+        verifyCommand: proposal.verifyCommand,
+        sourceRef: `intake:${turnId}`,
+        originSource: "intake_chat",
+        complexity: proposal.complexity,
+        riskTier: proposal.riskTier,
+        formation: proposal.formation,
+        targetHost: proposal.targetHost,
+        executorId: proposal.executorId,
+        herdrFlow: proposal.herdrFlow,
+        skipAudit: proposal.skipAudit,
+        autoAdvance: autoStart,
+      });
+      return { taskId: admitted.task.id, stage: admitted.stage };
+    },
+    onAdmitTodo: async ({ todo, jobId, index }) => {
+      const admitted = await executionPipeline.admitTask({
+        project: todo.project,
+        title: todo.title,
+        description: todo.description,
+        verifyCommand: todo.verifyCommand,
+        priority: todo.priority,
+        tags: todo.tags,
+        sourceRef: `intake:${jobId}:${index}`,
+        originSource: "intake_chat",
+        complexity: todo.complexity,
+        riskTier: todo.riskTier,
+        formation: todo.formation,
+        targetHost: todo.targetHost,
+        autoAdvance: false,
+      });
+      return {
+        taskId: admitted.task.id,
+        project: admitted.task.project,
+        title: admitted.task.title,
+        stage: admitted.stage,
+        priority: admitted.task.priority,
+        formation: todo.formation,
+      };
+    },
+  });
+
+  const intakeHerdrCli = new IntakeHerdrCliService({
+    db: store.db,
+    scanExecutors: (force) => herdrDirectDispatch.scanExecutors(force),
+    resolveRepoPath: resolveRepoPathForDispatch,
+    callbackBaseUrl: options.callbackBaseUrl,
+    loadProjectsContext: () => {
+      const names = new Set<string>(taskPlanning.listProjects());
+      try {
+        for (const asset of company.kernel.registry.listAssets()) {
+          if (asset.name) names.add(asset.name);
+        }
+      } catch {
+        // ignore
+      }
+      return [...names].slice(0, 80).map((name) => ({
+        name,
+        repoPath: resolveRepoPathForDispatch(name),
+      }));
+    },
+    admitTodo: async (input) => {
+      const admitted = await executionPipeline.admitTask({
+        project: input.project,
+        title: input.title,
+        description: input.description,
+        verifyCommand: input.verifyCommand,
+        priority: input.priority,
+        tags: input.tags,
+        sourceRef: input.sourceRef,
+        originSource: "intake_chat",
+        executorId: input.executorId ?? null,
+        herdrFlow: input.herdrFlow ?? null,
+        autoAdvance: false,
+      });
+      return {
+        taskId: admitted.task.id,
+        project: admitted.task.project,
+        title: admitted.task.title,
+        stage: admitted.stage,
+      };
+    },
+  });
+
+  registerExecutionPipelineRoutes(app, executionPipeline, homeUser);
+  registerHerdrDirectDispatchRoutes(app, herdrDirectDispatch, homeUser);
+  registerDesignStageRoutes(app, designStage, homeUser);
+  registerHflowBridgeRoutes(app, hflowBridge, homeUser);
+  registerGtmDiscoveryRoutes(app, gtmDiscovery, homeUser, submitToken);
+  registerIntakeRoutes(app, intakeAgent, homeUser);
+  registerIntakeHerdrCliRoutes(app, intakeHerdrCli, homeUser);
+
+  if (!process.env.NODE_TEST_CONTEXT && options.callbackBaseUrl) {
+    const warmTimer = setTimeout(() => {
+      try { taskRepoMatcher.getProfiles(false); } catch { /* ignore */ }
+      void herdrDirectDispatch.scanExecutors(false).catch(() => {});
+      void hflowBridge.probeFleetNodes(false).catch(() => {});
+    }, 100);
+    warmTimer.unref();
+  }
+
   let closed = false;
   const close = async () => {
     if (closed) return;
     closed = true;
+    hflowBridgeRef?.dispose();
+    unifiedDispatch.dispose();
+    repoEvolution?.dispose();
     if (ownedPgPool?.end) {
       await ownedPgPool.end().catch(() => {});
     }
@@ -666,6 +1110,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     injectWebSocket,
     nudge,
     opportunities,
+    sourceDiscovery,
     homeRooms,
     activityIndex,
     delegations,
@@ -679,6 +1124,14 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     botArbitrator,
     plannotatorBridge,
     repoEvolution,
+    unifiedDispatch,
+    executionPipeline,
+    herdrDirectDispatch,
+    designStage,
+    hflowBridge,
+    gtmDiscovery,
+    intakeAgent,
+    intakeHerdrCli,
     close,
   };
 }

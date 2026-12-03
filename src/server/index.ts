@@ -21,6 +21,7 @@ const {
   injectWebSocket,
   nudge,
   opportunities,
+  sourceDiscovery,
   homeRooms,
   activityIndex,
   delegations,
@@ -31,8 +32,16 @@ const {
   botArbitrator,
   plannotatorBridge,
   repoEvolution,
+  unifiedDispatch,
+  herdrDirectDispatch,
+  designStage,
+  gtmDiscovery,
   close: closeApp,
-} = createApp(store, { workflow, activityIndexEnabled });
+} = createApp(store, {
+  workflow,
+  activityIndexEnabled,
+  callbackBaseUrl: process.env.OPC_PUBLIC_URL?.trim() || `http://127.0.0.1:${port}`,
+});
 
 store.hooks = {
   onInbox: poke,
@@ -178,6 +187,7 @@ const runScheduledPlannotatorSync = () => {
     plannotatorSyncRunning = true;
     void (async () => {
       await plannotatorBridge.syncReplies();
+      await designStage.syncPlannotatorDesignReplies().catch(() => {});
       if (plannotatorBridge.getConfig().autoReconcileStale) {
         await plannotatorBridge.reconcileStaleItems({ dryRun: false });
       }
@@ -192,6 +202,56 @@ const runScheduledPlannotatorSync = () => {
   }
 };
 setInterval(runScheduledPlannotatorSync, 2 * 60 * 1000).unref();
+
+// Unified Evolution Autopilot & Multi-Repo Load-Balanced Scheduler (every 10 minutes when master switch enabled)
+let autopilotTickRunning = false;
+const runScheduledAutopilotTick = () => {
+  if (autopilotTickRunning) return;
+  try {
+    if (!unifiedDispatch.getAutopilotConfig().enabled) return;
+    autopilotTickRunning = true;
+    void unifiedDispatch
+      .runAutopilotTick({ triggeredBy: "scheduled" })
+      .catch((error) => console.error("自动演化节拍器", error))
+      .finally(() => {
+        autopilotTickRunning = false;
+      });
+  } catch (error) {
+    autopilotTickRunning = false;
+    console.error("自动演化节拍器", error);
+  }
+};
+setInterval(runScheduledAutopilotTick, 10 * 60 * 1000).unref();
+
+// Demand-Side Discovery (@opc/gtm-agent on Ubuntu1 100.108.223.41:52334, every 15 minutes; silent when offline)
+let gtmDiscoveryRunning = false;
+const runScheduledGtmDiscovery = () => {
+  if (gtmDiscoveryRunning) return;
+  gtmDiscoveryRunning = true;
+  void gtmDiscovery
+    .pullFromGtmAgent()
+    .catch((error) => console.error("GTM 需求雷达同步", error))
+    .finally(() => {
+      gtmDiscoveryRunning = false;
+    });
+};
+setInterval(runScheduledGtmDiscovery, 15 * 60 * 1000).unref();
+setTimeout(runScheduledGtmDiscovery, 5000).unref();
+
+// Closed-loop Herdr direct-dispatch reconciler (detects landed commits/PRs/plan_ready every 25s)
+let herdrReconcileRunning = false;
+const runScheduledHerdrReconcile = () => {
+  if (herdrReconcileRunning) return;
+  herdrReconcileRunning = true;
+  void herdrDirectDispatch
+    .reconcileActiveDispatches()
+    .catch((error) => console.error("Herdr 交付巡检回流", error))
+    .finally(() => {
+      herdrReconcileRunning = false;
+    });
+};
+setInterval(runScheduledHerdrReconcile, 25 * 1000).unref();
+setTimeout(runScheduledHerdrReconcile, 6000).unref();
 
 if (activityIndexEnabled) {
   const refresh = () => void activityIndex.sync().catch(() => console.error("仓库索引暂未刷新"));
@@ -209,4 +269,12 @@ if (workflow) {
   const dispatch = () => void workflow.service.tick().catch(error => console.error("工作流调度", error));
   setInterval(dispatch, 750).unref();
   dispatch();
+}
+
+if (sourceDiscovery) {
+  const discover = () => void sourceDiscovery.scan().then(result => {
+    if (result.opportunityId) console.log(`资料发现 ${result.status} ${result.opportunityId}${result.runId ? ` 工作流 ${result.runId}` : ""}`);
+  }).catch(error => console.error("资料发现暂缓", error instanceof Error ? error.message : String(error)));
+  setInterval(discover, 60 * 60_000).unref();
+  discover();
 }

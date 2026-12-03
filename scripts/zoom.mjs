@@ -91,12 +91,12 @@ function connect(file) {
   return { origin, connectionFile: absolute };
 }
 
-async function request(client, path, payload) {
+async function request(client, path, payload, timeoutMs = 15_000) {
   const response = await fetch(new URL(path, client.origin), {
     method: payload === undefined ? "GET" : "POST",
     headers: { authorization: `Bearer ${client.token}`, "content-type": "application/json" },
     body: payload === undefined ? undefined : JSON.stringify(payload),
-    redirect: "error", signal: AbortSignal.timeout(15_000),
+    redirect: "error", signal: AbortSignal.timeout(timeoutMs),
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.message || `HTTP ${response.status}`);
@@ -165,7 +165,7 @@ async function run() {
     let connected;
     return runSources(args, { request: (path, payload) => {
       connected ??= connection();
-      return request(connected, path, payload);
+      return request(connected, path, payload, path === "/api/opc/sources/discovery" ? 120_000 : undefined);
     } });
   }
   const client = connection();

@@ -37,12 +37,14 @@ import {
   type TaskComplexity,
   type TaskOriginSource,
   type TaskPipelineMetadata,
+  type TaskRepoResolution,
   type TaskRiskTier,
   type FleetNodeSummary,
 } from "../execution-pipeline-types.ts";
 import type { PlanningTask } from "../task-planning-types.ts";
 import type { ReferenceRepoContext } from "../unified-dispatch-types.ts";
 import { sanitizeHerdrFlowParams, type ExecutorScanResult } from "./herdr-direct-dispatch.ts";
+import { isUmbrellaProjectName } from "./task-repo-matcher.ts";
 import { ApiError } from "./logic.ts";
 import type { TaskPlanningStore } from "./task-planning.ts";
 
@@ -212,6 +214,7 @@ export interface RepoCloseoutPolicyRecord {
 export const DEFAULT_PIPELINE_DELIVERY_SETTINGS: PipelineDeliverySettings = {
   defaultCloseoutMode: "auto_merge",
   qualityGate: "verify_and_audit",
+  defaultExecutorId: null,
   autoSyncFinish: true,
   autoFallbackApply: true,
   fallbackAuditOnError: true,
@@ -227,6 +230,7 @@ export interface ExecutionPipelineDeps {
   getFleetNodes?: () => Promise<FleetNodeSummary[]>;
   getExecutors?: () => Promise<ExecutorScanResult>;
   resolveRepoPath?: (project: string) => string | null;
+  resolveTaskRepo?: (task: PlanningTask, explicitCwd?: string | null) => TaskRepoResolution | null;
   getGtmStatus?: () => unknown;
   startDesign?: (taskId: string) => Promise<unknown>;
   launchWorking?: (
@@ -744,6 +748,10 @@ export class ExecutionPipelineService {
     try {
       const parsed = asRecord(JSON.parse(row.value_json));
       if (!parsed) return { ...DEFAULT_PIPELINE_DELIVERY_SETTINGS };
+      const rawDefaultExecutor =
+        typeof parsed.defaultExecutorId === "string" ? parsed.defaultExecutorId.trim() : "";
+      const defaultExecutorId =
+        rawDefaultExecutor && rawDefaultExecutor !== "auto" ? rawDefaultExecutor.slice(0, 120) : null;
       return {
         defaultCloseoutMode: isEnumValue(parsed.defaultCloseoutMode, DELIVERY_CLOSEOUT_MODES)
           ? parsed.defaultCloseoutMode
@@ -751,6 +759,7 @@ export class ExecutionPipelineService {
         qualityGate: isEnumValue(parsed.qualityGate, DELIVERY_QUALITY_GATES)
           ? parsed.qualityGate
           : DEFAULT_PIPELINE_DELIVERY_SETTINGS.qualityGate,
+        defaultExecutorId,
         autoSyncFinish:
           typeof parsed.autoSyncFinish === "boolean"
             ? parsed.autoSyncFinish
@@ -790,6 +799,23 @@ export class ExecutionPipelineService {
       }
       qualityGate = patch.qualityGate;
     }
+    let defaultExecutorId = current.defaultExecutorId ?? null;
+    if (patch.defaultExecutorId !== undefined) {
+      if (patch.defaultExecutorId === null) {
+        defaultExecutorId = null;
+      } else if (typeof patch.defaultExecutorId !== "string") {
+        throw new ApiError(400, "invalid_default_executor", "defaultExecutorId 必须是字符串或 null");
+      } else {
+        const trimmed = patch.defaultExecutorId.trim();
+        if (!trimmed || trimmed === "auto") {
+          defaultExecutorId = null;
+        } else if (trimmed.length > 120) {
+          throw new ApiError(400, "invalid_default_executor", "defaultExecutorId 过长");
+        } else {
+          defaultExecutorId = trimmed;
+        }
+      }
+    }
     const autoSyncFinish =
       patch.autoSyncFinish === undefined
         ? current.autoSyncFinish
@@ -810,6 +836,7 @@ export class ExecutionPipelineService {
     const next: PipelineDeliverySettings = {
       defaultCloseoutMode,
       qualityGate,
+      defaultExecutorId,
       autoSyncFinish,
       autoFallbackApply,
       fallbackAuditOnError,
@@ -1401,6 +1428,37 @@ export class ExecutionPipelineService {
       project: projectFilter || undefined,
       includeSubtasks: filters?.includeSubtasks === true,
     });
+    const slimBoardCard = (task: PlanningTask, stage: PipelineStage, pipeline: TaskPipelineMetadata): PipelineBoardCard => {
+      // Avoid sending 3x duplicated 8KB terminal screen blobs per card across board/finish/archived.
+      // Full live terminal logs are fetched on demand via GET /api/opc/pipeline/tasks/:id/live-status.
+      let compactPipeline = pipeline;
+      if (
+        pipeline.directDispatch &&
+        (stage === "finish" || isArchivedTaskStatus(task.status)) &&
+        ((pipeline.directDispatch.lastScreen?.length ?? 0) > 400 || (pipeline.directDispatch.promptPreview?.length ?? 0) > 240)
+      ) {
+        compactPipeline = {
+          ...pipeline,
+          directDispatch: {
+            ...pipeline.directDispatch,
+            lastScreen: pipeline.directDispatch.lastScreen ? pipeline.directDispatch.lastScreen.slice(-400) : null,
+            promptPreview: pipeline.directDispatch.promptPreview ? pipeline.directDispatch.promptPreview.slice(0, 240) : undefined,
+          },
+        };
+      }
+      const rawMeta = asRecord(task.metadata);
+      let compactMeta: Record<string, unknown> | undefined = task.metadata;
+      if (rawMeta && ("directDispatch" in rawMeta || "execution" in rawMeta || "pipeline" in rawMeta)) {
+        const rest: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(rawMeta)) {
+          if (k === "directDispatch" || k === "execution" || k === "pipeline") continue;
+          rest[k] = v;
+        }
+        compactMeta = rest;
+      }
+      return { ...task, metadata: compactMeta, stage, pipeline: compactPipeline };
+    };
+
     const stages: Record<PipelineStage, PipelineBoardCard[]> = {
       todo: [],
       design: [],
@@ -1415,19 +1473,40 @@ export class ExecutionPipelineService {
         const haystack = `${task.title}\n${task.description}\n${task.project}`.toLowerCase();
         if (!haystack.includes(search)) continue;
       }
-      if (this.deps.resolveRepoPath) {
+      if (isArchivedTaskStatus(task.status)) {
+        pipeline.resolvedRepoPath = pipeline.herdrFlow?.cwd?.trim() || pipeline.directDispatch?.repoPath || null;
+        archived.push(slimBoardCard(task, "finish", pipeline));
+        continue;
+      }
+      if (this.deps.resolveTaskRepo) {
+        let res: TaskRepoResolution | null = null;
+        try {
+          res = this.deps.resolveTaskRepo(task, pipeline.herdrFlow?.cwd ?? null);
+        } catch {
+          res = null;
+        }
+        const flowCwd = pipeline.herdrFlow?.cwd?.trim() ?? null;
+        let resolved = res?.repoPath ?? flowCwd;
+        if (resolved == null && this.deps.resolveRepoPath) {
+          try {
+            resolved = this.deps.resolveRepoPath(task.project) ?? null;
+          } catch {
+            resolved = null;
+          }
+        }
+        pipeline.resolvedRepoPath = resolved ?? null;
+        pipeline.repoMatchSource = res?.source ?? null;
+        pipeline.repoMatchReason = res?.reason ?? null;
+        pipeline.repoCandidates = res?.candidates ?? [];
+      } else if (this.deps.resolveRepoPath) {
         try {
           pipeline.resolvedRepoPath = pipeline.herdrFlow?.cwd?.trim() || this.deps.resolveRepoPath(task.project) || null;
         } catch {
           pipeline.resolvedRepoPath = pipeline.herdrFlow?.cwd?.trim() || null;
         }
       }
-      if (isArchivedTaskStatus(task.status)) {
-        archived.push({ ...task, stage: "finish", pipeline });
-        continue;
-      }
       const stage = mapTaskStatusToPipelineStage(task.status, task.metadata);
-      stages[stage].push({ ...task, stage, pipeline });
+      stages[stage].push(slimBoardCard(task, stage, pipeline));
     }
     for (const stage of PIPELINE_STAGES) {
       stages[stage].sort(compareBoardCards);
@@ -1446,29 +1525,44 @@ export class ExecutionPipelineService {
       total: stages.todo.length + stages.design.length + stages.working.length + finishAll.length + archived.length,
     };
 
-    let fleetNodes: FleetNodeSummary[] = [];
-    if (this.deps.getFleetNodes) {
-      try {
-        const nodes = await this.deps.getFleetNodes();
-        fleetNodes = Array.isArray(nodes) ? nodes : [];
-      } catch {
-        fleetNodes = [];
-      }
-    }
-
-    let executors: PipelineExecutorOption[] = [];
-    let defaultExecutorId: string | null = null;
-    let herdrMachines: string[] = [];
-    if (this.deps.getExecutors) {
-      try {
-        const scan = await this.deps.getExecutors();
-        executors = Array.isArray(scan.executors) ? scan.executors : [];
-        defaultExecutorId = scan.defaultExecutorId ?? null;
-        herdrMachines = Array.isArray(scan.herdrMachines) ? scan.herdrMachines : [];
-      } catch {
-        executors = [];
-      }
-    }
+    const [fleetResult, execResult] = await Promise.all([
+      (async (): Promise<FleetNodeSummary[]> => {
+        if (!this.deps.getFleetNodes) return [];
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const probe = Promise.resolve(this.deps.getFleetNodes());
+          probe.catch(() => {});
+          const nodes = await Promise.race<FleetNodeSummary[] | null>([
+            probe,
+            new Promise<null>((resolve) => {
+              timeoutHandle = setTimeout(() => resolve(null), 400);
+              if (typeof timeoutHandle === "object" && "unref" in timeoutHandle) timeoutHandle.unref();
+            }),
+          ]);
+          return Array.isArray(nodes) ? nodes : [];
+        } catch {
+          return [];
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        }
+      })(),
+      (async (): Promise<{ executors: PipelineExecutorOption[]; defaultExecutorId: string | null; herdrMachines: string[] }> => {
+        if (!this.deps.getExecutors) return { executors: [], defaultExecutorId: null, herdrMachines: [] };
+        try {
+          const scan = await this.deps.getExecutors();
+          return {
+            executors: Array.isArray(scan.executors) ? scan.executors : [],
+            defaultExecutorId: scan.defaultExecutorId ?? null,
+            herdrMachines: Array.isArray(scan.herdrMachines) ? scan.herdrMachines : [],
+          };
+        } catch {
+          return { executors: [], defaultExecutorId: null, herdrMachines: [] };
+        }
+      })(),
+    ]);
+    const fleetNodes = fleetResult;
+    const { executors, herdrMachines } = execResult;
+    let defaultExecutorId = execResult.defaultExecutorId;
 
     let gtmStatus: unknown = null;
     try {
@@ -1490,6 +1584,12 @@ export class ExecutionPipelineService {
       autopilotSummary = null;
     }
 
+    const deliverySettings = this.getDeliverySettings();
+    const configuredDefaultExecutorId = deliverySettings.defaultExecutorId ?? null;
+    if (configuredDefaultExecutorId && executors.some((e) => e.id === configuredDefaultExecutorId && e.available)) {
+      defaultExecutorId = configuredDefaultExecutorId;
+    }
+
     return {
       stages: {
         todo: stages.todo,
@@ -1502,7 +1602,7 @@ export class ExecutionPipelineService {
       finishLimit: hasBoardFilter ? null : FINISH_CAP,
       finishCapped,
       projects: this.deps.taskPlanning.listProjects(),
-      deliverySettings: this.getDeliverySettings(),
+      deliverySettings,
       repoPolicies: this.listRepoPolicies(),
       fleetNodes,
       executors,
@@ -1663,6 +1763,82 @@ export class ExecutionPipelineService {
     return { ok: true, targetStage, updatedIds, failedIds };
   }
 
+  rebindTodoRepos(opts?: { dryRun?: boolean; includeDesign?: boolean }): {
+    ok: true;
+    dryRun: boolean;
+    scanned: number;
+    updatedCount: number;
+    items: Array<{
+      taskId: string;
+      title: string;
+      fromProject: string;
+      toProject: string;
+      repoPath: string;
+      reason: string;
+    }>;
+  } {
+    const dryRun = Boolean(opts?.dryRun);
+    if (!this.deps.resolveTaskRepo) {
+      return { ok: true, dryRun, scanned: 0, updatedCount: 0, items: [] };
+    }
+    const allowedStatuses = new Set(opts?.includeDesign ? ["todo", "designing"] : ["todo"]);
+    const tasks = this.deps.taskPlanning
+      .listTasks({ includeSubtasks: false })
+      .filter((t) => allowedStatuses.has(t.status));
+    const items: Array<{
+      taskId: string;
+      title: string;
+      fromProject: string;
+      toProject: string;
+      repoPath: string;
+      reason: string;
+    }> = [];
+    let scanned = 0;
+
+    for (const task of tasks) {
+      if (!isUmbrellaProjectName(task.project)) continue;
+      scanned += 1;
+      const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+      const existingCwd = pipe.herdrFlow?.cwd?.trim() || "";
+      const existingLeaf = existingCwd ? existingCwd.split("/").filter(Boolean).at(-1) ?? "" : "";
+      if (existingCwd && !isUmbrellaProjectName(existingLeaf)) {
+        // Respect explicit user-specified non-fallback cwd
+        continue;
+      }
+      const res = this.deps.resolveTaskRepo(task, null);
+      if (!res || res.source !== "content_match" || !res.repoPath || !res.repoName) continue;
+      if (isUmbrellaProjectName(res.repoName)) continue;
+
+      items.push({
+        taskId: task.id,
+        title: task.title,
+        fromProject: task.project,
+        toProject: res.repoName,
+        repoPath: res.repoPath,
+        reason: res.reason,
+      });
+
+      if (!dryRun) {
+        const meta = asRecord(task.metadata) ?? {};
+        const nextPipe: Record<string, unknown> = { ...(asRecord(meta.pipeline) ?? {}) };
+        if (existingCwd && isUmbrellaProjectName(existingLeaf)) {
+          const nextFlow = { ...(asRecord(nextPipe.herdrFlow) ?? {}) };
+          delete nextFlow.cwd;
+          nextPipe.herdrFlow = nextFlow;
+        }
+        nextPipe.repoMatchSource = res.source;
+        nextPipe.repoMatchReason = res.reason;
+        nextPipe.autoReboundFrom = task.project;
+        this.deps.taskPlanning.updateTask(task.id, {
+          project: res.repoName,
+          metadata: { ...meta, pipeline: nextPipe },
+        });
+      }
+    }
+
+    return { ok: true, dryRun, scanned, updatedCount: items.length, items };
+  }
+
   private requireBatchIds(rawIds: unknown): string[] {
     if (!Array.isArray(rawIds)) {
       throw new ApiError(400, "invalid_task_ids", "taskIds 必须是非空字符串数组");
@@ -1794,6 +1970,15 @@ export function registerExecutionPipelineRoutes(
     return c.json(result);
   });
 
+  app.post(`${base}/tasks/rebind-repos`, async (c) => {
+    const body = requireJsonObject(await readJsonBody(c, true));
+    const result = service.rebindTodoRepos({
+      dryRun: body.dryRun === true,
+      includeDesign: body.includeDesign === true,
+    });
+    return c.json(result);
+  });
+
   app.delete(`${base}/tasks/:id`, async (c) => {
     const result = await service.deleteTask(c.req.param("id"));
     return c.json(result);
@@ -1839,6 +2024,7 @@ export function registerExecutionPipelineRoutes(
     const patch: Partial<Omit<PipelineDeliverySettings, "updatedAt">> = {};
     if ("defaultCloseoutMode" in body) patch.defaultCloseoutMode = body.defaultCloseoutMode as DeliveryCloseoutMode;
     if ("qualityGate" in body) patch.qualityGate = body.qualityGate as DeliveryQualityGate;
+    if ("defaultExecutorId" in body) patch.defaultExecutorId = body.defaultExecutorId as string | null;
     if ("autoSyncFinish" in body) patch.autoSyncFinish = body.autoSyncFinish as boolean;
     if ("autoFallbackApply" in body) patch.autoFallbackApply = body.autoFallbackApply as boolean;
     if ("fallbackAuditOnError" in body) patch.fallbackAuditOnError = body.fallbackAuditOnError as boolean;

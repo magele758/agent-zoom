@@ -350,6 +350,7 @@ export type RepoQualityGateOverride = (typeof REPO_QUALITY_GATE_OVERRIDES)[numbe
 export interface PipelineDeliverySettings {
   defaultCloseoutMode: DeliveryCloseoutMode;
   qualityGate: DeliveryQualityGate;
+  defaultExecutorId?: string | null;
   autoSyncFinish: boolean;
   autoFallbackApply: boolean;
   fallbackAuditOnError: boolean;
@@ -428,6 +429,8 @@ export interface PipelineExecutorOption {
   binPath?: string | null;
   botId?: string | null;
   description?: string;
+  trustStrategy?: string;
+  launchMode?: "interactive_trusted" | "print_session";
   available: boolean;
 }
 
@@ -458,12 +461,15 @@ export interface DirectHerdrDispatchRecord {
   herdrTabId?: string | null;
   herdrTabCleaned?: boolean;
   herdrTabCleanedAt?: string | null;
+  cliSessionId?: string | null;
+  launchAdapterMode?: "interactive_trusted" | "print_session";
   botId?: string | null;
   botTaskId?: string | null;
   promptPreview?: string;
   herdrFlowParams?: HerdrFlowDispatchParams;
   baseSha?: string | null;
   baseBranch?: string | null;
+  baseDirtyFiles?: string[];
   callbackTokenHash?: string | null;
   callbackUrl?: string | null;
   callbackEvents?: DirectCallbackEventRecord[];
@@ -473,6 +479,26 @@ export interface DirectHerdrDispatchRecord {
   lastScreen?: string | null;
   dispatchedAt: string;
   updatedAt: string;
+}
+
+export type RepoMatchSource = "explicit" | "project_exact" | "content_match" | "fallback";
+
+export interface ResolvedRepoCandidate {
+  name: string;
+  repoPath: string;
+  remoteSlug?: string | null;
+  score: number;
+  matchedTerms: string[];
+  reason: string;
+}
+
+export interface TaskRepoResolution {
+  repoPath: string | null;
+  repoName: string | null;
+  source: RepoMatchSource;
+  reason: string;
+  matchedTerms: string[];
+  candidates: ResolvedRepoCandidate[];
 }
 
 export interface TaskPipelineMetadata {
@@ -489,6 +515,9 @@ export interface TaskPipelineMetadata {
   herdrFlow?: HerdrFlowDispatchParams | null;
   directDispatch?: DirectHerdrDispatchRecord | null;
   resolvedRepoPath?: string | null;
+  repoMatchSource?: RepoMatchSource | null;
+  repoMatchReason?: string | null;
+  repoCandidates?: ResolvedRepoCandidate[];
   archivedAt?: string | null;
   archivedFromStatus?: "done" | "published" | null;
   design?: DesignArtifactState | null;
