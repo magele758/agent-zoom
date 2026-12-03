@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import {
+  DEFAULT_MACHINE_CONCURRENCY_LIMIT,
   DELIVERY_CLOSEOUT_LABELS,
   DELIVERY_CLOSEOUT_MODES,
   DELIVERY_QUALITY_GATES,
@@ -9,6 +10,8 @@ import {
   FORMATION_MODE_LABELS,
   HERDR_ISOLATION_LABELS,
   HERDR_ISOLATION_MODES,
+  MAX_MACHINE_CONCURRENCY_LIMIT,
+  MIN_MACHINE_CONCURRENCY_LIMIT,
   PIPELINE_STAGES,
   PIPELINE_STAGE_LABELS,
   REPO_CLOSEOUT_OVERRIDES,
@@ -18,14 +21,19 @@ import {
   WORKING_SUBPHASE_LABELS,
   extractTaskPipelineMetadata,
   isArchivedTaskStatus,
+  type AvailableRepoOption,
   type DeliveryCloseoutMode,
   type DeliveryQualityGate,
+  type DirectHerdrDispatchRecord,
   type FinishListView,
   type FleetNodeSummary,
   type FormationMode,
   type GtmDiscoverySyncResult,
   type HerdrFlowDispatchParams,
   type HerdrIsolationMode,
+  type MachineConcurrencySlotInfo,
+  type PipelineConcurrencyPatch,
+  type PipelineConcurrencySnapshot,
   type PipelineDeliverySettings,
   type PipelineExecutorOption,
   type PipelineStage,
@@ -33,6 +41,12 @@ import {
   type RepoQualityGateOverride,
   type TaskOriginSource,
 } from "../../src/execution-pipeline-types";
+import type {
+  MobileNotifyConfigPatch,
+  MobileNotifyEventKind,
+  MobileNotifySendResult,
+  MobileNotifyStatusResponse,
+} from "../../src/mobile-notify-types";
 import type { PlanningTask } from "../../src/task-planning-types";
 import type { AutopilotStatusResponse } from "../../src/unified-dispatch-types";
 import { request } from "./api";
@@ -54,12 +68,14 @@ interface FourStageBoardResponse {
   finishLimit: number | null;
   finishCapped: boolean;
   projects: string[];
+  availableRepos?: AvailableRepoOption[];
   deliverySettings?: PipelineDeliverySettings;
   repoPolicies: RepoDeliveryPolicyItem[];
   fleetNodes: FleetNodeSummary[];
   executors?: PipelineExecutorOption[];
   defaultExecutorId?: string | null;
   herdrMachines?: string[];
+  concurrency?: PipelineConcurrencySnapshot;
   gtmStatus: GtmStatusSnapshot | null;
   autopilot: {
     enabled: boolean;
@@ -261,6 +277,76 @@ function formatUpdatedDate(iso: string): { short: string; full: string } {
   return { short: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, full };
 }
 
+const NOTIFY_EVENT_LABELS: Record<MobileNotifyEventKind, string> = {
+  task_completed: "任务完成",
+  task_merged: "已合并",
+  task_pr_open: "创建 PR",
+  task_failed: "执行失败",
+  task_awaiting_closeout: "待确认收尾",
+  decision_escalated: "需审批升级",
+  test: "测试",
+};
+
+function queueBadgeLabel(direct: Pick<DirectHerdrDispatchRecord, "queuePosition" | "queueHost">): string {
+  const pos = typeof direct.queuePosition === "number" ? ` #${direct.queuePosition}` : "";
+  const host = direct.queueHost?.trim() || "待分配";
+  return `排队中${pos} · ${host}`;
+}
+
+function parseConcurrencyLimit(raw: string): { ok: true; value: number | null } | { ok: false } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const value = Number(trimmed);
+  if (!Number.isInteger(value) || value < MIN_MACHINE_CONCURRENCY_LIMIT || value > MAX_MACHINE_CONCURRENCY_LIMIT) {
+    return { ok: false };
+  }
+  return { ok: true, value };
+}
+
+function machinePresence(alias: string, fleetNodes: FleetNodeSummary[]): "local" | "online" | "offline" | "unknown" {
+  if (alias === "local") {
+    const node = fleetNodes.find((item) => item.isLocal || item.hostAlias === "local");
+    if (!node || node.online) return "local";
+    return "offline";
+  }
+  const node = fleetNodes.find((item) => item.hostAlias === alias);
+  if (!node) return "unknown";
+  return node.online ? "online" : "offline";
+}
+
+function presenceLabel(presence: ReturnType<typeof machinePresence>): { text: string; cls: string } {
+  switch (presence) {
+    case "local": return { text: "本机在线", cls: "is-ok" };
+    case "online": return { text: "在线", cls: "is-ok" };
+    case "offline": return { text: "离线", cls: "is-bad" };
+    default: return { text: "未探测", cls: "" };
+  }
+}
+
+function collectConcurrencyMachines(input: {
+  fleetNodes: FleetNodeSummary[];
+  herdrMachines: string[];
+  perMachineLimits: Record<string, number>;
+  slots: MachineConcurrencySlotInfo[];
+  added: string[];
+}): string[] {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const push = (name: string | null | undefined) => {
+    const alias = (name ?? "").trim();
+    if (!alias || alias === "auto" || seen.has(alias)) return;
+    seen.add(alias);
+    ordered.push(alias);
+  };
+  push("local");
+  for (const node of input.fleetNodes) push(node.hostAlias);
+  for (const machine of input.herdrMachines) push(machine);
+  for (const machine of Object.keys(input.perMachineLimits)) push(machine);
+  for (const slot of input.slots) push(slot.machine);
+  for (const machine of input.added) push(machine);
+  return ordered;
+}
+
 function shortFormation(mode: FormationMode | null | undefined): string {
   switch (mode) {
     case "solo": return "单兵";
@@ -299,6 +385,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
   // Popovers & overlays
   const [fleetOpen, setFleetOpen] = useState(false);
   const [policyOpen, setPolicyOpen] = useState(false);
+  const [notifyOpen, setNotifyOpen] = useState(false);
   const [quickFormOpen, setQuickFormOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
@@ -317,6 +404,33 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
   const [reconcilingDirect, setReconcilingDirect] = useState(false);
   const [policySearch, setPolicySearch] = useState("");
   const [verifyDrafts, setVerifyDrafts] = useState<Record<string, string>>({});
+  const [stoppingId, setStoppingId] = useState<string | null>(null);
+  const [concurrencySnap, setConcurrencySnap] = useState<PipelineConcurrencySnapshot | null>(null);
+  const [savingConcurrency, setSavingConcurrency] = useState(false);
+  const [defaultLimitInput, setDefaultLimitInput] = useState(String(DEFAULT_MACHINE_CONCURRENCY_LIMIT));
+  const [machineLimitInputs, setMachineLimitInputs] = useState<Record<string, string>>({});
+  const [addedMachines, setAddedMachines] = useState<string[]>([]);
+  const [newMachineAlias, setNewMachineAlias] = useState("");
+  const [newMachineLimit, setNewMachineLimit] = useState("");
+  const concurrencyDirtyRef = useRef(false);
+  const [notifyStatus, setNotifyStatus] = useState<MobileNotifyStatusResponse | null>(null);
+  const [notifyLoadError, setNotifyLoadError] = useState("");
+  const [savingNotify, setSavingNotify] = useState(false);
+  const [testingNotify, setTestingNotify] = useState(false);
+  const [notifyFeedback, setNotifyFeedback] = useState<{ text: string; tone: "ok" | "warn" | "error" } | null>(null);
+  const [notifyWebhookInput, setNotifyWebhookInput] = useState("");
+  const [webhookVisible, setWebhookVisible] = useState(false);
+  const [notifyTestNote, setNotifyTestNote] = useState("");
+  const [notifyDraft, setNotifyDraft] = useState({
+    enabled: false,
+    mobileBaseUrl: "",
+    notifyOnCompleted: false,
+    notifyOnFailed: false,
+    notifyOnPrOpen: false,
+    notifyOnAwaitingCloseout: false,
+    notifyOnDecisionEscalated: false,
+  });
+  const notifyDirtyRef = useRef(false);
 
   // Quick-form state (minimal + optional herdr-flow params)
   const [qfProject, setQfProject] = useState("");
@@ -389,6 +503,61 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
     return () => clearInterval(timer);
   }, [hasActiveWork, loadBoard]);
 
+  const loadConcurrency = useCallback(async () => {
+    try {
+      const snap = await request<PipelineConcurrencySnapshot>("/api/opc/pipeline/concurrency");
+      setConcurrencySnap(snap);
+    } catch {
+      // 看板字段仍可能带上并发快照；面板保存时会再提示具体错误。
+    }
+  }, []);
+
+  const loadNotifyStatus = useCallback(async () => {
+    try {
+      const status = await request<MobileNotifyStatusResponse>("/api/opc/notifications/config");
+      setNotifyStatus(status);
+      setNotifyLoadError("");
+    } catch (err) {
+      setNotifyLoadError(err instanceof Error ? err.message : "读取手机通知配置失败");
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadConcurrency();
+    void loadNotifyStatus();
+  }, [loadConcurrency, loadNotifyStatus]);
+
+  useEffect(() => {
+    if (board?.concurrency) setConcurrencySnap(board.concurrency);
+  }, [board?.concurrency]);
+
+  useEffect(() => {
+    if (concurrencyDirtyRef.current) return;
+    const settings = concurrencySnap?.settings;
+    if (!settings) return;
+    setDefaultLimitInput(String(settings.defaultMaxConcurrent || DEFAULT_MACHINE_CONCURRENCY_LIMIT));
+    const next: Record<string, string> = {};
+    for (const [host, limit] of Object.entries(settings.perMachineLimits ?? {})) {
+      if (host && typeof limit === "number") next[host] = String(limit);
+    }
+    setMachineLimitInputs(next);
+  }, [concurrencySnap?.settings]);
+
+  useEffect(() => {
+    if (notifyDirtyRef.current) return;
+    const config = notifyStatus?.config;
+    if (!config) return;
+    setNotifyDraft({
+      enabled: config.enabled,
+      mobileBaseUrl: config.mobileBaseUrl ?? "",
+      notifyOnCompleted: config.notifyOnCompleted,
+      notifyOnFailed: config.notifyOnFailed,
+      notifyOnPrOpen: config.notifyOnPrOpen,
+      notifyOnAwaitingCloseout: config.notifyOnAwaitingCloseout,
+      notifyOnDecisionEscalated: config.notifyOnDecisionEscalated,
+    });
+  }, [notifyStatus?.config]);
+
   const completedFinishCards = useMemo(
     () => (board?.stages.finish ?? []).filter((card) => !isArchivedTaskStatus(card.status)),
     [board?.stages.finish],
@@ -434,6 +603,30 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
   const herdrMachines = board?.herdrMachines ?? [];
   const onlineNodes = fleetNodes.filter((n) => n.online);
   const projects = board?.projects ?? [];
+  const concurrencyMachines = useMemo(
+    () => collectConcurrencyMachines({
+      fleetNodes,
+      herdrMachines,
+      perMachineLimits: concurrencySnap?.settings.perMachineLimits ?? {},
+      slots: concurrencySnap?.machines ?? [],
+      added: addedMachines,
+    }),
+    [fleetNodes, herdrMachines, concurrencySnap?.settings.perMachineLimits, concurrencySnap?.machines, addedMachines],
+  );
+  const concurrencyActive = concurrencySnap?.totalActive ?? 0;
+  const concurrencyQueued = concurrencySnap?.totalQueued ?? 0;
+  const concurrencyCap = concurrencySnap
+    ? (concurrencySnap.machines.length > 0
+      ? concurrencySnap.machines.reduce((sum, slot) => sum + slot.limit, 0)
+      : concurrencySnap.settings.defaultMaxConcurrent)
+    : DEFAULT_MACHINE_CONCURRENCY_LIMIT;
+  const notifyLive = Boolean(notifyStatus?.config.enabled && notifyStatus.config.feishuWebhookConfigured);
+  const notifyLogs = useMemo(
+    () => [...(notifyStatus?.recentLogs ?? [])]
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0))
+      .slice(0, 5),
+    [notifyStatus?.recentLogs],
+  );
 
   async function onRescanExecutors() {
     await request("/api/opc/pipeline/executors?refresh=1");
@@ -664,6 +857,175 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
       setError(err instanceof Error ? err.message : "更新仓库策略失败");
     } finally {
       setSavingPolicyRepo(null);
+    }
+  }
+
+  async function onCancelQueued(taskId: string) {
+    if (stoppingId) return;
+    setStoppingId(taskId);
+    setError("");
+    setNotice("");
+    try {
+      await request(`/api/opc/pipeline/tasks/${encodeURIComponent(taskId)}/stop`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setNotice("已取消排队");
+      await loadBoard({ silent: true });
+      void loadConcurrency();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "取消排队失败");
+    } finally {
+      setStoppingId(null);
+    }
+  }
+
+  async function onSaveConcurrency() {
+    if (savingConcurrency) return;
+    const parsedDefault = parseConcurrencyLimit(defaultLimitInput);
+    if (!parsedDefault.ok || parsedDefault.value == null) {
+      setError(`默认并发上限需为 ${MIN_MACHINE_CONCURRENCY_LIMIT}–${MAX_MACHINE_CONCURRENCY_LIMIT} 的整数`);
+      return;
+    }
+    const perMachineLimits: Record<string, number | null> = {};
+    const keys = new Set<string>([
+      ...Object.keys(concurrencySnap?.settings.perMachineLimits ?? {}),
+      ...Object.keys(machineLimitInputs),
+      ...addedMachines,
+    ]);
+    for (const key of keys) {
+      const raw = machineLimitInputs[key];
+      if (raw === undefined) {
+        const serverLimit = concurrencySnap?.settings.perMachineLimits[key];
+        if (typeof serverLimit === "number") perMachineLimits[key] = serverLimit;
+        continue;
+      }
+      const parsed = parseConcurrencyLimit(raw);
+      if (!parsed.ok) {
+        setError(`机器「${key}」的并发上限需为 ${MIN_MACHINE_CONCURRENCY_LIMIT}–${MAX_MACHINE_CONCURRENCY_LIMIT} 的整数，或留空继承默认`);
+        return;
+      }
+      perMachineLimits[key] = parsed.value;
+    }
+    setSavingConcurrency(true);
+    setError("");
+    try {
+      const patch: PipelineConcurrencyPatch = { defaultMaxConcurrent: parsedDefault.value };
+      if (keys.size > 0) patch.perMachineLimits = perMachineLimits;
+      const snap = await request<PipelineConcurrencySnapshot>("/api/opc/pipeline/concurrency", {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      concurrencyDirtyRef.current = false;
+      setAddedMachines([]);
+      setConcurrencySnap(snap);
+      setNotice("已保存按机器并发上限");
+      await loadBoard({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存并发配置失败");
+    } finally {
+      setSavingConcurrency(false);
+    }
+  }
+
+  function onAddConcurrencyMachine() {
+    const alias = newMachineAlias.trim();
+    if (!alias || alias === "auto") {
+      setError("请填写机器别名，例如 ubuntu1、H20 或 win4090");
+      return;
+    }
+    const parsed = parseConcurrencyLimit(newMachineLimit);
+    if (!parsed.ok || parsed.value == null) {
+      setError(`新机器并发上限需为 ${MIN_MACHINE_CONCURRENCY_LIMIT}–${MAX_MACHINE_CONCURRENCY_LIMIT} 的整数`);
+      return;
+    }
+    concurrencyDirtyRef.current = true;
+    setAddedMachines((prev) => (prev.includes(alias) ? prev : [...prev, alias]));
+    setMachineLimitInputs((prev) => ({ ...prev, [alias]: String(parsed.value) }));
+    setNewMachineAlias("");
+    setNewMachineLimit("");
+    setError("");
+    setNotice(`已加入「${alias}」的并发上限，点击保存并发配置后生效`);
+  }
+
+  function patchNotifyDraft(patch: Partial<typeof notifyDraft>) {
+    notifyDirtyRef.current = true;
+    setNotifyDraft((prev) => ({ ...prev, ...patch }));
+  }
+
+  async function onSaveNotify() {
+    if (savingNotify) return;
+    const webhook = notifyWebhookInput.trim();
+    if (webhook && !/^https:\/\/.+/i.test(webhook)) {
+      const msg = "Webhook 需要是 https:// 开头的完整地址；留空则不覆盖已保存的值";
+      setError(msg);
+      setNotifyFeedback({ text: msg, tone: "error" });
+      return;
+    }
+    const patch: MobileNotifyConfigPatch = {
+      enabled: notifyDraft.enabled,
+      mobileBaseUrl: notifyDraft.mobileBaseUrl.trim(),
+      notifyOnCompleted: notifyDraft.notifyOnCompleted,
+      notifyOnFailed: notifyDraft.notifyOnFailed,
+      notifyOnPrOpen: notifyDraft.notifyOnPrOpen,
+      notifyOnAwaitingCloseout: notifyDraft.notifyOnAwaitingCloseout,
+      notifyOnDecisionEscalated: notifyDraft.notifyOnDecisionEscalated,
+    };
+    if (webhook) patch.feishuWebhookUrl = webhook;
+    setSavingNotify(true);
+    setError("");
+    setNotifyFeedback(null);
+    try {
+      const status = await request<MobileNotifyStatusResponse>("/api/opc/notifications/config", {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      notifyDirtyRef.current = false;
+      setNotifyWebhookInput("");
+      setWebhookVisible(false);
+      setNotifyStatus(status);
+      setNotifyLoadError("");
+      setNotice("已保存手机通知配置");
+      setNotifyFeedback({ text: "配置已保存", tone: "ok" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "保存手机通知配置失败";
+      setError(msg);
+      setNotifyFeedback({ text: msg, tone: "error" });
+    } finally {
+      setSavingNotify(false);
+    }
+  }
+
+  async function onTestNotify() {
+    if (testingNotify) return;
+    setTestingNotify(true);
+    setError("");
+    setNotifyFeedback(null);
+    try {
+      const note = notifyTestNote.trim();
+      const res = await request<{ result: MobileNotifySendResult; status: MobileNotifyStatusResponse }>(
+        "/api/opc/notifications/test",
+        { method: "POST", body: JSON.stringify(note ? { note } : {}) },
+      );
+      setNotifyStatus(res.status);
+      if (res.result.sent) {
+        setNotice("测试卡片已发到飞书");
+        setNotifyFeedback({ text: "测试卡片已发送", tone: "ok" });
+      } else if (res.result.skipped) {
+        const msg = `测试未发送：${res.result.reason || "已跳过"}`;
+        setNotice(msg);
+        setNotifyFeedback({ text: msg, tone: "warn" });
+      } else {
+        const msg = `测试发送失败：${res.result.reason || "未知原因"}`;
+        setError(msg);
+        setNotifyFeedback({ text: msg, tone: "error" });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "发送测试卡片失败";
+      setError(msg);
+      setNotifyFeedback({ text: msg, tone: "error" });
+    } finally {
+      setTestingNotify(false);
     }
   }
 
@@ -1082,6 +1444,14 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
 
           {card.stage === "working" && direct && (
             <>
+              {direct.status === "queued" ? (
+                <span
+                  className="ewb-badge is-queued"
+                  title={direct.queueLimit != null ? `该机器并发上限 ${direct.queueLimit}，正在等待空位` : "正在等待机器空位"}
+                >
+                  {queueBadgeLabel(direct)}
+                </span>
+              ) : (
               <span
                 className={`ewb-badge ${
                   direct.delivery?.state === "verify_failed" || direct.status === "failed"
@@ -1109,6 +1479,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                             ? "已完成"
                             : "Herdr 运行中"}
               </span>
+              )}
               {direct.delivery?.pendingRunId && <span className="ewb-badge is-warn">{direct.delivery.pendingRunId}</span>}
               {direct.herdrTerminal && <span className="ewb-badge">终端 {direct.herdrTerminal}</span>}
               {direct.herdrSpaceName && <span className="ewb-badge is-node">{direct.herdrSpaceName}</span>}
@@ -1171,6 +1542,20 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
         {card.stage === "working" && exec && qaRound > 0 && (
           <div className="ewb-meter" title={`QA/Audit 自动把关第 ${qaRound} / ${qaMax} 轮`}>
             <span style={{ "--progress": `${qaPct}%` } as CSSProperties} />
+          </div>
+        )}
+
+        {card.stage === "working" && direct?.status === "queued" && (
+          <div className="ewb-card-actions" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="ewb-btn-danger"
+              aria-label={`停止并取消排队 ${card.title}`}
+              disabled={stoppingId === card.id}
+              onClick={() => void onCancelQueued(card.id)}
+            >
+              {stoppingId === card.id ? "取消中…" : "停止/取消排队"}
+            </button>
           </div>
         )}
 
@@ -1266,10 +1651,25 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
             type="button"
             className="ewb-pill-btn"
             aria-pressed={fleetOpen}
-            onClick={() => { setFleetOpen((v) => !v); setPolicyOpen(false); }}
+            onClick={() => {
+              setFleetOpen((v) => {
+                const next = !v;
+                if (next) void loadConcurrency();
+                return next;
+              });
+              setPolicyOpen(false);
+              setNotifyOpen(false);
+            }}
           >
             机器池 {onlineNodes.length}/{fleetNodes.length || 1} 在线
           </button>
+          <span
+            className={`ewb-badge ewb-conc-summary${concurrencyQueued > 0 ? " is-warn" : " is-qa"}`}
+            title="按机器并发：当前运行中的直接派发 / 各机器上限之和"
+          >
+            运行中 {concurrencyActive} / 上限 {concurrencyCap}
+            {concurrencyQueued > 0 ? ` · 排队中 ${concurrencyQueued}` : ""}
+          </span>
           <span className="ewb-badge is-ok">
             {executors.length > 0
               ? `本机 Agent ${executors.filter((e) => e.kind === "coding_agent").length} · Bot ${executors.filter((e) => e.kind === "bot").length}`
@@ -1282,9 +1682,27 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
             type="button"
             className="ewb-pill-btn"
             aria-pressed={policyOpen}
-            onClick={() => { setPolicyOpen((v) => !v); setFleetOpen(false); }}
+            onClick={() => { setPolicyOpen((v) => !v); setFleetOpen(false); setNotifyOpen(false); }}
           >
             交付与合并策略 · {shortCloseoutSummary(deliverySettings)}
+          </button>
+          <button
+            type="button"
+            className="ewb-pill-btn"
+            aria-pressed={notifyOpen}
+            aria-label={notifyLive ? "手机通知，已启用且已配置 Webhook" : "手机通知，未配置或已关闭"}
+            onClick={() => {
+              setNotifyOpen((v) => {
+                const next = !v;
+                if (next) void loadNotifyStatus();
+                return next;
+              });
+              setFleetOpen(false);
+              setPolicyOpen(false);
+            }}
+          >
+            <span className={`ewb-status-dot${notifyLive ? " is-on" : ""}`} aria-hidden="true" />
+            手机通知
           </button>
         </div>
       </header>
@@ -1294,7 +1712,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
 
       {/* Expandable Fleet Nodes Popover */}
       {fleetOpen && (
-        <section className="ewb-popover" aria-label="多机算力池与 hflow v2 节点">
+        <section className="ewb-popover ewb-popover-tall" aria-label="多机算力池与 hflow v2 节点">
           <div className="ewb-intake-head">
             <h3>多机执行节点（零守护进程 SSH + tmux / 本机 Herdr）</h3>
             <div className="ewb-pills">
@@ -1340,6 +1758,124 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
               ))
             )}
           </div>
+
+          <section className="ewb-conc-panel" aria-label="按机器并发上限配置">
+            <div className="ewb-intake-head">
+              <div>
+                <h3>按机器并发上限配置</h3>
+                <p className="ewb-policy-sub">每台机器同时运行的任务不超过各自上限，超出部分进入排队，避免把机器打满。</p>
+              </div>
+              <button type="button" className="ewb-btn-primary" disabled={savingConcurrency} onClick={() => void onSaveConcurrency()}>
+                {savingConcurrency ? "保存中…" : "保存并发配置"}
+              </button>
+            </div>
+            <div className="ewb-conc-default">
+              <label>
+                默认并发上限
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={MIN_MACHINE_CONCURRENCY_LIMIT}
+                  max={MAX_MACHINE_CONCURRENCY_LIMIT}
+                  step={1}
+                  aria-label="默认并发上限"
+                  aria-describedby="ewb-conc-default-hint"
+                  value={defaultLimitInput}
+                  disabled={savingConcurrency}
+                  onChange={(e) => {
+                    concurrencyDirtyRef.current = true;
+                    setDefaultLimitInput(e.target.value);
+                  }}
+                />
+              </label>
+              <p id="ewb-conc-default-hint" className="ewb-policy-sub">未单独设置的机器沿用此值（{MIN_MACHINE_CONCURRENCY_LIMIT}–{MAX_MACHINE_CONCURRENCY_LIMIT}，默认 {DEFAULT_MACHINE_CONCURRENCY_LIMIT}）</p>
+            </div>
+            <div className="ewb-grid-3">
+              {concurrencyMachines.map((alias) => {
+                const presence = presenceLabel(machinePresence(alias, fleetNodes));
+                const slot = concurrencySnap?.machines.find((item) => item.machine === alias);
+                const draft = machineLimitInputs[alias] ?? "";
+                const effective = slot?.limit ?? (concurrencySnap?.settings.perMachineLimits[alias] ?? concurrencySnap?.settings.defaultMaxConcurrent ?? DEFAULT_MACHINE_CONCURRENCY_LIMIT);
+                return (
+                  <div key={alias} className="ewb-machine-limit-card">
+                    <div className="ewb-card-top">
+                      <strong>{alias}</strong>
+                      <span className={`ewb-badge ${presence.cls}`}>{presence.text}</span>
+                    </div>
+                    <p className="ewb-policy-sub">
+                      运行中 {slot?.activeCount ?? 0} / 排队中 {slot?.queuedCount ?? 0} / 可用槽位 {slot ? slot.availableSlots : "—"}
+                    </p>
+                    <label>
+                      专属并发上限
+                      <span className="ewb-limit-row">
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={MIN_MACHINE_CONCURRENCY_LIMIT}
+                          max={MAX_MACHINE_CONCURRENCY_LIMIT}
+                          step={1}
+                          aria-label={`${alias} 并发上限`}
+                          placeholder="继承默认"
+                          value={draft}
+                          disabled={savingConcurrency}
+                          onChange={(e) => {
+                            concurrencyDirtyRef.current = true;
+                            setMachineLimitInputs((prev) => ({ ...prev, [alias]: e.target.value }));
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="ewb-inline-reset-btn"
+                          disabled={savingConcurrency || !draft.trim()}
+                          onClick={() => {
+                            concurrencyDirtyRef.current = true;
+                            setMachineLimitInputs((prev) => ({ ...prev, [alias]: "" }));
+                          }}
+                        >
+                          重置默认
+                        </button>
+                      </span>
+                    </label>
+                    <p className="ewb-policy-sub">
+                      {draft.trim() ? "保存后覆盖默认" : "留空表示继承默认"}
+                      {" · "}当前生效 {effective}
+                      {slot?.isCustomLimit ? " · 已自定义" : ""}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="ewb-conc-add">
+              <label>
+                新增机器别名
+                <input
+                  aria-label="新增机器别名"
+                  value={newMachineAlias}
+                  placeholder="ubuntu1 / H20 / win4090"
+                  disabled={savingConcurrency}
+                  onChange={(e) => setNewMachineAlias(e.target.value)}
+                />
+              </label>
+              <label>
+                并发上限
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={MIN_MACHINE_CONCURRENCY_LIMIT}
+                  max={MAX_MACHINE_CONCURRENCY_LIMIT}
+                  step={1}
+                  aria-label="新机器并发上限"
+                  placeholder={`${MIN_MACHINE_CONCURRENCY_LIMIT}–${MAX_MACHINE_CONCURRENCY_LIMIT}`}
+                  value={newMachineLimit}
+                  disabled={savingConcurrency}
+                  onChange={(e) => setNewMachineLimit(e.target.value)}
+                />
+              </label>
+              <button type="button" disabled={savingConcurrency} onClick={onAddConcurrencyMachine}>
+                添加机器
+              </button>
+            </div>
+          </section>
         </section>
       )}
 
@@ -1543,6 +2079,139 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
               })
             )}
           </div>
+        </section>
+      )}
+
+      {notifyOpen && (
+        <section className="ewb-popover ewb-popover-tall ewb-notify-panel" aria-label="手机通知配置">
+          <div className="ewb-intake-head">
+            <div>
+              <h3>手机通知 · 飞书互动卡片</h3>
+              <p className="ewb-policy-sub">任务合并、失败或需要你确认时，推一张卡片到飞书，点开直达手机看板。</p>
+            </div>
+            <button type="button" onClick={() => setNotifyOpen(false)}>收起</button>
+          </div>
+          {!notifyStatus && !notifyLoadError ? <p className="ewb-policy-sub" role="status">正在读取通知配置…</p> : null}
+          {notifyLoadError ? <p className="ewb-banner is-error" role="alert">{notifyLoadError}</p> : null}
+          <div className="ewb-policy-toggles">
+            <label>
+              <input
+                type="checkbox"
+                checked={notifyDraft.enabled}
+                disabled={savingNotify}
+                onChange={(e) => patchNotifyDraft({ enabled: e.target.checked })}
+              />
+              <span>启用任务完成飞书推送</span>
+            </label>
+          </div>
+          <p className="ewb-policy-sub">
+            当前 Webhook：
+            <code>{notifyStatus?.config.feishuWebhookMasked || (notifyStatus?.config.feishuWebhookConfigured ? "已配置" : "未配置")}</code>
+          </p>
+          <label className="ewb-notify-field">
+            新 Webhook URL（留空保存不覆盖原值）
+            <span className="ewb-secret-row">
+              <input
+                type={webhookVisible ? "text" : "password"}
+                autoComplete="off"
+                spellCheck={false}
+                aria-label="飞书 Webhook URL"
+                placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"
+                value={notifyWebhookInput}
+                disabled={savingNotify}
+                onChange={(e) => setNotifyWebhookInput(e.target.value)}
+              />
+              <button
+                type="button"
+                aria-pressed={webhookVisible}
+                aria-label={webhookVisible ? "隐藏 Webhook" : "显示 Webhook"}
+                onClick={() => setWebhookVisible((v) => !v)}
+              >
+                {webhookVisible ? "隐藏" : "显示"}
+              </button>
+            </span>
+          </label>
+          <label className="ewb-notify-field">
+            手机访问地址
+            <input
+              type="url"
+              inputMode="url"
+              aria-label="手机访问地址"
+              placeholder="https://macbook-pro-2.taile7bb25.ts.net:52443"
+              value={notifyDraft.mobileBaseUrl}
+              disabled={savingNotify}
+              onChange={(e) => patchNotifyDraft({ mobileBaseUrl: e.target.value })}
+            />
+          </label>
+          <p className="ewb-policy-sub">用于飞书卡片一键跳转手机看板。</p>
+          <fieldset className="ewb-notify-events">
+            <legend>触发事件</legend>
+            <label>
+              <input type="checkbox" checked={notifyDraft.notifyOnCompleted} disabled={savingNotify} onChange={(e) => patchNotifyDraft({ notifyOnCompleted: e.target.checked })} />
+              <span>合并/完成</span>
+            </label>
+            <label>
+              <input type="checkbox" checked={notifyDraft.notifyOnFailed} disabled={savingNotify} onChange={(e) => patchNotifyDraft({ notifyOnFailed: e.target.checked })} />
+              <span>执行失败</span>
+            </label>
+            <label>
+              <input type="checkbox" checked={notifyDraft.notifyOnPrOpen} disabled={savingNotify} onChange={(e) => patchNotifyDraft({ notifyOnPrOpen: e.target.checked })} />
+              <span>创建 PR</span>
+            </label>
+            <label>
+              <input type="checkbox" checked={notifyDraft.notifyOnAwaitingCloseout} disabled={savingNotify} onChange={(e) => patchNotifyDraft({ notifyOnAwaitingCloseout: e.target.checked })} />
+              <span>待确认收尾</span>
+            </label>
+            <label>
+              <input type="checkbox" checked={notifyDraft.notifyOnDecisionEscalated} disabled={savingNotify} onChange={(e) => patchNotifyDraft({ notifyOnDecisionEscalated: e.target.checked })} />
+              <span>需审批升级</span>
+            </label>
+          </fieldset>
+          <div className="ewb-conc-add">
+            <label>
+              测试备注（可选）
+              <input
+                aria-label="测试卡片备注"
+                value={notifyTestNote}
+                placeholder="例如：工作台连通性测试"
+                disabled={testingNotify}
+                onChange={(e) => setNotifyTestNote(e.target.value)}
+              />
+            </label>
+            <button type="button" className="ewb-btn-primary" disabled={savingNotify || !notifyStatus} onClick={() => void onSaveNotify()}>
+              {savingNotify ? "保存中…" : "保存通知配置"}
+            </button>
+            <button type="button" disabled={testingNotify || savingNotify} onClick={() => void onTestNotify()}>
+              {testingNotify ? "发送中…" : "发送测试卡片"}
+            </button>
+          </div>
+          {notifyFeedback ? (
+            <p className={`ewb-banner ${notifyFeedback.tone === "error" ? "is-error" : notifyFeedback.tone === "warn" ? "is-warn" : "is-ok"}`} role={notifyFeedback.tone === "error" ? "alert" : "status"}>
+              {notifyFeedback.text}
+            </p>
+          ) : null}
+          <details className="ewb-notify-logs">
+            <summary>最近推送回执（{notifyLogs.length}）</summary>
+            {notifyLogs.length === 0 ? (
+              <p className="ewb-empty">暂无推送记录</p>
+            ) : (
+              <ul>
+                {notifyLogs.map((log) => {
+                  const when = formatUpdatedDate(log.createdAt);
+                  return (
+                    <li key={log.id}>
+                      <time dateTime={log.createdAt} title={when.full}>{when.short}</time>
+                      <span className="ewb-badge">{NOTIFY_EVENT_LABELS[log.event] ?? log.event}</span>
+                      <span className={`ewb-badge ${log.status === "sent" ? "is-ok" : log.status === "failed" ? "is-bad" : "is-warn"}`}>
+                        {log.status === "sent" ? "已发送" : log.status === "failed" ? "失败" : "已跳过"}
+                      </span>
+                      <span className="ewb-notify-log-title">{log.error || log.title || log.summary || "—"}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </details>
         </section>
       )}
 
@@ -2026,6 +2695,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
         herdrMachines={herdrMachines}
         deliverySettings={deliverySettings}
         repoPolicies={board?.repoPolicies ?? []}
+        availableRepos={board?.availableRepos ?? []}
         onOpenDeliveryPolicy={() => {
           setSelectedTaskId(null);
           setFleetOpen(false);

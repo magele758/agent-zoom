@@ -13,6 +13,7 @@ import {
   WORKING_SUBPHASE_LABELS,
   isArchivedTaskStatus,
   isCompletedFinishStatus,
+  type AvailableRepoOption,
   type DeliveryCloseoutMode,
   type DeliveryQualityGate,
   type DirectDispatchDeliveryInfo,
@@ -27,6 +28,7 @@ import {
   type RepoCloseoutOverride,
   type RepoMatchSource,
   type RepoQualityGateOverride,
+  type ReviseTaskResult,
   type TaskPipelineMetadata,
 } from "../../src/execution-pipeline-types";
 import type { PlanningTask } from "../../src/task-planning-types";
@@ -57,6 +59,7 @@ export interface PipelineTaskDrawerProps {
   herdrMachines?: string[];
   deliverySettings?: PipelineDeliverySettings;
   repoPolicies?: RepoDeliveryPolicyItem[];
+  availableRepos?: AvailableRepoOption[];
   onOpenDeliveryPolicy?: () => void;
   onSetDefaultExecutor?: (executorId: string | null) => Promise<void> | void;
   onRescanExecutors?: () => Promise<void> | void;
@@ -81,6 +84,7 @@ type LiveStatusView = {
 };
 
 const DIRECT_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
+  queued: { label: "排队等待空位", cls: "is-queued" },
   dispatched: { label: "已派发", cls: "is-qa" },
   running: { label: "运行中", cls: "is-qa" },
   done: { label: "已完成", cls: "is-ok" },
@@ -88,6 +92,20 @@ const DIRECT_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   failed: { label: "异常退出", cls: "is-bad" },
   stopped: { label: "已停止", cls: "is-warn" },
 };
+
+function queueBadgeLabel(direct: { queuePosition?: number | null; queueHost?: string | null }): string {
+  const pos = typeof direct.queuePosition === "number" ? ` #${direct.queuePosition}` : "";
+  const host = direct.queueHost?.trim() || "待分配";
+  return `排队中${pos} · ${host}`;
+}
+
+function formatStamp(iso?: string | null): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
 const CALLBACK_EVENT_LABELS: Record<string, string> = {
   started: "已派发",
@@ -159,6 +177,7 @@ function OpenTaskDrawer({
   herdrMachines = [],
   deliverySettings,
   repoPolicies = [],
+  availableRepos = [],
   onOpenDeliveryPolicy,
   onSetDefaultExecutor,
   onRescanExecutors,
@@ -203,9 +222,31 @@ function OpenTaskDrawer({
   const [tail, setTail] = useState(direct?.lastScreen ?? "");
   const [followup, setFollowup] = useState("");
   const [applyPush, setApplyPush] = useState(false);
+
+  // Inline task editing & Bot revision state
+  const [editingTask, setEditingTask] = useState(false);
+  const [editTitle, setEditTitle] = useState(task.title);
+  const [editDescription, setEditDescription] = useState(task.description ?? "");
+  const [editVerify, setEditVerify] = useState(task.verifyCommand ?? "");
+  const [reviseOpen, setReviseOpen] = useState(false);
+  const [reviseInstruction, setReviseInstruction] = useState("");
+  const [reviseMode, setReviseMode] = useState<"agent_home" | "local_cli">("agent_home");
+  const [revising, setRevising] = useState(false);
+  const [repoJustSwitched, setRepoJustSwitched] = useState(false);
+
   const repoMatchBadge = pipeline.repoMatchSource ? REPO_MATCH_BADGES[pipeline.repoMatchSource] : null;
   const repoCandidates = (pipeline.repoCandidates ?? []).slice(0, 4);
-  const showRepoMatch = Boolean(repoMatchBadge || pipeline.repoMatchReason || repoCandidates.length > 0);
+  const showRepoMatch = Boolean(repoMatchBadge || pipeline.repoMatchReason || repoCandidates.length > 0 || availableRepos.length > 0);
+  const matchedCatalogRepo = useMemo(
+    () => availableRepos.find((r) => r.repoPath === cwd.trim() || r.name.toLowerCase() === task.project.trim().toLowerCase()) ?? null,
+    [availableRepos, cwd, task.project],
+  );
+
+  useEffect(() => {
+    setEditTitle(task.title);
+    setEditDescription(task.description ?? "");
+    setEditVerify(task.verifyCommand ?? "");
+  }, [task.id, task.title, task.description, task.verifyCommand]);
 
   useEffect(() => {
     if (cwdEditedRef.current) return;
@@ -344,7 +385,7 @@ function OpenTaskDrawer({
     return tags;
   }, [flowMode, flowIsolation, flowCloseout, flowHost, flowVerify, flowPaths]);
 
-  const buildHerdrFlowPayload = (): HerdrFlowDispatchParams => {
+  const buildHerdrFlowPayload = (opts?: { includeExplicitCwd?: boolean }): HerdrFlowDispatchParams => {
     const payload: HerdrFlowDispatchParams = {};
     if (flowMode !== "auto") payload.mode = flowMode;
     if (flowIsolation !== "auto") payload.isolation = flowIsolation;
@@ -352,7 +393,12 @@ function OpenTaskDrawer({
     if (flowHost !== "auto") payload.host = flowHost;
     if (flowVerify.trim()) payload.verify = flowVerify.trim();
     if (flowPaths.trim()) payload.paths = flowPaths.trim();
-    if (cwd.trim()) payload.cwd = cwd.trim();
+    // Only persist explicit cwd when the user intentionally typed/edited the path
+    // or an explicit override already existed — never lock auto-resolved cwd on executor change!
+    const hadExplicitCwd = Boolean(pipeline.herdrFlow?.cwd?.trim());
+    if ((opts?.includeExplicitCwd ?? (cwdEditedRef.current || hadExplicitCwd)) && cwd.trim()) {
+      payload.cwd = cwd.trim();
+    }
     return payload;
   };
 
@@ -372,13 +418,104 @@ function OpenTaskDrawer({
   };
   const post = (suffix: string, body?: unknown, successMsg?: string) => run(`${BASE}${id}/${suffix}`, "POST", body, successMsg);
 
-  const persistConfig = async (overrides?: { executorId?: string; herdrFlow?: HerdrFlowDispatchParams }) => {
+  const persistConfig = async (overrides?: {
+    executorId?: string;
+    herdrFlow?: HerdrFlowDispatchParams;
+    project?: string;
+    title?: string;
+    description?: string;
+    verifyCommand?: string;
+    clearExplicitCwd?: boolean;
+    successMsg?: string;
+  }) => {
     const nextExec = overrides?.executorId ?? executorId;
     const nextFlow = overrides?.herdrFlow ?? buildHerdrFlowPayload();
-    await run(`${BASE}${id}/config`, "PATCH", {
-      executorId: nextExec === "auto" ? null : nextExec,
+    await run(
+      `${BASE}${id}/config`,
+      "PATCH",
+      {
+        executorId: nextExec === "auto" ? null : nextExec,
+        herdrFlow: nextFlow,
+        ...(overrides?.project !== undefined ? { project: overrides.project } : {}),
+        ...(overrides?.title !== undefined ? { title: overrides.title } : {}),
+        ...(overrides?.description !== undefined ? { description: overrides.description } : {}),
+        ...(overrides?.verifyCommand !== undefined ? { verifyCommand: overrides.verifyCommand } : {}),
+        ...(overrides?.clearExplicitCwd ? { clearExplicitCwd: true } : {}),
+      },
+      overrides?.successMsg,
+    );
+  };
+
+  const handleSelectRepo = async (repoName: string, repoPath: string) => {
+    cwdEditedRef.current = false;
+    setCwd(repoPath);
+    setRepoJustSwitched(true);
+    const nextFlow = buildHerdrFlowPayload({ includeExplicitCwd: false });
+    await persistConfig({
+      project: repoName,
       herdrFlow: nextFlow,
+      clearExplicitCwd: true,
+      successMsg: `已切换目标仓库为 ${repoName}（${repoPath}）`,
     });
+  };
+
+  const handleResetAutoRepo = async () => {
+    cwdEditedRef.current = false;
+    setRepoJustSwitched(false);
+    const nextFlow = buildHerdrFlowPayload({ includeExplicitCwd: false });
+    await persistConfig({
+      herdrFlow: nextFlow,
+      clearExplicitCwd: true,
+      successMsg: "已清除手动目录锁定，恢复自动定位",
+    });
+  };
+
+  const handleSaveTaskEdits = async () => {
+    const trimmedTitle = editTitle.trim();
+    if (!trimmedTitle) {
+      setError("任务标题不能为空");
+      return;
+    }
+    await persistConfig({
+      title: trimmedTitle,
+      description: editDescription.trim(),
+      verifyCommand: editVerify.trim(),
+      successMsg: "已保存任务标题与摘要",
+    });
+    setEditingTask(false);
+  };
+
+  const handleReviseWithBot = async (opts?: { useCurrentRepo?: boolean; customInstruction?: string }) => {
+    setRevising(true);
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const targetRepo = opts?.useCurrentRepo
+        ? matchedCatalogRepo ?? (cwd.trim() ? { name: task.project, repoPath: cwd.trim() } : null)
+        : null;
+      const res = await request<ReviseTaskResult>(`${BASE}${id}/revise`, {
+        method: "POST",
+        body: JSON.stringify({
+          instruction: (opts?.customInstruction ?? reviseInstruction).trim(),
+          targetProject: targetRepo?.name ?? null,
+          targetRepoPath: targetRepo?.repoPath ?? null,
+          mode: reviseMode,
+        }),
+      });
+      cwdEditedRef.current = false;
+      setRepoJustSwitched(false);
+      setReviseInstruction("");
+      setReviseOpen(false);
+      const fallbackNote = res.fallbackReason ? `（${res.fallbackReason}）` : "";
+      setNotice(`已由 ${res.botName} 订正：${res.summary}${fallbackNote}`);
+      await onRefresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Bot 订正失败，请稍后重试");
+    } finally {
+      setRevising(false);
+      setBusy(false);
+    }
   };
 
   const handleDispatchNow = async () => {
@@ -603,11 +740,121 @@ function OpenTaskDrawer({
           </div>
         </header>
 
-        {task.description?.trim() && (
-          <section className="ewb-drawer-section ewb-task-desc" aria-label="任务描述">
-            <p>{task.description}</p>
-          </section>
-        )}
+        <section className="ewb-drawer-section ewb-task-desc" aria-label="任务描述与订正">
+          {editingTask ? (
+            <div className="ewb-task-edit-form">
+              <label>
+                任务标题
+                <input
+                  value={editTitle}
+                  disabled={busy}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                />
+              </label>
+              <label>
+                任务摘要 / 说明
+                <textarea
+                  rows={5}
+                  value={editDescription}
+                  disabled={busy}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                />
+              </label>
+              <label>
+                验收命令（可选）
+                <input
+                  value={editVerify}
+                  disabled={busy}
+                  placeholder="例如：npm run typecheck && npm test"
+                  onChange={(e) => setEditVerify(e.target.value)}
+                />
+              </label>
+              <div className="ewb-card-actions">
+                <button type="button" className="ewb-btn-primary" disabled={busy} onClick={() => void handleSaveTaskEdits()}>
+                  保存修改
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditTitle(task.title);
+                    setEditDescription(task.description ?? "");
+                    setEditVerify(task.verifyCommand ?? "");
+                    setEditingTask(false);
+                  }}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {task.description?.trim() ? (
+                <p>{task.description}</p>
+              ) : (
+                <p className="ewb-empty">暂无任务摘要说明。</p>
+              )}
+              <div className="ewb-task-desc-actions">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setReviseOpen(false);
+                    setEditingTask(true);
+                  }}
+                >
+                  编辑标题与摘要
+                </button>
+                <button
+                  type="button"
+                  className={reviseOpen ? "ewb-btn-primary" : ""}
+                  disabled={busy}
+                  onClick={() => setReviseOpen((v) => !v)}
+                >
+                  {revising ? "Bot 订正中…" : "Bot 订正摘要与目录"}
+                </button>
+              </div>
+            </>
+          )}
+
+          {reviseOpen && !editingTask && (
+            <div className="ewb-task-revise-panel">
+              <input
+                type="text"
+                aria-label="Bot 订正指令"
+                value={reviseInstruction}
+                disabled={busy}
+                placeholder="可选说明（如：应归到 herdr-flow，清理无关清单并补齐验收命令；留空按当前目录重写）"
+                onChange={(e) => setReviseInstruction(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleReviseWithBot({ useCurrentRepo: repoJustSwitched });
+                  }
+                }}
+              />
+              <div className="ewb-task-revise-controls">
+                <select
+                  aria-label="订正引擎"
+                  value={reviseMode}
+                  disabled={busy}
+                  onChange={(e) => setReviseMode(e.target.value === "local_cli" ? "local_cli" : "agent_home")}
+                >
+                  <option value="agent_home">Agent Home Bot（优先）</option>
+                  <option value="local_cli">本地 CLI 无头分析</option>
+                </select>
+                <button
+                  type="button"
+                  className="ewb-btn-primary"
+                  disabled={busy}
+                  onClick={() => void handleReviseWithBot({ useCurrentRepo: repoJustSwitched })}
+                >
+                  {revising ? "订正中…" : "让 Bot 重新生成摘要"}
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
 
         {gtm && <div className="ewb-drawer-section" aria-label="需求来源证据">
           <strong>来源证据</strong>
@@ -738,16 +985,62 @@ function OpenTaskDrawer({
                   cwdEditedRef.current = true;
                   setCwd(event.target.value);
                 }}
-                onBlur={() => void persistConfig()}
+                onBlur={() => {
+                  if (cwdEditedRef.current) {
+                    void persistConfig({ herdrFlow: buildHerdrFlowPayload({ includeExplicitCwd: true }) });
+                  }
+                }}
               />
             </label>
             {showRepoMatch && (
               <div className="ewb-repo-match-bar">
-                {repoMatchBadge && (
-                  <span className={`ewb-badge ${repoMatchBadge.className}`}>{repoMatchBadge.label}</span>
-                )}
-                {pipeline.repoMatchReason && (
-                  <span className="ewb-repo-match-reason">{pipeline.repoMatchReason}</span>
+                <div className="ewb-repo-match-meta">
+                  {repoMatchBadge && (
+                    <span className={`ewb-badge ${repoMatchBadge.className}`}>{repoMatchBadge.label}</span>
+                  )}
+                  {pipeline.repoMatchReason && (
+                    <span className="ewb-repo-match-reason">{pipeline.repoMatchReason}</span>
+                  )}
+                  {pipeline.repoMatchSource === "explicit" && (
+                    <button
+                      type="button"
+                      className="ewb-inline-reset-btn"
+                      disabled={busy}
+                      onClick={() => void handleResetAutoRepo()}
+                    >
+                      恢复自动定位
+                    </button>
+                  )}
+                </div>
+                {availableRepos.length > 0 && (
+                  <div className="ewb-repo-switch-row">
+                    <select
+                      aria-label="切换目标开源库"
+                      className="ewb-repo-select"
+                      disabled={busy}
+                      value={matchedCatalogRepo?.repoPath ?? ""}
+                      onChange={(event) => {
+                        const chosen = availableRepos.find((r) => r.repoPath === event.target.value);
+                        if (chosen) void handleSelectRepo(chosen.name, chosen.repoPath);
+                      }}
+                    >
+                      <option value="">切换到其他自有开源库（共 {availableRepos.length} 个）…</option>
+                      {availableRepos.map((repo) => (
+                        <option key={repo.repoPath} value={repo.repoPath}>
+                          {repo.name}{repo.isFallback ? "（兜底）" : ""}{repo.description ? ` — ${repo.description.slice(0, 32)}` : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="ewb-repo-revise-btn"
+                      disabled={busy}
+                      title="按当前选定仓库让 Bot 重新生成聚焦的任务摘要、标题与验收命令"
+                      onClick={() => void handleReviseWithBot({ useCurrentRepo: true })}
+                    >
+                      {revising ? "重写中…" : "按此目录重写摘要"}
+                    </button>
+                  </div>
                 )}
                 {repoCandidates.length > 0 && (
                   <div className="ewb-repo-candidates">
@@ -761,12 +1054,7 @@ function OpenTaskDrawer({
                           aria-pressed={active}
                           disabled={busy}
                           title={cand.reason || cand.repoPath}
-                          onClick={() => {
-                            setCwd(cand.repoPath);
-                            void persistConfig({
-                              herdrFlow: { ...buildHerdrFlowPayload(), cwd: cand.repoPath },
-                            });
-                          }}
+                          onClick={() => void handleSelectRepo(cand.name, cand.repoPath)}
                         >
                           {repoChipLabel(cand.name, cand.repoPath)}
                         </button>
@@ -943,9 +1231,18 @@ function OpenTaskDrawer({
           {direct ? (
             <>
               <div className="ewb-pills">
-                <span className={`ewb-badge ${isArchived && direct.status === "done" ? "is-archived" : (DIRECT_STATUS_LABELS[direct.status]?.cls ?? "is-qa")}`}>
-                  {isArchived && direct.status === "done" ? "已归档" : (DIRECT_STATUS_LABELS[direct.status]?.label ?? direct.status)}
-                </span>
+                {direct.status === "queued" ? (
+                  <span
+                    className="ewb-badge is-queued"
+                    title={direct.queueLimit != null ? `该机器并发上限 ${direct.queueLimit}，正在等待空位` : "正在等待机器空位"}
+                  >
+                    {queueBadgeLabel(direct)}
+                  </span>
+                ) : (
+                  <span className={`ewb-badge ${isArchived && direct.status === "done" ? "is-archived" : (DIRECT_STATUS_LABELS[direct.status]?.cls ?? "is-qa")}`}>
+                    {isArchived && direct.status === "done" ? "已归档" : (DIRECT_STATUS_LABELS[direct.status]?.label ?? direct.status)}
+                  </span>
+                )}
                 <span className="ewb-badge is-formation">{direct.executorName}</span>
                 {direct.herdrSpaceName && <span className="ewb-badge is-node">Herdr 空间：{direct.herdrSpaceName}</span>}
                 {direct.herdrTerminal && <span className="ewb-badge">终端 {direct.herdrTerminal}</span>}
@@ -962,6 +1259,16 @@ function OpenTaskDrawer({
                 {delivery?.auditVerdict && <span className="ewb-badge is-ok">审计 {delivery.auditVerdict}</span>}
                 {direct.callbackUrl && <span className="ewb-badge is-node" title={direct.callbackUrl}>反钩子已接入</span>}
               </div>
+              {direct.status === "queued" && (
+                <div className="ewb-queue-callout" role="status">
+                  <strong>{queueBadgeLabel(direct)}</strong>
+                  <p className="ewb-policy-sub">
+                    该机器并发槽位已满{direct.queueLimit != null ? `（上限 ${direct.queueLimit}）` : ""}，任务在队列里等待空位。
+                    {direct.queuedAt ? ` 入队 ${formatStamp(direct.queuedAt)}。` : ""}
+                    可点「停止/取消排队」退出队列。
+                  </p>
+                </div>
+              )}
               {direct.repoPath && <p className="ewb-empty">目录：<code>{direct.repoPath}</code></p>}
 
               {direct.status === "blocked" && (
@@ -1056,9 +1363,15 @@ function OpenTaskDrawer({
                 <button type="button" disabled={busy} onClick={() => void handleDispatchNow()}>
                   重新派发
                 </button>
-                {direct.status === "running" && (
-                  <button type="button" className="ewb-btn-danger" disabled={busy} onClick={() => void post("stop", {}, "已停止终端")}>
-                    停止
+                {(direct.status === "running" || direct.status === "queued") && (
+                  <button
+                    type="button"
+                    className="ewb-btn-danger"
+                    disabled={busy}
+                    aria-label={direct.status === "queued" ? "停止并取消排队" : "停止执行"}
+                    onClick={() => void post("stop", {}, direct.status === "queued" ? "已取消排队" : "已停止终端")}
+                  >
+                    {direct.status === "queued" ? "停止/取消排队" : "停止"}
                   </button>
                 )}
               </div>

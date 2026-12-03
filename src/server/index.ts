@@ -253,6 +253,15 @@ const runScheduledHerdrReconcile = () => {
 setInterval(runScheduledHerdrReconcile, 25 * 1000).unref();
 setTimeout(runScheduledHerdrReconcile, 6000).unref();
 
+// Periodic per-machine concurrency queue drain safety loop (every 5s)
+const runScheduledQueueDrain = () => {
+  void herdrDirectDispatch
+    .drainDispatchQueue()
+    .catch((error) => console.error("并发队列出队巡检", error));
+};
+setInterval(runScheduledQueueDrain, 5000).unref();
+setTimeout(runScheduledQueueDrain, 4000).unref();
+
 if (activityIndexEnabled) {
   const refresh = () => void activityIndex.sync().catch(() => console.error("仓库索引暂未刷新"));
   refresh();

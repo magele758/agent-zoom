@@ -121,6 +121,20 @@ async function start() {
   }
   const { service } = local;
   const pgUrl = process.env.OPC_PG_URL || process.env.DATABASE_URL || service.OPC_PG_URL || service.DATABASE_URL;
+  const passthroughKeys = [
+    "OPC_FEISHU_WEBHOOK_URL",
+    "OPC_MOBILE_BASE_URL",
+    "OPC_PUBLIC_URL",
+    "OPC_GTM_AGENT_URL",
+    "OPC_MAX_CONCURRENT_AGENTS",
+  ];
+  const passthroughEnv = {};
+  for (const key of passthroughKeys) {
+    const value = process.env[key] ?? service[key];
+    if (value != null && String(value).trim() !== "") {
+      passthroughEnv[key] = String(value).trim();
+    }
+  }
   Object.assign(process.env, {
     PORT: String(local.port),
     KUNLUN_URL: local.origin,
@@ -131,6 +145,7 @@ async function start() {
     OPC_ACTIVITY_INDEX: service.OPC_ACTIVITY_INDEX ?? process.env.OPC_ACTIVITY_INDEX ?? "1",
     KUNLUN_SESSION_COOKIE: service.KUNLUN_SESSION_COOKIE || "zoom_local_" + local.port,
     ...(pgUrl ? { OPC_PG_URL: pgUrl } : {}),
+    ...passthroughEnv,
   });
   console.log(links + "\nCLI 连接文件 " + submitFile);
   const workflow = workflowConfig(service);

@@ -28,6 +28,9 @@ import { DesignStageService, registerDesignStageRoutes } from "./design-stage.ts
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./execution-pipeline.ts";
 import { GtmDiscoveryService, registerGtmDiscoveryRoutes } from "./gtm-discovery.ts";
 import { HerdrDirectDispatchService, registerHerdrDirectDispatchRoutes } from "./herdr-direct-dispatch.ts";
+import { MobileNotifyService, registerMobileNotifyRoutes } from "./mobile-notify.ts";
+import { DEFAULT_MACHINE_CONCURRENCY_LIMIT } from "../execution-pipeline-types.ts";
+import type { MobileNotifyEventKind } from "../mobile-notify-types.ts";
 import { TaskRepoMatcher, type TaskRepoProfile } from "./task-repo-matcher.ts";
 import { HflowBridgeService, registerHflowBridgeRoutes } from "./hflow-bridge.ts";
 import { IntakeAgentService, registerIntakeRoutes } from "./intake-agent.ts";
@@ -255,6 +258,116 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
 
   registerUnifiedDispatchRoutes(app, unifiedDispatch, homeUser, submitToken);
 
+  // Mobile Notifications (Feishu Interactive Card + Tailscale HTTPS Deep Link)
+  const mobileNotify = new MobileNotifyService(store.db);
+  const emitTaskMobileNotify = (
+    task: {
+      id: string;
+      project: string;
+      title: string;
+      status?: string;
+      prUrl?: string | null;
+      sourceRef?: string | null;
+      metadata?: Record<string, unknown> | null;
+      updatedAt?: string;
+    },
+    event: MobileNotifyEventKind,
+    extra: {
+      summary?: string | null;
+      executorName?: string | null;
+      host?: string | null;
+      branch?: string | null;
+      commitSha?: string | null;
+      prUrl?: string | null;
+      verifyPassed?: boolean | null;
+      auditVerdict?: string | null;
+      dedupeKey?: string;
+    } = {},
+  ) => {
+    const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+    const commitSha =
+      extra.commitSha ?? pipe.directDispatch?.delivery?.commitSha ?? pipe.execution?.closeout?.commitSha ?? null;
+    const prUrl =
+      extra.prUrl ?? pipe.directDispatch?.delivery?.prUrl ?? pipe.execution?.closeout?.prUrl ?? task.prUrl ?? null;
+    const branch =
+      extra.branch ?? pipe.directDispatch?.delivery?.branch ?? pipe.execution?.closeout?.workBranch ?? null;
+    const executorName =
+      extra.executorName ?? pipe.directDispatch?.executorName ?? pipe.execution?.workers?.[0]?.runner ?? null;
+    const host =
+      extra.host ??
+      pipe.directDispatch?.queueHost ??
+      pipe.directDispatch?.herdrFlowParams?.host ??
+      pipe.targetHost ??
+      "local";
+    const verifyPassed =
+      extra.verifyPassed ?? pipe.directDispatch?.delivery?.verifyPassed ?? pipe.execution?.qa?.verifyPassed ?? null;
+    const auditVerdict =
+      extra.auditVerdict ?? pipe.directDispatch?.delivery?.auditVerdict ?? pipe.execution?.qa?.lastVerdict ?? null;
+    const summary =
+      extra.summary ??
+      pipe.directDispatch?.delivery?.summary ??
+      pipe.execution?.closeout?.summary ??
+      pipe.execution?.qa?.lastSummary ??
+      "";
+    const dedupeKey =
+      extra.dedupeKey ??
+      `opc:${event === "task_merged" || event === "task_completed" ? "done" : event}:${task.id}:${commitSha || prUrl || task.updatedAt || "latest"}`;
+    void mobileNotify
+      .notify({
+        event,
+        dedupeKey,
+        taskId: task.id,
+        project: task.project,
+        title: task.title,
+        summary,
+        executorName,
+        host,
+        branch,
+        commitSha,
+        prUrl,
+        verifyPassed,
+        auditVerdict,
+      })
+      .catch(() => {});
+  };
+
+  darkFactory.addRunStatusListener((run) => {
+    if (run.status !== "completed" && run.status !== "failed") return;
+    const linkedTaskId = run.taskId?.trim() || null;
+    let project = run.project || "OPC OS";
+    let title = run.taskTitle || `暗工厂运行 ${run.id}`;
+    if (linkedTaskId) {
+      try {
+        const task = taskPlanning.getTask(linkedTaskId);
+        project = task.project || project;
+        title = task.title || title;
+      } catch {
+        // fallback to run metadata
+      }
+    }
+    const event: MobileNotifyEventKind =
+      run.status === "failed" ? "task_failed" : run.prUrl ? "task_pr_open" : "task_completed";
+    void mobileNotify
+      .notify({
+        event,
+        dedupeKey: `opc:darkfactory:${run.id}:${run.status}`,
+        taskId: linkedTaskId,
+        project,
+        title,
+        summary:
+          run.errorSummary ||
+          run.errorMessage ||
+          (run.status === "completed"
+            ? `暗工厂执行已完成${run.changedFiles.length > 0 ? `（改动 ${run.changedFiles.length} 个文件）` : ""}`
+            : "暗工厂执行失败"),
+        executorName: run.agentName || run.agentId || null,
+        host: run.executionHost || "local",
+        branch: run.branchName || null,
+        prUrl: run.prUrl || null,
+      })
+      .catch(() => {});
+  });
+
   // Execution Pipeline v2: Four-Stage Board + Dual-Engine Intake + Design Agent + GTM Discovery + hflow v2 Bridge
   let executionPipelineRef: ExecutionPipelineService | null = null;
   let designStageRef: DesignStageService | null = null;
@@ -287,9 +400,26 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
       };
     },
     onExecutionFinished: async ({ taskId, ok, execution }) => {
-      if (!ok || execution.closeout?.status === "pr_open") return;
       try {
         const task = taskPlanning.getTask(taskId);
+        const notifyEvent: MobileNotifyEventKind = !ok
+          ? "task_failed"
+          : execution.closeout?.status === "pr_open"
+            ? "task_pr_open"
+            : execution.closeout?.status === "pending" || execution.subphase === "awaiting_pr"
+              ? "task_awaiting_closeout"
+              : execution.closeout?.status === "merged"
+                ? "task_merged"
+                : "task_completed";
+        emitTaskMobileNotify(task, notifyEvent, {
+          summary: execution.closeout?.summary ?? execution.qa?.lastSummary ?? (ok ? "hflow 执行完成" : "hflow 执行失败"),
+          commitSha: execution.closeout?.commitSha ?? null,
+          prUrl: execution.closeout?.prUrl ?? task.prUrl ?? null,
+          branch: execution.closeout?.workBranch ?? null,
+          verifyPassed: execution.qa?.verifyPassed ?? null,
+          auditVerdict: execution.qa?.lastVerdict ?? null,
+        });
+        if (!ok || execution.closeout?.status === "pr_open") return;
         if (task.sourceRef?.startsWith("gtm:")) {
           gtmDiscoveryRef?.recordCompletionReceipt({
             taskId,
@@ -391,22 +521,41 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
       };
     },
     getDefaultExecutorId: () => executionPipelineRef?.getDeliverySettings().defaultExecutorId ?? null,
+    getConcurrencyLimit: (machine) =>
+      executionPipelineRef?.resolveMachineConcurrencyLimit(machine) ?? DEFAULT_MACHINE_CONCURRENCY_LIMIT,
     homeClient: stageHomeClientForDispatch,
     callbackBaseUrl: options.callbackBaseUrl,
+    onLifecycleEvent: (event, _taskId, task) => {
+      emitTaskMobileNotify(task, event);
+    },
     onTaskFinished: async (taskId, task) => {
+      const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+      const commitSha = pipe.directDispatch?.delivery?.commitSha ?? pipe.execution?.closeout?.commitSha ?? null;
+      const prUrl = pipe.directDispatch?.delivery?.prUrl ?? task.prUrl ?? null;
+      const finishedEvent: MobileNotifyEventKind =
+        commitSha || pipe.directDispatch?.delivery?.state === "merged"
+          ? "task_merged"
+          : prUrl
+            ? "task_pr_open"
+            : "task_completed";
+      emitTaskMobileNotify(task, finishedEvent, {
+        commitSha,
+        prUrl,
+        summary: pipe.directDispatch?.delivery?.summary ?? "已通过 Herdr / Bot 完成验证并落盘合并",
+      });
       if (task.sourceRef?.startsWith("gtm:")) {
-        const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
         gtmDiscovery.recordCompletionReceipt({
           taskId,
           sourceRef: task.sourceRef,
-          commitSha: pipe.directDispatch?.delivery?.commitSha ?? pipe.execution?.closeout?.commitSha ?? null,
-          prUrl: pipe.directDispatch?.delivery?.prUrl ?? task.prUrl ?? null,
+          commitSha,
+          prUrl,
           summary: pipe.directDispatch?.delivery?.summary ?? "已通过 Herdr / Bot 完成验证并落盘合并",
         });
       }
     },
   });
 
+  let intakeAgentRef: IntakeAgentService | null = null;
   const executionPipeline = new ExecutionPipelineService({
     db: store.db,
     taskPlanning,
@@ -419,6 +568,11 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     getExecutors: () => herdrDirectDispatch.scanExecutors(false),
     resolveRepoPath: resolveRepoPathForDispatch,
     resolveTaskRepo,
+    listAvailableRepos: () => taskRepoMatcher.listCatalog(),
+    reviseTaskWithBot: async (input) => {
+      if (!intakeAgentRef) throw new ApiError(503, "intake_unavailable", "Bot 订正服务尚未就绪");
+      return await intakeAgentRef.reviseTask(input);
+    },
     getGtmStatus: () => gtmDiscovery.getStatus(),
     startDesign: (taskId) => designStage.startDesign(taskId),
     launchWorking: async (taskId, opts) => {
@@ -433,7 +587,37 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
       });
     },
     cleanupTaskTab: (taskId) => herdrDirectDispatch.closeTaskHerdrTab(taskId, { force: true }).catch(() => {}),
+    onConcurrencyChanged: async (settings) => {
+      const localLimit = settings.perMachineLimits.local ?? settings.defaultMaxConcurrent;
+      try {
+        const current = providers.get();
+        if (current.system.maxConcurrentAgents !== localLimit) {
+          providers.update({
+            ...current,
+            system: {
+              ...current.system,
+              maxConcurrentAgents: localLimit,
+            },
+          });
+        }
+      } catch {
+        // non-fatal sync
+      }
+      try {
+        const autopilotLimit = Math.max(1, Math.min(20, localLimit));
+        if (unifiedDispatch.getAutopilotConfig().maxConcurrentAutopilotRuns !== autopilotLimit) {
+          await unifiedDispatch.updateAutopilotConfig({ maxConcurrentAutopilotRuns: autopilotLimit }, "concurrency_sync");
+        }
+      } catch {
+        // non-fatal sync
+      }
+    },
+    drainQueue: () => herdrDirectDispatch.drainDispatchQueue(),
     onTaskFinished: async (taskId, task) => {
+      emitTaskMobileNotify(task, "task_merged", {
+        prUrl: task.prUrl ?? null,
+        summary: "PR 已合入并完成收尾清场",
+      });
       if (task.sourceRef?.startsWith("gtm:")) {
         gtmDiscovery.recordCompletionReceipt({
           taskId,
@@ -453,6 +637,15 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     loadContext: async () => {
       const policyMap = new Map(executionPipeline.listRepoPolicies().map((p) => [p.repo, p]));
       const names = new Set<string>(taskPlanning.listProjects());
+      const catalogByName = new Map<string, string>();
+      try {
+        for (const repo of taskRepoMatcher.listCatalog()) {
+          names.add(repo.name);
+          catalogByName.set(repo.name.toLowerCase(), repo.repoPath);
+        }
+      } catch {
+        // ignore
+      }
       try {
         for (const asset of company.kernel.registry.listAssets()) {
           if (asset.name) names.add(asset.name);
@@ -460,9 +653,9 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
       } catch {
         // ignore
       }
-      const projects = [...names].slice(0, 80).map((name) => ({
+      const projects = [...names].slice(0, 100).map((name) => ({
         name,
-        repoPath: resolveRepoPathForDispatch(name),
+        repoPath: catalogByName.get(name.toLowerCase()) ?? resolveRepoPathForDispatch(name),
         protectedRepo: policyMap.get(name)?.protectedRepo ?? false,
       }));
       const activeTasks = taskPlanning
@@ -535,6 +728,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     },
   });
 
+  intakeAgentRef = intakeAgent;
   const intakeHerdrCli = new IntakeHerdrCliService({
     db: store.db,
     scanExecutors: (force) => herdrDirectDispatch.scanExecutors(force),
@@ -577,8 +771,9 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     },
   });
 
-  registerExecutionPipelineRoutes(app, executionPipeline, homeUser);
+  registerExecutionPipelineRoutes(app, executionPipeline, homeUser, submitToken);
   registerHerdrDirectDispatchRoutes(app, herdrDirectDispatch, homeUser);
+  registerMobileNotifyRoutes(app, mobileNotify, homeUser, submitToken);
   registerDesignStageRoutes(app, designStage, homeUser);
   registerHflowBridgeRoutes(app, hflowBridge, homeUser);
   registerGtmDiscoveryRoutes(app, gtmDiscovery, homeUser, submitToken);
@@ -1127,6 +1322,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     unifiedDispatch,
     executionPipeline,
     herdrDirectDispatch,
+    mobileNotify,
     designStage,
     hflowBridge,
     gtmDiscovery,
