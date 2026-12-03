@@ -475,10 +475,46 @@ export interface DirectHerdrDispatchRecord {
   callbackEvents?: DirectCallbackEventRecord[];
   deliveryPolicy?: EffectiveDeliveryPolicy | null;
   delivery?: DirectDispatchDeliveryInfo | null;
-  status: "dispatched" | "running" | "done" | "blocked" | "failed" | "stopped";
+  queueHost?: string | null;
+  queuedAt?: string | null;
+  queuePosition?: number | null;
+  queueLimit?: number | null;
+  status: "queued" | "dispatched" | "running" | "done" | "blocked" | "failed" | "stopped";
   lastScreen?: string | null;
   dispatchedAt: string;
   updatedAt: string;
+}
+
+export const DEFAULT_MACHINE_CONCURRENCY_LIMIT = 6;
+export const MIN_MACHINE_CONCURRENCY_LIMIT = 1;
+export const MAX_MACHINE_CONCURRENCY_LIMIT = 32;
+
+export interface PipelineConcurrencySettings {
+  defaultMaxConcurrent: number;
+  perMachineLimits: Record<string, number>;
+  updatedAt: string;
+}
+
+export interface PipelineConcurrencyPatch {
+  defaultMaxConcurrent?: number;
+  /** Map of host alias -> integer limit (1..32), or null/0 to remove custom override and fall back to defaultMaxConcurrent. */
+  perMachineLimits?: Record<string, number | null>;
+}
+
+export interface MachineConcurrencySlotInfo {
+  machine: string;
+  limit: number;
+  activeCount: number;
+  queuedCount: number;
+  availableSlots: number;
+  isCustomLimit: boolean;
+}
+
+export interface PipelineConcurrencySnapshot {
+  settings: PipelineConcurrencySettings;
+  totalActive: number;
+  totalQueued: number;
+  machines: MachineConcurrencySlotInfo[];
 }
 
 export type RepoMatchSource = "explicit" | "project_exact" | "content_match" | "fallback";
@@ -492,6 +528,14 @@ export interface ResolvedRepoCandidate {
   reason: string;
 }
 
+export interface AvailableRepoOption {
+  name: string;
+  repoPath: string;
+  remoteSlug?: string | null;
+  description?: string;
+  isFallback?: boolean;
+}
+
 export interface TaskRepoResolution {
   repoPath: string | null;
   repoName: string | null;
@@ -499,6 +543,29 @@ export interface TaskRepoResolution {
   reason: string;
   matchedTerms: string[];
   candidates: ResolvedRepoCandidate[];
+}
+
+export interface ReviseTaskRequest {
+  instruction?: string;
+  targetProject?: string | null;
+  targetRepoPath?: string | null;
+  mode?: "agent_home" | "local_cli";
+}
+
+export interface ReviseTaskResult {
+  ok: true;
+  task: Record<string, unknown>;
+  stage: PipelineStage;
+  providerUsed: "agent_home" | "local_pm_cli" | "heuristic";
+  botName: string;
+  fallbackReason?: string | null;
+  summary: string;
+  changes: {
+    projectChanged: boolean;
+    titleChanged: boolean;
+    descriptionChanged: boolean;
+    cwdChanged: boolean;
+  };
 }
 
 export interface TaskPipelineMetadata {

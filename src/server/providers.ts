@@ -1,6 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
+import {
+  DEFAULT_MACHINE_CONCURRENCY_LIMIT,
+  MAX_MACHINE_CONCURRENCY_LIMIT,
+  MIN_MACHINE_CONCURRENCY_LIMIT,
+} from "../execution-pipeline-types.ts";
 import type {
   ProviderHealthEntry,
   ProvidersConfig,
@@ -36,7 +41,7 @@ export const DEFAULT_DISTRIBUTION_CHANNELS = [
 const patchSchema = z.object({
   system: z
     .object({
-      maxConcurrentAgents: z.number().int().min(1).max(16).optional(),
+      maxConcurrentAgents: z.number().int().min(MIN_MACHINE_CONCURRENCY_LIMIT).max(MAX_MACHINE_CONCURRENCY_LIMIT).optional(),
       agentLogDir: z.string().trim().min(1).max(300).optional(),
       protectedPaths: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
       patrolStaleDays: z.number().int().min(1).max(90).optional(),
@@ -119,7 +124,9 @@ const patchSchema = z.object({
 export function defaultProvidersConfig(): ProvidersConfig {
   return {
     system: {
-      maxConcurrentAgents: Math.max(1, Number(process.env.OPC_MAX_CONCURRENT_AGENTS ?? 3) || 3),
+      maxConcurrentAgents: Math.min(MAX_MACHINE_CONCURRENCY_LIMIT, Math.max(MIN_MACHINE_CONCURRENCY_LIMIT,
+        Math.trunc(Number(process.env.OPC_MAX_CONCURRENT_AGENTS ?? DEFAULT_MACHINE_CONCURRENCY_LIMIT)) || DEFAULT_MACHINE_CONCURRENCY_LIMIT,
+      )),
       agentLogDir: process.env.OPC_AGENT_LOG_DIR || "data/agent-logs",
       protectedPaths: [...DEFAULT_PROTECTED_PATHS],
       patrolStaleDays: Math.max(1, Number(process.env.OPC_PATROL_STALE_DAYS ?? 7) || 7),

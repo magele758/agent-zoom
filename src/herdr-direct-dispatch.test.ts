@@ -6,7 +6,11 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Hono } from "hono";
-import { extractTaskPipelineMetadata } from "./execution-pipeline-types.ts";
+import {
+  DEFAULT_MACHINE_CONCURRENCY_LIMIT,
+  extractTaskPipelineMetadata,
+  type PipelineConcurrencySnapshot,
+} from "./execution-pipeline-types.ts";
 import {
   buildHerdrTaskPrompt,
   detectTerminalScreenOutcome,
@@ -19,6 +23,7 @@ import {
   type DirectExecFn,
 } from "./server/herdr-direct-dispatch.ts";
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./server/execution-pipeline.ts";
+import { IntakeAgentService } from "./server/intake-agent.ts";
 import { ApiError } from "./server/logic.ts";
 import { TaskPlanningStore } from "./server/task-planning.ts";
 import type { StageHomeClient } from "./server/stage-home-client.ts";
@@ -956,4 +961,297 @@ test("readLiveStatus flags unmerged feature branch as awaiting_closeout and appl
     ["merge", "--no-edit", "docs/tsk_feat-gtm-readme"],
     ["branch", "-d", "docs/tsk_feat-gtm-readme"],
   ]);
+});
+
+test("defaultExecutorId persists in deliverySettings, updates scanExecutors immediately even on cache hit, and drives auto dispatch", async (t) => {
+  const { db, taskPlanning } = makeStore();
+  const repoDir = mkdtempSync(join(tmpdir(), "opc-default-exec-test-"));
+  t.after(() => rmSync(repoDir, { recursive: true, force: true }));
+
+  const spawnedCmds: string[][] = [];
+  const execFn: DirectExecFn = async (file, args) => {
+    if (file === "git") {
+      if (args.includes("rev-parse") && args.includes("--is-inside-work-tree")) return { stdout: "true\n", stderr: "" };
+      if (args.includes("rev-parse") && args.includes("HEAD")) return { stdout: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", stderr: "" };
+      if (args.includes("branch") && args.includes("--show-current")) return { stdout: "main\n", stderr: "" };
+      if (args.includes("status")) return { stdout: "", stderr: "" };
+      return { stdout: "", stderr: "" };
+    }
+    if (args[0] === "ls") return { stdout: "[]", stderr: "" };
+    if (args[0] === "run") {
+      spawnedCmds.push(args);
+      return { stdout: JSON.stringify({ address: "tdef1" }), stderr: "" };
+    }
+    return { stdout: "", stderr: "" };
+  };
+
+  let pipelineRef: ExecutionPipelineService | null = null;
+  const dispatchService = new HerdrDirectDispatchService({
+    taskPlanning,
+    execFn,
+    whichFn: (cmd) => (cmd === "claude" || cmd === "agy" || cmd === "codex" || cmd === "hc" ? `/usr/local/bin/${cmd}` : null),
+    resolveRepoPath: () => repoDir,
+    getDefaultExecutorId: () => pipelineRef?.getDeliverySettings().defaultExecutorId ?? null,
+  });
+  const pipeline = new ExecutionPipelineService({
+    db,
+    taskPlanning,
+    getExecutors: () => dispatchService.scanExecutors(false),
+  });
+  pipelineRef = pipeline;
+
+  // Initially null -> falls back to scan order (agent:claude)
+  assert.equal(pipeline.getDeliverySettings().defaultExecutorId, null);
+  const initialScan = await dispatchService.scanExecutors(false);
+  assert.equal(initialScan.defaultExecutorId, "agent:claude");
+
+  // Persist defaultExecutorId via HTTP PUT -> takes effect immediately on cached scanExecutors and board
+  const app = new Hono();
+  registerExecutionPipelineRoutes(app, pipeline, () => ({ id: "u1" }));
+  const putRes = await app.request("/api/opc/pipeline/delivery-settings", {
+    method: "PUT",
+    body: JSON.stringify({ defaultExecutorId: "agent:agy" }),
+  });
+  assert.equal(putRes.status, 200);
+  assert.equal(pipeline.getDeliverySettings().defaultExecutorId, "agent:agy");
+
+  const cachedScan = await dispatchService.scanExecutors(false);
+  assert.equal(cachedScan.defaultExecutorId, "agent:agy");
+
+  const board = await pipeline.getFourStageBoard();
+  assert.equal(board.defaultExecutorId, "agent:agy");
+  assert.equal(board.deliverySettings.defaultExecutorId, "agent:agy");
+
+  // Auto dispatch (no explicit executorId) picks agent:agy
+  const task = taskPlanning.createTask({ project: "demo", title: "Verify default executor dispatch", status: "todo" });
+  const dispatched = await dispatchService.dispatchTask(task.id);
+  assert.equal(dispatched.dispatch.executorId, "agent:agy");
+  assert.ok(spawnedCmds.at(-1)?.some((arg) => arg.includes("/usr/local/bin/agy")));
+
+  // Setting unavailable/offline default falls back cleanly to first available agent without crashing
+  pipeline.setDeliverySettings({ defaultExecutorId: "bot:offline_bot" });
+  const fallbackScan = await dispatchService.scanExecutors(false);
+  assert.equal(fallbackScan.defaultExecutorId, "agent:claude");
+
+  // Clearing with "auto" or null resets to null
+  pipeline.setDeliverySettings({ defaultExecutorId: "auto" });
+  assert.equal(pipeline.getDeliverySettings().defaultExecutorId, null);
+});
+
+function makeQueueFixture(t: TestContext) {
+  const { db, taskPlanning } = makeStore();
+  const cwd = mkdtempSync(join(tmpdir(), "opc-dispatch-queue-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const runs: string[][] = [];
+  const execFn: DirectExecFn = async (_file, args) => {
+    if (args[0] === "run") {
+      runs.push(args);
+      return { stdout: JSON.stringify({ address: `task${runs.length}` }), stderr: "" };
+    }
+    if (args[0] === "machine") return { stdout: "Ubuntu1 connected\nubuntu2 connected\n", stderr: "" };
+    return { stdout: "{}", stderr: "" };
+  };
+  let pipeline: ExecutionPipelineService;
+  const dispatch = new HerdrDirectDispatchService({
+    taskPlanning,
+    resolveRepoPath: () => cwd,
+    whichFn: (cmd) => cmd === "claude" ? "/usr/local/bin/claude" : null,
+    herdrAppBin: "/nonexistent/opc-herdr-app",
+    execFn,
+    getConcurrencyLimit: (machine) => pipeline.resolveMachineConcurrencyLimit(machine),
+  });
+  const updates: string[] = [];
+  pipeline = new ExecutionPipelineService({
+    db,
+    taskPlanning,
+    getExecutors: () => dispatch.scanExecutors(),
+    getFleetNodes: async () => [{
+      id: "fleet-machine", hostAlias: "fleet-machine", ip: null, os: null, online: false,
+      isLocal: false, executorKind: "ssh_tmux", load1: null, ncpu: null, memFreeMb: null,
+      gpus: [], availableClis: [], activeHflowJobs: 0,
+    }],
+    onConcurrencyChanged: async (settings) => {
+      await nextTurn();
+      updates.push(settings.updatedAt);
+    },
+    drainQueue: async () => {
+      assert.equal(updates.at(-1), pipeline.getConcurrencySettings().updatedAt);
+      return dispatch.drainDispatchQueue();
+    },
+  });
+  const app = new Hono();
+  app.onError((err, c) => c.json({ error: err.message }, err instanceof ApiError ? err.status as 400 : 500));
+  registerExecutionPipelineRoutes(app, pipeline, () => ({ id: "user" }));
+  const createTask = (title: string, priority = 5) => taskPlanning.createTask({ project: "demo", title, priority, status: "todo" });
+  const recordOf = (id: string) => {
+    const task = taskPlanning.getTask(id);
+    return extractTaskPipelineMetadata(task.metadata, task.sourceRef).directDispatch;
+  };
+  const patch = (value: unknown) => app.request("/api/opc/pipeline/concurrency", { method: "PATCH", body: JSON.stringify(value) });
+  return { db, taskPlanning, cwd, runs, dispatch, pipeline, updates, app, createTask, recordOf, patch };
+}
+
+test("parallel dispatches reserve slots and drain by priority then FIFO after completion or stop", async (t) => {
+  const { dispatch, runs, createTask, recordOf, patch } = makeQueueFixture(t);
+  assert.equal((await patch({ defaultMaxConcurrent: 2 })).status, 200);
+  const [one, two, early, late, urgent] = [
+    createTask("first slot"), createTask("second slot"), createTask("queue first"),
+    createTask("queue second"), createTask("queue urgent", 9),
+  ];
+  const dispatched = await Promise.all([one, two, early, late, urgent].map(({ id }) => dispatch.dispatchTask(id)));
+  assert.deepEqual(dispatched.map(({ dispatch }) => dispatch.status), ["running", "running", "queued", "queued", "queued"]);
+  assert.equal(dispatched[2].queued, true);
+  assert.equal(dispatched[2].task.status, "in_progress");
+  assert.equal(runs.length, 2);
+  assert.deepEqual([urgent, early, late].map(({ id }) => recordOf(id)?.queuePosition), [1, 2, 3]);
+  assert.equal((await dispatch.readLiveStatus(early.id)).status, "queued");
+  assert.equal(recordOf(early.id)?.queueHost, "local");
+  assert.equal(recordOf(early.id)?.queueLimit, 2);
+
+  await dispatch.markDone(one.id);
+  await dispatch.drainDispatchQueue();
+  assert.equal(runs.length, 3);
+  assert.ok(runs[2].includes(`opc.task=${urgent.id}`));
+  assert.deepEqual([early, late].map(({ id }) => recordOf(id)?.queuePosition), [1, 2]);
+
+  await dispatch.stopTask(two.id);
+  await dispatch.drainDispatchQueue();
+  assert.equal(runs.length, 4);
+  assert.ok(runs[3].includes(`opc.task=${early.id}`));
+  assert.equal(recordOf(late.id)?.queuePosition, 1);
+
+  await dispatch.stopTask(late.id);
+  assert.equal((await dispatch.drainDispatchQueue()).remainingQueued, 0);
+  assert.equal(recordOf(late.id)?.status, "stopped");
+  assert.equal(runs.length, 4);
+});
+
+test("machine limits are independent and PATCH drains only the newly available machine slots", async (t) => {
+  const { createTask, patch, dispatch, recordOf, runs, pipeline } = makeQueueFixture(t);
+  assert.equal((await patch({ perMachineLimits: { LOCAL: 2, ubuntu1: 1 } })).status, 200);
+  const local = [createTask("local first"), createTask("local second"), createTask("local queued")];
+  const remote = [createTask("remote first"), createTask("remote queued")];
+  const remoteCwd = "/remote-only/workspaces/demo";
+  const remoteFlow = { host: " uBuntU1 ", cwd: remoteCwd, paths: "src/server/", skipAudit: true };
+  await Promise.all([
+    ...local.map(({ id }) => dispatch.dispatchTask(id)),
+    ...remote.map(({ id }) => dispatch.dispatchTask(id, { executorId: "agent:claude", herdrFlow: remoteFlow })),
+  ]);
+
+  assert.deepEqual(local.map(({ id }) => recordOf(id)?.status), ["running", "running", "queued"]);
+  assert.deepEqual(remote.map(({ id }) => recordOf(id)?.status), ["running", "queued"]);
+  assert.equal(runs.length, 3);
+  const remoteRun = runs.find((args) => args.includes(`opc.task=${remote[0].id}`))!;
+  assert.equal(remoteRun[remoteRun.indexOf("--on") + 1], "Ubuntu1");
+  assert.equal(remoteRun[remoteRun.indexOf("--cwd") + 1], remoteCwd);
+  assert.equal(recordOf(remote[0].id)?.baseSha, null);
+  assert.match(recordOf(remote[0].id)?.herdrTerminal ?? "", /^Ubuntu1\//);
+
+  const res = await patch({ perMachineLimits: { UBUNTU1: 2 } });
+  assert.equal(res.status, 200);
+  const snapshot = await res.json() as PipelineConcurrencySnapshot;
+  assert.equal(snapshot.totalActive, 4);
+  assert.equal(snapshot.totalQueued, 1);
+  assert.deepEqual(snapshot.machines.find(({ machine }) => machine === "Ubuntu1"), {
+    machine: "Ubuntu1", limit: 2, activeCount: 2, queuedCount: 0, availableSlots: 0, isCustomLimit: true,
+  });
+  assert.equal(recordOf(local[2].id)?.status, "queued");
+  assert.equal(recordOf(remote[1].id)?.executorId, "agent:claude");
+  assert.deepEqual(recordOf(remote[1].id)?.herdrFlowParams, { ...remoteFlow, host: "uBuntU1" });
+  assert.equal(runs.at(-1)?.[runs.at(-1)!.indexOf("--on") + 1], "Ubuntu1");
+  assert.equal((await pipeline.getFourStageBoard()).concurrency.totalQueued, 1);
+});
+
+test("concurrency API persists valid settings, reports machine slots, and resets individual overrides", async (t) => {
+  const { db, taskPlanning, patch, app, pipeline, updates } = makeQueueFixture(t);
+  const initial = await app.request("/api/opc/pipeline/concurrency");
+  assert.equal(initial.status, 200);
+  const initialSnapshot = await initial.json() as PipelineConcurrencySnapshot;
+  assert.equal(initialSnapshot.settings.defaultMaxConcurrent, DEFAULT_MACHINE_CONCURRENCY_LIMIT);
+  assert.deepEqual(initialSnapshot.machines.map(({ machine }) => machine), ["local", "Ubuntu1", "ubuntu2", "fleet-machine"]);
+
+  for (const value of [0, 33, 1.5, "2", null]) {
+    assert.equal((await patch({ defaultMaxConcurrent: value })).status, 400);
+  }
+  assert.equal((await patch({ perMachineLimits: { ubuntu1: 33 } })).status, 400);
+  assert.equal(updates.length, 0);
+
+  const saved = await patch({ defaultMaxConcurrent: 32, perMachineLimits: { " AUTO ": 3, win4090: 1, ubuntu1: 4 } });
+  assert.equal(saved.status, 200);
+  const reloaded = new ExecutionPipelineService({ db, taskPlanning });
+  assert.deepEqual(reloaded.getConcurrencySettings(), pipeline.getConcurrencySettings());
+  assert.deepEqual(reloaded.getConcurrencySettings().perMachineLimits, { local: 3, win4090: 1, ubuntu1: 4 });
+  assert.equal(reloaded.resolveMachineConcurrencyLimit(" auto "), 3);
+  assert.equal(reloaded.resolveMachineConcurrencyLimit("UBUNTU1"), 4);
+
+  assert.equal((await patch({ perMachineLimits: { win4090: null, ubuntu1: 0 } })).status, 200);
+  assert.equal(reloaded.resolveMachineConcurrencyLimit("win4090"), 32);
+  assert.equal(reloaded.resolveMachineConcurrencyLimit("Ubuntu1"), 32);
+  assert.deepEqual(reloaded.getConcurrencySettings().perMachineLimits, { local: 3 });
+  assert.equal(updates.length, 2);
+});
+
+test("the default limit defers Bot sends until a callback releases a slot", async () => {
+  const { taskPlanning } = makeStore();
+  const sent: string[] = [];
+  const homeClient = {
+    bots: async () => [{ id: "queue_bot", name: "Queue Bot" }],
+    send: async (_bot: string, prompt: string) => {
+      sent.push(prompt);
+      return { id: `send-${sent.length}`, status: "running" };
+    },
+  } as unknown as StageHomeClient;
+  const service = new HerdrDirectDispatchService({
+    taskPlanning,
+    homeClient,
+    whichFn: () => null,
+    execFn: async () => ({ stdout: "", stderr: "" }),
+  });
+  const tasks = Array.from({ length: DEFAULT_MACHINE_CONCURRENCY_LIMIT + 1 }, (_, index) =>
+    taskPlanning.createTask({ project: "demo", title: `Bot task ${index}`, status: "todo" }));
+  const result = await Promise.all(tasks.map(({ id }) => service.dispatchTask(id, { executorId: "bot:queue_bot" })));
+  assert.equal(result.at(-1)?.queued, true);
+  assert.equal(sent.length, DEFAULT_MACHINE_CONCURRENCY_LIMIT);
+  const token = /Authorization: Bearer ([a-f0-9]{48})/.exec(sent[0])?.[1];
+  assert.ok(token);
+  await service.handleCallback(tasks[0].id, token, { event: "completed" });
+  await service.drainDispatchQueue();
+  assert.equal(sent.length, tasks.length);
+  assert.match(sent.at(-1) ?? "", new RegExp(tasks.at(-1)!.id));
+});
+
+test("Intake keeps excess analyses in FIFO order and waits for queued jobs", async () => {
+  const { db, taskPlanning } = makeStore();
+  const started: string[] = [];
+  const release = new Map<string, () => void>();
+  const service = new IntakeAgentService({
+    db,
+    board: taskPlanning,
+    maxConcurrentIntakeJobs: 1,
+    providers: {
+      local_pm_cli: {
+        kind: "local_pm_cli",
+        isAvailable: async () => true,
+        converse: async () => ({ reply: "", proposal: null, botName: "test CLI" }),
+        analyzeForTodos: async ({ text }) => {
+          started.push(text);
+          await new Promise<void>((resolve) => release.set(text, resolve));
+          return { summary: text, todos: [], botName: "test CLI" };
+        },
+      },
+    },
+  });
+  const texts = ["Analyze first", "Analyze second", "Analyze third"];
+  const jobs = await Promise.all(texts.map((text) => service.submitToTodo("user", { mode: "local_cli", text })));
+  await nextTurn();
+  assert.deepEqual(started, texts.slice(0, 1));
+  assert.deepEqual(jobs.map(({ job }) => job.status), ["analyzing", "analyzing", "analyzing"]);
+  const last = service.waitForJob(jobs[2].job.id);
+  for (let index = 0; index < jobs.length; index += 1) {
+    assert.deepEqual(started, texts.slice(0, index + 1));
+    release.get(texts[index])!();
+    assert.equal((await service.waitForJob(jobs[index].job.id))?.status, "done");
+    await nextTurn();
+  }
+  assert.equal((await last)?.status, "done");
 });

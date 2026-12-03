@@ -306,6 +306,63 @@ test("Regression F3: TaskRepoMatcher + rebindTodoRepos + HerdrDirectDispatch rou
       });
     }
     assert.ok(performance.now() - tPerf < 200, "TaskRepoMatcher 100 resolutions exceeded 200ms budget");
+
+    // Inline config edit (project/title/description/clearExplicitCwd) + Bot revise roundtrip
+    const lockedTask = fx.board.createTask({
+      project: "my-raw-agent-sdk",
+      title: "**旧噪声标题**",
+      description: "- [ ] 噪声1\n- [ ] 噪声2",
+      metadata: { pipeline: { herdrFlow: { cwd: harnessRepo } } },
+    });
+    const pipelineWithRevise = new ExecutionPipelineService({
+      db: fx.store.db,
+      taskPlanning: fx.board,
+      listAvailableRepos: () => matcher.listCatalog(),
+      resolveTaskRepo: (task, explicitCwd) =>
+        matcher.resolveForTask({ project: task.project, title: task.title, description: task.description, explicitCwd }),
+      reviseTaskWithBot: async ({ targetProject }) => ({
+        project: targetProject || "herdr-flow",
+        repoPath: hflowRepo,
+        title: "重构 hflow 盲审证据锚点输出",
+        description: "在 herdr-flow 仓库中统一补齐 exit_code 与测试输出摘要锚点。",
+        verifyCommand: "pytest -q",
+        priority: 9,
+        complexity: "medium",
+        riskTier: "low",
+        formation: "pair",
+        providerUsed: "agent_home",
+        botName: "Super Bot",
+        fallbackReason: null,
+        summary: "已改绑 herdr-flow 并重写可执行摘要",
+      }),
+    });
+    const editApp = new Hono();
+    registerExecutionPipelineRoutes(editApp, pipelineWithRevise, requireUser);
+
+    const patchRes = await editApp.request(`/api/opc/pipeline/tasks/${lockedTask.id}/config`, {
+      method: "PATCH",
+      headers: { "x-test-user": "founder", "content-type": "application/json" },
+      body: JSON.stringify({ project: "herdr-flow", title: "手动改标题", clearExplicitCwd: true }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(fx.board.getTask(lockedTask.id).project, "herdr-flow");
+    assert.equal(fx.board.getTask(lockedTask.id).title, "手动改标题");
+    assert.equal(extractTaskPipelineMetadata(fx.board.getTask(lockedTask.id).metadata).herdrFlow?.cwd, undefined);
+
+    const reviseRes = await editApp.request(`/api/opc/pipeline/tasks/${lockedTask.id}/revise`, {
+      method: "POST",
+      headers: { "x-test-user": "founder", "content-type": "application/json" },
+      body: JSON.stringify({ instruction: "归到 herdr-flow 并精简摘要", targetProject: "herdr-flow" }),
+    });
+    assert.equal(reviseRes.status, 200);
+    const revisedBody = (await reviseRes.json()) as { botName: string; changes: { titleChanged: boolean } };
+    assert.equal(revisedBody.botName, "Super Bot");
+    assert.equal(revisedBody.changes.titleChanged, true);
+    assert.equal(fx.board.getTask(lockedTask.id).title, "重构 hflow 盲审证据锚点输出");
+    assert.equal(fx.board.getTask(lockedTask.id).verifyCommand, "pytest -q");
+
+    const boardWithCatalog = await pipelineWithRevise.getFourStageBoard();
+    assert.ok((boardWithCatalog.availableRepos?.length ?? 0) >= 4);
   } finally {
     fx.cleanup();
   }

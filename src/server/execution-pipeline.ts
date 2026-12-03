@@ -6,9 +6,12 @@
 import type { Context, Hono } from "hono";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  DEFAULT_MACHINE_CONCURRENCY_LIMIT,
   DELIVERY_CLOSEOUT_MODES,
   DELIVERY_QUALITY_GATES,
   FORMATION_MODES,
+  MAX_MACHINE_CONCURRENCY_LIMIT,
+  MIN_MACHINE_CONCURRENCY_LIMIT,
   PIPELINE_STAGES,
   REPO_CLOSEOUT_OVERRIDES,
   REPO_QUALITY_GATE_OVERRIDES,
@@ -19,6 +22,7 @@ import {
   isArchivedTaskStatus,
   isCompletedFinishStatus,
   mapTaskStatusToPipelineStage,
+  type AvailableRepoOption,
   type CloseoutPolicyMode,
   type CloseoutState,
   type DeliveryCloseoutMode,
@@ -28,12 +32,17 @@ import {
   type HerdrCloseoutMode,
   type HerdrFlowDispatchParams,
   type HflowExecutionSnapshot,
+  type PipelineConcurrencyPatch,
+  type PipelineConcurrencySettings,
+  type PipelineConcurrencySnapshot,
   type PipelineDeliverySettings,
   type PipelineExecutorOption,
   type PipelineStage,
   type QaAuditState,
   type RepoCloseoutOverride,
   type RepoQualityGateOverride,
+  type ReviseTaskRequest,
+  type ReviseTaskResult,
   type TaskComplexity,
   type TaskOriginSource,
   type TaskPipelineMetadata,
@@ -43,9 +52,15 @@ import {
 } from "../execution-pipeline-types.ts";
 import type { PlanningTask } from "../task-planning-types.ts";
 import type { ReferenceRepoContext } from "../unified-dispatch-types.ts";
-import { sanitizeHerdrFlowParams, type ExecutorScanResult } from "./herdr-direct-dispatch.ts";
+import {
+  listScheduledDirectDispatches,
+  normalizeDispatchMachine,
+  sanitizeHerdrFlowParams,
+  type ExecutorScanResult,
+} from "./herdr-direct-dispatch.ts";
 import { isUmbrellaProjectName } from "./task-repo-matcher.ts";
 import { ApiError } from "./logic.ts";
+import { submitAuth } from "./workflow/http.ts";
 import type { TaskPlanningStore } from "./task-planning.ts";
 
 const FINISH_CAP = 40;
@@ -231,6 +246,29 @@ export interface ExecutionPipelineDeps {
   getExecutors?: () => Promise<ExecutorScanResult>;
   resolveRepoPath?: (project: string) => string | null;
   resolveTaskRepo?: (task: PlanningTask, explicitCwd?: string | null) => TaskRepoResolution | null;
+  listAvailableRepos?: () => AvailableRepoOption[];
+  reviseTaskWithBot?: (input: {
+    task: PlanningTask;
+    instruction?: string;
+    targetProject?: string | null;
+    targetRepoPath?: string | null;
+    targetRepoDescription?: string | null;
+    mode?: "agent_home" | "local_cli";
+  }) => Promise<{
+    project: string;
+    repoPath: string | null;
+    title: string;
+    description: string;
+    verifyCommand: string;
+    priority: number;
+    complexity: TaskComplexity;
+    riskTier: TaskRiskTier;
+    formation: FormationMode;
+    providerUsed: "agent_home" | "local_pm_cli" | "heuristic";
+    botName: string;
+    fallbackReason: string | null;
+    summary: string;
+  }>;
   getGtmStatus?: () => unknown;
   startDesign?: (taskId: string) => Promise<unknown>;
   launchWorking?: (
@@ -247,6 +285,8 @@ export interface ExecutionPipelineDeps {
   ) => Promise<unknown>;
   cleanupTaskTab?: (taskId: string) => Promise<unknown> | unknown;
   onTaskFinished?: (taskId: string, task: PlanningTask) => Promise<void> | void;
+  onConcurrencyChanged?: (settings: PipelineConcurrencySettings) => Promise<void> | void;
+  drainQueue?: () => Promise<unknown>;
 }
 
 export interface AdmitTaskInput {
@@ -295,6 +335,12 @@ export interface AdvanceTaskResult {
 }
 
 export interface UpdatePipelineConfigPatch {
+  project?: string;
+  title?: string;
+  description?: string;
+  verifyCommand?: string | null;
+  priority?: number;
+  clearExplicitCwd?: boolean;
   complexity?: TaskComplexity;
   riskTier?: TaskRiskTier;
   formation?: FormationMode;
@@ -347,7 +393,9 @@ export interface FourStageBoard {
   finishLimit: 40 | null;
   finishCapped: boolean;
   projects: string[];
+  availableRepos?: AvailableRepoOption[];
   deliverySettings: PipelineDeliverySettings;
+  concurrency: PipelineConcurrencySnapshot;
   repoPolicies: RepoCloseoutPolicyRecord[];
   fleetNodes: FleetNodeSummary[];
   executors?: PipelineExecutorOption[];
@@ -419,6 +467,18 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     return value as Record<string, unknown>;
   }
   return null;
+}
+
+function isMachineConcurrencyLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) &&
+    value >= MIN_MACHINE_CONCURRENCY_LIMIT && value <= MAX_MACHINE_CONCURRENCY_LIMIT;
+}
+
+function requireMachineConcurrencyLimit(value: unknown, field: string): number {
+  if (!isMachineConcurrencyLimit(value)) {
+    throw new ApiError(400, "invalid_concurrency_limit", `${field} 必须是 ${MIN_MACHINE_CONCURRENCY_LIMIT}–${MAX_MACHINE_CONCURRENCY_LIMIT} 的整数`);
+  }
+  return value;
 }
 
 function anyMatch(text: string, patterns: readonly RegExp[]): boolean {
@@ -716,6 +776,8 @@ function minimalExecution(
 }
 
 export class ExecutionPipelineService {
+  private concurrencyChanged?: Promise<void>;
+
   constructor(private readonly deps: ExecutionPipelineDeps) {
     this.deps.db.exec(`CREATE TABLE IF NOT EXISTS opc_repo_policies (
   repo TEXT PRIMARY KEY,
@@ -736,6 +798,120 @@ export class ExecutionPipelineService {
   default_verify_command TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
 )`);
+  }
+
+  getConcurrencySettings(): PipelineConcurrencySettings {
+    const defaults = { defaultMaxConcurrent: DEFAULT_MACHINE_CONCURRENCY_LIMIT, perMachineLimits: {}, updatedAt: "" };
+    const row = this.deps.db
+      .prepare(`SELECT key, value_json, updated_at FROM opc_pipeline_settings WHERE key = ?`)
+      .get("concurrency") as PipelineSettingRow | undefined;
+    if (!row || typeof row.value_json !== "string") return defaults;
+    try {
+      const parsed = asRecord(JSON.parse(row.value_json));
+      if (!parsed) return defaults;
+      const overrides = Object.entries(asRecord(parsed.perMachineLimits) ?? {}).flatMap(([host, limit]) =>
+        host.trim() && isMachineConcurrencyLimit(limit) ? [[normalizeDispatchMachine(host), limit] as const] : []);
+      return {
+        defaultMaxConcurrent: isMachineConcurrencyLimit(parsed.defaultMaxConcurrent) ? parsed.defaultMaxConcurrent : defaults.defaultMaxConcurrent,
+        perMachineLimits: Object.fromEntries(overrides),
+        updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  setConcurrencySettings(patch: PipelineConcurrencyPatch): PipelineConcurrencySettings {
+    const current = this.getConcurrencySettings();
+    const defaultMaxConcurrent = patch.defaultMaxConcurrent === undefined ? current.defaultMaxConcurrent :
+      requireMachineConcurrencyLimit(patch.defaultMaxConcurrent, "defaultMaxConcurrent");
+    const overrides = new Map(Object.entries(current.perMachineLimits));
+    if (patch.perMachineLimits !== undefined) {
+      const limits = asRecord(patch.perMachineLimits);
+      if (!limits) throw new ApiError(400, "invalid_machine_limits", "perMachineLimits 必须是机器名到并发上限的对象");
+      for (const [host, value] of Object.entries(limits)) {
+        const alias = normalizeDispatchMachine(parseRequiredHost(host, "invalid_machine", "机器名"));
+        const previous = [...overrides.keys()].find((key) => key.toLowerCase() === alias.toLowerCase());
+        if (previous) overrides.delete(previous);
+        if (value === null || (typeof value === "number" && Number.isFinite(value) && value <= 0)) continue;
+        overrides.set(previous ?? alias, requireMachineConcurrencyLimit(value, alias));
+      }
+    }
+    const updatedAt = new Date().toISOString();
+    const next = { defaultMaxConcurrent, perMachineLimits: Object.fromEntries(overrides), updatedAt };
+    this.deps.db.prepare(
+      `INSERT INTO opc_pipeline_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    ).run("concurrency", JSON.stringify(next), updatedAt);
+    const onChanged = this.deps.onConcurrencyChanged;
+    if (onChanged) {
+      const changed = this.concurrencyChanged
+        ? this.concurrencyChanged.catch(() => {}).then(() => onChanged(next))
+        : (async () => { await onChanged(next); })();
+      this.concurrencyChanged = changed;
+      void changed.finally(() => {
+        if (this.concurrencyChanged === changed) this.concurrencyChanged = undefined;
+      }).catch(() => {});
+    }
+    return next;
+  }
+
+  resolveMachineConcurrencyLimit(machine: string): number {
+    const settings = this.getConcurrencySettings();
+    const alias = normalizeDispatchMachine(machine).toLowerCase();
+    const custom = Object.entries(settings.perMachineLimits).find(([name]) => name.toLowerCase() === alias);
+    return custom?.[1] ?? settings.defaultMaxConcurrent;
+  }
+
+  getConcurrencySnapshot(extraMachines: string[] = []): PipelineConcurrencySnapshot {
+    const settings = this.getConcurrencySettings();
+    const overrides = new Map(Object.entries(settings.perMachineLimits).map(([host, limit]) => [host.toLowerCase(), limit]));
+    const machines = new Map<string, { machine: string; activeCount: number; queuedCount: number }>();
+    const ensureMachine = (host: string) => {
+      const machine = normalizeDispatchMachine(host);
+      const key = machine.toLowerCase();
+      const info = machines.get(key) ?? { machine, activeCount: 0, queuedCount: 0 };
+      machines.set(key, info);
+      return info;
+    };
+    for (const host of ["local", ...extraMachines, ...Object.keys(settings.perMachineLimits)]) ensureMachine(host);
+    let totalActive = 0;
+    let totalQueued = 0;
+    for (const { dispatch, machine } of listScheduledDirectDispatches(this.deps.taskPlanning)) {
+      const info = ensureMachine(machine);
+      if (dispatch.status === "queued") {
+        info.queuedCount += 1;
+        totalQueued += 1;
+      } else {
+        info.activeCount += 1;
+        totalActive += 1;
+      }
+    }
+    return {
+      settings,
+      totalActive,
+      totalQueued,
+      machines: [...machines].map(([key, info]) => {
+        const custom = overrides.get(key);
+        const limit = custom ?? settings.defaultMaxConcurrent;
+        return { ...info, limit, availableSlots: Math.max(0, limit - info.activeCount), isCustomLimit: custom !== undefined };
+      }),
+    };
+  }
+
+  async readConcurrency(): Promise<PipelineConcurrencySnapshot> {
+    const [fleetNodes, { herdrMachines }] = await this.readExecutionTargets();
+    return this.getConcurrencySnapshot([...herdrMachines, ...fleetNodes.map((node) => node.hostAlias)]);
+  }
+
+  async updateConcurrency(patch: PipelineConcurrencyPatch): Promise<PipelineConcurrencySnapshot> {
+    this.setConcurrencySettings(patch);
+    try {
+      await this.concurrencyChanged;
+    } finally {
+      await this.deps.drainQueue?.();
+    }
+    return this.readConcurrency();
   }
 
   getDeliverySettings(): PipelineDeliverySettings {
@@ -1275,6 +1451,12 @@ export class ExecutionPipelineService {
   updateTaskPipelineConfig(taskId: string, patch: UpdatePipelineConfigPatch): PlanningTask {
     const id = this.requireTaskId(taskId);
     const body = requireJsonObject(patch);
+    const hasProject = body.project !== undefined;
+    const hasTitle = body.title !== undefined;
+    const hasDescription = body.description !== undefined;
+    const hasVerifyCommand = body.verifyCommand !== undefined;
+    const hasPriority = body.priority !== undefined;
+    const clearExplicitCwd = body.clearExplicitCwd === true;
     const hasComplexity = body.complexity !== undefined;
     const hasRisk = body.riskTier !== undefined;
     const hasFormation = body.formation !== undefined;
@@ -1284,8 +1466,38 @@ export class ExecutionPipelineService {
     const hasExecutor = body.executorId !== undefined;
     const hasHerdrFlow = body.herdrFlow !== undefined;
     const existing = this.deps.taskPlanning.getTask(id);
-    if (!hasComplexity && !hasRisk && !hasFormation && !hasHost && !hasSkip && !hasRounds && !hasExecutor && !hasHerdrFlow) {
+    if (
+      !hasProject &&
+      !hasTitle &&
+      !hasDescription &&
+      !hasVerifyCommand &&
+      !hasPriority &&
+      !clearExplicitCwd &&
+      !hasComplexity &&
+      !hasRisk &&
+      !hasFormation &&
+      !hasHost &&
+      !hasSkip &&
+      !hasRounds &&
+      !hasExecutor &&
+      !hasHerdrFlow
+    ) {
       return existing;
+    }
+    if (hasProject && (typeof body.project !== "string" || !body.project.trim())) {
+      throw new ApiError(400, "invalid_project", "project 必须是非空字符串");
+    }
+    if (hasTitle && (typeof body.title !== "string" || !body.title.trim())) {
+      throw new ApiError(400, "invalid_title", "title 必须是非空字符串");
+    }
+    if (hasDescription && typeof body.description !== "string") {
+      throw new ApiError(400, "invalid_description", "description 必须是字符串");
+    }
+    if (hasVerifyCommand && body.verifyCommand !== null && typeof body.verifyCommand !== "string") {
+      throw new ApiError(400, "invalid_verify_command", "verifyCommand 必须是字符串或 null");
+    }
+    if (hasPriority && (typeof body.priority !== "number" || !Number.isInteger(body.priority) || body.priority < 1 || body.priority > 10)) {
+      throw new ApiError(400, "invalid_priority", "priority 必须是 1–10 的整数");
     }
     if (hasComplexity && !isComplexity(body.complexity)) {
       throw new ApiError(400, "invalid_complexity", "complexity 必须是 simple、medium 或 complex");
@@ -1324,7 +1536,137 @@ export class ExecutionPipelineService {
       if (nextFlow?.host) pipeline.targetHost = nextFlow.host;
       else if (body.herdrFlow && !nextFlow?.host && !hasHost) pipeline.targetHost = "auto";
     }
-    return this.deps.taskPlanning.updateTask(id, { metadata: { ...meta, pipeline } });
+    if (clearExplicitCwd) {
+      const curFlow = asRecord(pipeline.herdrFlow);
+      if (curFlow && "cwd" in curFlow) {
+        const cleanedFlow = { ...curFlow };
+        delete cleanedFlow.cwd;
+        pipeline.herdrFlow = Object.keys(cleanedFlow).length > 0 ? cleanedFlow : null;
+      }
+    }
+    const taskPatch: Record<string, unknown> = { metadata: { ...meta, pipeline } };
+    if (hasProject) taskPatch.project = (body.project as string).trim();
+    if (hasTitle) taskPatch.title = (body.title as string).trim();
+    if (hasDescription) taskPatch.description = (body.description as string).trim();
+    if (hasVerifyCommand) taskPatch.verifyCommand = typeof body.verifyCommand === "string" ? body.verifyCommand.trim() : "";
+    if (hasPriority) taskPatch.priority = body.priority;
+    return this.deps.taskPlanning.updateTask(id, taskPatch);
+  }
+
+  listAvailableRepos(): AvailableRepoOption[] {
+    return this.deps.listAvailableRepos?.() ?? [];
+  }
+
+  async reviseTask(taskId: string, req: ReviseTaskRequest): Promise<ReviseTaskResult> {
+    const id = this.requireTaskId(taskId);
+    const existing = this.deps.taskPlanning.getTask(id);
+    const body = requireJsonObject(req ?? {});
+    const instruction = typeof body.instruction === "string" ? body.instruction.trim().slice(0, 2000) : "";
+    const targetProject = typeof body.targetProject === "string" ? body.targetProject.trim().slice(0, 120) : "";
+    const targetRepoPath = typeof body.targetRepoPath === "string" ? body.targetRepoPath.trim().slice(0, 500) : "";
+    const mode = body.mode === "local_cli" ? "local_cli" : "agent_home";
+
+    const repos = this.listAvailableRepos();
+    const matchedRepo =
+      (targetRepoPath ? repos.find((r) => r.repoPath === targetRepoPath) : undefined) ??
+      (targetProject ? repos.find((r) => r.name.toLowerCase() === targetProject.toLowerCase() || r.remoteSlug?.toLowerCase() === targetProject.toLowerCase()) : undefined);
+
+    const effectiveTargetProject = targetProject || matchedRepo?.name || null;
+    const effectiveTargetPath = targetRepoPath || matchedRepo?.repoPath || null;
+
+    let revised: {
+      project: string;
+      repoPath: string | null;
+      title: string;
+      description: string;
+      verifyCommand: string;
+      priority: number;
+      complexity: TaskComplexity;
+      riskTier: TaskRiskTier;
+      formation: FormationMode;
+      providerUsed: "agent_home" | "local_pm_cli" | "heuristic";
+      botName: string;
+      fallbackReason: string | null;
+      summary: string;
+    };
+
+    if (this.deps.reviseTaskWithBot) {
+      revised = await this.deps.reviseTaskWithBot({
+        task: existing,
+        instruction,
+        targetProject: effectiveTargetProject,
+        targetRepoPath: effectiveTargetPath,
+        targetRepoDescription: matchedRepo?.description ?? null,
+        mode,
+      });
+    } else {
+      const cleanTitle = existing.title.replace(/^\*\*|\*\*$/g, "").replace(/\*\*/g, "").trim() || existing.title;
+      revised = {
+        project: effectiveTargetProject || existing.project,
+        repoPath: effectiveTargetPath,
+        title: cleanTitle,
+        description: instruction ? `${instruction}\n\n${existing.description || cleanTitle}` : existing.description || cleanTitle,
+        verifyCommand: existing.verifyCommand || "",
+        priority: existing.priority,
+        complexity: "medium",
+        riskTier: "medium",
+        formation: "auto",
+        providerUsed: "heuristic",
+        botName: "规则订正",
+        fallbackReason: null,
+        summary: `已更新目标仓库为 ${effectiveTargetProject || existing.project}`,
+      };
+    }
+
+    const finalRepo =
+      (revised.repoPath ? repos.find((r) => r.repoPath === revised.repoPath) : undefined) ??
+      repos.find((r) => r.name.toLowerCase() === revised.project.toLowerCase() || r.remoteSlug?.toLowerCase() === revised.project.toLowerCase());
+    const finalProject = finalRepo?.name ?? revised.project;
+    const finalRepoPath = effectiveTargetPath || revised.repoPath || finalRepo?.repoPath || null;
+
+    const meta = asRecord(existing.metadata) ?? {};
+    const pipeline: Record<string, unknown> = { ...(asRecord(meta.pipeline) ?? {}) };
+    pipeline.complexity = revised.complexity;
+    pipeline.riskTier = revised.riskTier;
+    if (revised.formation && revised.formation !== "auto") pipeline.formation = revised.formation;
+    const existingFlow = { ...(asRecord(pipeline.herdrFlow) ?? {}) };
+    const existingCwd = typeof existingFlow.cwd === "string" ? existingFlow.cwd.trim() : "";
+    if (finalRepo && !targetRepoPath) {
+      // Bound cleanly to a known owned repo via project_exact — clear stale explicit cwd so chips stay active
+      delete existingFlow.cwd;
+    } else if (finalRepoPath && !finalRepo) {
+      existingFlow.cwd = finalRepoPath;
+    } else if (targetRepoPath && finalRepo) {
+      delete existingFlow.cwd;
+    }
+    pipeline.herdrFlow = Object.keys(existingFlow).length > 0 ? existingFlow : null;
+    pipeline.lastRevisedAt = new Date().toISOString();
+    pipeline.lastRevisedBy = revised.botName;
+
+    const updated = this.deps.taskPlanning.updateTask(id, {
+      project: finalProject,
+      title: revised.title,
+      description: revised.description,
+      verifyCommand: revised.verifyCommand,
+      priority: revised.priority,
+      metadata: { ...meta, pipeline },
+    });
+
+    return {
+      ok: true,
+      task: updated as unknown as Record<string, unknown>,
+      stage: mapTaskStatusToPipelineStage(updated.status, updated.metadata),
+      providerUsed: revised.providerUsed,
+      botName: revised.botName,
+      fallbackReason: revised.fallbackReason,
+      summary: revised.summary,
+      changes: {
+        projectChanged: updated.project !== existing.project,
+        titleChanged: updated.title !== existing.title,
+        descriptionChanged: updated.description !== existing.description,
+        cwdChanged: Boolean(finalRepoPath && finalRepoPath !== existingCwd),
+      },
+    };
   }
 
   async completePrAndFinish(taskId: string, opts?: CompletePrOptions): Promise<CompletePrResult> {
@@ -1525,42 +1867,7 @@ export class ExecutionPipelineService {
       total: stages.todo.length + stages.design.length + stages.working.length + finishAll.length + archived.length,
     };
 
-    const [fleetResult, execResult] = await Promise.all([
-      (async (): Promise<FleetNodeSummary[]> => {
-        if (!this.deps.getFleetNodes) return [];
-        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const probe = Promise.resolve(this.deps.getFleetNodes());
-          probe.catch(() => {});
-          const nodes = await Promise.race<FleetNodeSummary[] | null>([
-            probe,
-            new Promise<null>((resolve) => {
-              timeoutHandle = setTimeout(() => resolve(null), 400);
-              if (typeof timeoutHandle === "object" && "unref" in timeoutHandle) timeoutHandle.unref();
-            }),
-          ]);
-          return Array.isArray(nodes) ? nodes : [];
-        } catch {
-          return [];
-        } finally {
-          if (timeoutHandle) clearTimeout(timeoutHandle);
-        }
-      })(),
-      (async (): Promise<{ executors: PipelineExecutorOption[]; defaultExecutorId: string | null; herdrMachines: string[] }> => {
-        if (!this.deps.getExecutors) return { executors: [], defaultExecutorId: null, herdrMachines: [] };
-        try {
-          const scan = await this.deps.getExecutors();
-          return {
-            executors: Array.isArray(scan.executors) ? scan.executors : [],
-            defaultExecutorId: scan.defaultExecutorId ?? null,
-            herdrMachines: Array.isArray(scan.herdrMachines) ? scan.herdrMachines : [],
-          };
-        } catch {
-          return { executors: [], defaultExecutorId: null, herdrMachines: [] };
-        }
-      })(),
-    ]);
-    const fleetNodes = fleetResult;
+    const [fleetNodes, execResult] = await this.readExecutionTargets();
     const { executors, herdrMachines } = execResult;
     let defaultExecutorId = execResult.defaultExecutorId;
 
@@ -1602,7 +1909,9 @@ export class ExecutionPipelineService {
       finishLimit: hasBoardFilter ? null : FINISH_CAP,
       finishCapped,
       projects: this.deps.taskPlanning.listProjects(),
+      availableRepos: this.listAvailableRepos(),
       deliverySettings,
+      concurrency: this.getConcurrencySnapshot([...herdrMachines, ...fleetNodes.map((node) => node.hostAlias)]),
       repoPolicies: this.listRepoPolicies(),
       fleetNodes,
       executors,
@@ -1614,6 +1923,44 @@ export class ExecutionPipelineService {
         summary: autopilotSummary,
       },
     };
+  }
+
+  private async readExecutionTargets() {
+    return Promise.all([
+      (async (): Promise<FleetNodeSummary[]> => {
+        if (!this.deps.getFleetNodes) return [];
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const probe = Promise.resolve(this.deps.getFleetNodes());
+          probe.catch(() => {});
+          const nodes = await Promise.race<FleetNodeSummary[] | null>([
+            probe,
+            new Promise<null>((resolve) => {
+              timeoutHandle = setTimeout(() => resolve(null), 400);
+              if (typeof timeoutHandle === "object" && "unref" in timeoutHandle) timeoutHandle.unref();
+            }),
+          ]);
+          return Array.isArray(nodes) ? nodes : [];
+        } catch {
+          return [];
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        }
+      })(),
+      (async (): Promise<{ executors: PipelineExecutorOption[]; defaultExecutorId: string | null; herdrMachines: string[] }> => {
+        if (!this.deps.getExecutors) return { executors: [], defaultExecutorId: null, herdrMachines: [] };
+        try {
+          const scan = await this.deps.getExecutors();
+          return {
+            executors: Array.isArray(scan.executors) ? scan.executors : [],
+            defaultExecutorId: scan.defaultExecutorId ?? null,
+            herdrMachines: Array.isArray(scan.herdrMachines) ? scan.herdrMachines : [],
+          };
+        } catch {
+          return { executors: [], defaultExecutorId: null, herdrMachines: [] };
+        }
+      })(),
+    ]);
   }
 
   archiveTask(taskId: string): ArchiveTaskResult {
@@ -1931,10 +2278,12 @@ export function registerExecutionPipelineRoutes(
   app: Hono,
   service: ExecutionPipelineService,
   requireUser: (c: Context) => unknown,
+  submitToken?: string,
 ): void {
   const base = "/api/opc/pipeline";
+  const { permits } = submitAuth(submitToken);
   const guard = async (c: Context, next: () => Promise<void>) => {
-    requireUser(c);
+    if (!permits(c)) requireUser(c);
     c.header("Cache-Control", "no-store");
     await next();
   };
@@ -1950,6 +2299,13 @@ export function registerExecutionPipelineRoutes(
       includeSubtasks: includeRaw === "1" || includeRaw === "true",
     });
     return c.json(board);
+  });
+
+  app.get(`${base}/concurrency`, async (c) => c.json(await service.readConcurrency()));
+
+  app.patch(`${base}/concurrency`, async (c) => {
+    const patch = requireJsonObject(await readJsonBody(c)) as PipelineConcurrencyPatch;
+    return c.json(await service.updateConcurrency(patch));
   });
 
   app.post(`${base}/admit`, async (c) => {
@@ -1968,6 +2324,10 @@ export function registerExecutionPipelineRoutes(
     const body = requireJsonObject(await readJsonBody(c));
     const result = await service.batchTransitionStage(body.taskIds ?? body.ids, body.targetStage ?? body.stage);
     return c.json(result);
+  });
+
+  app.get(`${base}/repos`, (c) => {
+    return c.json({ repos: service.listAvailableRepos() });
   });
 
   app.post(`${base}/tasks/rebind-repos`, async (c) => {
@@ -1994,6 +2354,12 @@ export function registerExecutionPipelineRoutes(
     const body = requireJsonObject(await readJsonBody(c));
     const task = service.updateTaskPipelineConfig(c.req.param("id"), body as UpdatePipelineConfigPatch);
     return c.json({ task });
+  });
+
+  app.post(`${base}/tasks/:id/revise`, async (c) => {
+    const body = requireJsonObject(await readJsonBody(c, true));
+    const result = await service.reviseTask(c.req.param("id"), body as ReviseTaskRequest);
+    return c.json(result);
   });
 
   app.post(`${base}/tasks/:id/complete-pr`, async (c) => {

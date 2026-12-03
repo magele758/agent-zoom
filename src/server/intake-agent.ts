@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
@@ -45,6 +45,7 @@ const LOCAL_TIMEOUT_MS = 20_000;
 const LOCAL_SERVICE_TIMEOUT_MS = 25_000;
 const LOCAL_JOB_TIMEOUT_MS = 45_000;
 const STALE_JOB_MS = 180_000;
+const MAX_CONCURRENT_INTAKE_JOBS = 4;
 const AGENT_HOME_FALLBACK_REASON = "Agent Home 暂不可用，已自动切本地 PM CLI 接管";
 const CLI_ORDER = ["claude", "agy", "codex", "grok"] as const;
 const SCRUB_CLI_ENV_KEYS = [
@@ -194,6 +195,7 @@ export interface AgentHomeIntakeOptions {
 export interface IntakeAgentDeps {
   db: DatabaseSync;
   board: TaskPlanningStore;
+  maxConcurrentIntakeJobs?: number;
   homeClient?: StageHomeClient;
   providers?: Partial<Record<IntakeProviderKind, IntakeProvider>>;
   getDefaultExecutorId?: () => string | null;
@@ -1691,8 +1693,13 @@ export class IntakeAgentService {
   private readonly homeProvider: IntakeProvider;
   private readonly localProvider: IntakeProvider;
   private readonly inflightJobs = new Map<string, Promise<void>>();
+  private readonly analyzeQueue: Array<() => void> = [];
+  private readonly maxConcurrentIntakeJobs: number;
+  private activeAnalyzeJobs = 0;
 
   constructor(private readonly deps: IntakeAgentDeps) {
+    const limit = deps.maxConcurrentIntakeJobs ?? MAX_CONCURRENT_INTAKE_JOBS;
+    this.maxConcurrentIntakeJobs = Number.isInteger(limit) && limit > 0 ? limit : MAX_CONCURRENT_INTAKE_JOBS;
     this.ensureSchema();
     this.homeProvider = deps.providers?.agent_home ?? new AgentHomeIntakeProvider(deps.homeClient);
     this.localProvider =
@@ -2223,19 +2230,35 @@ export class IntakeAgentService {
       now,
     );
 
-    const jobPromise = this.runAnalyzeJob({
+    const params = {
       jobId,
       mode,
       text: parsed.text,
       projectHint: projectHint || undefined,
       executorId: executorId || null,
       priority: parsed.priority,
+    };
+    const jobPromise = new Promise<void>((resolve, reject) => {
+      this.analyzeQueue.push(() => this.runAnalyzeJob(params).then(resolve, reject));
     }).finally(() => {
       this.inflightJobs.delete(jobId);
+      this.activeAnalyzeJobs -= 1;
+      this.drainAnalyzeQueue();
     });
     this.inflightJobs.set(jobId, jobPromise);
+    void jobPromise.catch(() => {});
+    this.drainAnalyzeQueue();
 
     return { job: rowToJob(this.findJob(jobId)!) };
+  }
+
+  private drainAnalyzeQueue(): void {
+    while (this.activeAnalyzeJobs < this.maxConcurrentIntakeJobs) {
+      const start = this.analyzeQueue.shift();
+      if (!start) break;
+      this.activeAnalyzeJobs += 1;
+      start();
+    }
   }
 
   private async runAnalyzeJob(params: {
@@ -2365,6 +2388,154 @@ export class IntakeAgentService {
       `UPDATE opc_intake_jobs SET dismissed = 1, updated_at = ? WHERE id = ? AND owner_id = ?`,
     ).run(new Date().toISOString(), jobId.trim(), ownerId);
     return { ok: true };
+  }
+
+  /**
+   * Ask Agent Home Bot (or headless Local CLI fallback) to revise an existing
+   * task's project/repo binding, concise title, denoised summary/description,
+   * and verification command.
+   */
+  async reviseTask(input: {
+    task: {
+      id: string;
+      project: string;
+      title: string;
+      description?: string | null;
+      verifyCommand?: string | null;
+      priority?: number;
+    };
+    instruction?: string;
+    targetProject?: string | null;
+    targetRepoPath?: string | null;
+    targetRepoDescription?: string | null;
+    mode?: "agent_home" | "local_cli";
+  }): Promise<{
+    project: string;
+    repoPath: string | null;
+    title: string;
+    description: string;
+    verifyCommand: string;
+    priority: number;
+    complexity: TaskComplexity;
+    riskTier: TaskRiskTier;
+    formation: FormationMode;
+    providerUsed: "agent_home" | "local_pm_cli" | "heuristic";
+    botName: string;
+    fallbackReason: string | null;
+    summary: string;
+  }> {
+    const context = await this.readContext();
+    const rawTitle = input.task.title.trim();
+    const rawDesc = (input.task.description ?? "").trim();
+    const userInstruction = (input.instruction ?? "").trim();
+    const targetProject = input.targetProject?.trim() || "";
+    const targetRepoPath = input.targetRepoPath?.trim() || "";
+    const targetRepoDesc = input.targetRepoDescription?.trim() || "";
+
+    // Strip multi-item daily-review sibling checklist noise when building a cleaner summary
+    const cleanChecklistNoise = (title: string, desc: string): string => {
+      if (!desc) return "";
+      const lines = desc.split(/\r?\n/);
+      const checklistRe = /^\s*[-*]\s+\[[ xX]\]\s+/;
+      if (lines.filter((l) => checklistRe.test(l)).length < 2) return desc;
+      const needle = title.replace(/[`*_#：:]/g, "").trim().slice(0, 14).toLowerCase();
+      const kept = lines.filter((l) => !checklistRe.test(l) || (needle.length >= 4 && l.toLowerCase().includes(needle)));
+      return kept.join("\n").trim();
+    };
+    const cleanedDesc = cleanChecklistNoise(rawTitle, rawDesc);
+
+    const promptLines = [
+      "请订正以下已有 OPC OS 任务的目标项目、清晰标题、聚焦的任务摘要与可执行验收命令，只输出 1 条最精准的订正结果（todos 数组长度为 1）。",
+      `当前任务 ID：${input.task.id}`,
+      `当前所属项目：${input.task.project || "default"}`,
+      `原标题：${rawTitle}`,
+      cleanedDesc ? `原说明：\n${clip(cleanedDesc, 1600)}` : "原说明：（空或原为同批日报清单噪声，请根据标题与目标仓库补写清晰可执行摘要）",
+      input.task.verifyCommand?.trim() ? `原验收命令：${input.task.verifyCommand.trim()}` : "",
+      targetProject || targetRepoPath
+        ? `用户指定目标仓库：${targetProject || basename(targetRepoPath)}${targetRepoPath ? `（${targetRepoPath}）` : ""}${targetRepoDesc ? ` — ${targetRepoDesc}` : ""}。请把 project 设为此仓库，并结合该仓库职责重写任务摘要与验收方式。`
+        : "若当前项目/目录明显归属错误，请从已知项目列表中选择最匹配的自有开源仓库作为 project（仅在确实属于 OPC OS 自身或无特定匹配仓库时归到 opc-os）。",
+      userInstruction ? `用户订正要求：${userInstruction}` : "要求：去掉 Markdown 粗体/列表噪声，给出简洁标题（<=60字）、3-5 行结构化中文任务摘要（目标、改动范围、预期结果）和具体验收命令。",
+    ].filter(Boolean);
+
+    const promptText = promptLines.join("\n\n");
+    const projectHint = targetProject || (targetRepoPath ? basename(targetRepoPath) : undefined);
+    const primaryKind: IntakeProviderKind = input.mode === "local_cli" ? "local_pm_cli" : "agent_home";
+    const primary = primaryKind === "agent_home" ? this.homeProvider : this.localProvider;
+    const secondaryKind: IntakeProviderKind = primaryKind === "agent_home" ? "local_pm_cli" : "agent_home";
+    const secondary = secondaryKind === "agent_home" ? this.homeProvider : this.localProvider;
+
+    let providerUsed: "agent_home" | "local_pm_cli" | "heuristic" = primaryKind;
+    let fallbackReason: string | null = null;
+    let analysis: IntakeTodoAnalysisResult | null = null;
+
+    try {
+      const available = await primary.isAvailable().catch(() => false);
+      if (!available) throw new Error(`${primaryKind === "agent_home" ? "Agent Home" : "本地 CLI"} 当前不可用`);
+      analysis = await this.analyzeWithProvider(primary, {
+        text: promptText,
+        context,
+        projectHint,
+        timeoutMs: 55_000,
+      });
+    } catch (primaryErr) {
+      const reason = primaryErr instanceof Error ? primaryErr.message : "主分析通道失败";
+      try {
+        const secAvailable = await secondary.isAvailable().catch(() => false);
+        if (!secAvailable) throw new Error(`${secondaryKind === "agent_home" ? "Agent Home" : "本地 CLI"} 当前不可用`);
+        providerUsed = secondaryKind;
+        fallbackReason = `${primaryKind === "agent_home" ? "Agent Home" : "本地 CLI"} 不可用（${clip(reason, 80)}），已降级至${secondaryKind === "agent_home" ? " Agent Home" : "本地无头 CLI"}`;
+        analysis = await this.analyzeWithProvider(secondary, {
+          text: promptText,
+          context,
+          projectHint,
+          timeoutMs: 55_000,
+        });
+      } catch (secErr) {
+        providerUsed = "heuristic";
+        const secReason = secErr instanceof Error ? secErr.message : "备用通道失败";
+        fallbackReason = `Bot 与本地 CLI 暂不可用（${clip(reason, 60)} / ${clip(secReason, 60)}），已使用规则订正`;
+      }
+    }
+
+    const best = analysis?.todos?.[0];
+    const cleanTitle = (best?.title?.trim() || rawTitle.replace(/^\*\*|\*\*$/g, "").replace(/\*\*/g, "").trim()).slice(0, 160);
+    const nextProject = targetProject || best?.project?.trim() || input.task.project || "default";
+    const matchedCtx = knownProject(nextProject, context);
+    const nextRepoPath = targetRepoPath || matchedCtx?.repoPath || null;
+    const nextDescription =
+      best?.description?.trim() ||
+      [
+        userInstruction ? `订正说明：${userInstruction}` : "",
+        cleanedDesc || cleanTitle,
+        nextRepoPath ? `目标工作目录：${nextRepoPath}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+    const nextVerify = best?.verifyCommand?.trim() || input.task.verifyCommand?.trim() || "";
+    const nextPriority = best?.priority ?? input.task.priority ?? 6;
+    const nextComplexity: TaskComplexity = best?.complexity ?? "medium";
+    const nextRiskTier: TaskRiskTier = best?.riskTier ?? "medium";
+    const nextFormation: FormationMode = best?.formation ?? "auto";
+    const botName = analysis?.botName || (providerUsed === "heuristic" ? "规则订正" : "Agent Home");
+    const summary =
+      analysis?.summary?.trim() ||
+      `已按目标仓库 ${nextProject} 重新生成任务摘要${userInstruction ? "并应用你的订正要求" : ""}`;
+
+    return {
+      project: nextProject,
+      repoPath: nextRepoPath,
+      title: cleanTitle,
+      description: nextDescription,
+      verifyCommand: nextVerify,
+      priority: nextPriority,
+      complexity: nextComplexity,
+      riskTier: nextRiskTier,
+      formation: nextFormation,
+      providerUsed,
+      botName,
+      fallbackReason,
+      summary,
+    };
   }
 }
 

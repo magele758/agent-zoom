@@ -1,7 +1,7 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import type { ResolvedRepoCandidate, TaskRepoResolution } from "../execution-pipeline-types.ts";
+import type { AvailableRepoOption, ResolvedRepoCandidate, TaskRepoResolution } from "../execution-pipeline-types.ts";
 
 export interface TaskRepoProfile {
   name: string;
@@ -457,6 +457,18 @@ export class TaskRepoMatcher {
 
   getProfiles(forceRefresh = false): TaskRepoProfile[] {
     return this.getCompiledCache(forceRefresh).profiles;
+  }
+
+  listCatalog(forceRefresh = false): AvailableRepoOption[] {
+    return this.getProfiles(forceRefresh)
+      .map((p) => ({
+        name: p.name,
+        repoPath: p.repoPath,
+        remoteSlug: p.remoteSlug ?? null,
+        description: (p.description ?? "").replace(/\s+/g, " ").trim().slice(0, 120),
+        isFallback: Boolean(p.isFallback),
+      }))
+      .sort((a, b) => Number(Boolean(a.isFallback)) - Number(Boolean(b.isFallback)) || a.name.localeCompare(b.name));
   }
 
   resolveForTask(input: TaskRepoMatchInput): TaskRepoResolution {

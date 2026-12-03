@@ -402,3 +402,50 @@ test("Async submitToTodo routes through Agent Home, Orca-style headless CLI, and
     fx.cleanup();
   }
 });
+
+test("LocalPmCliIntakeProvider prioritizes configured defaultExecutorId when request uses auto", async () => {
+  const seenCommands: string[] = [];
+  const provider = new LocalPmCliIntakeProvider({
+    getDefaultExecutorId: () => "agent:agy",
+    execFn: async ({ command }) => {
+      seenCommands.push(command);
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          summary: "ok",
+          todos: [
+            {
+              project: "opc-os",
+              title: "验证默认执行者接入",
+              description: "默认优先走 agy",
+              verifyCommand: "npm test",
+              priority: 5,
+              complexity: "small",
+              riskTier: "low",
+              formation: "solo",
+              targetHost: "auto",
+              tags: [],
+            },
+          ],
+        }),
+        stderr: "",
+      };
+    },
+  });
+
+  const ctx = {
+    projects: [{ name: "opc-os", repoPath: process.cwd(), protectedRepo: false }],
+    activeTasks: [],
+    pendingEvolutionCount: 0,
+    gtmSummaryNote: "",
+    availableAgents: [],
+    fleetNodes: [],
+  };
+
+  await provider.analyzeForTodos({ text: "给执行者加上默认设置", context: ctx, executorId: null });
+  assert.equal(seenCommands[0], "agy");
+
+  // Explicit per-request executorId still overrides global default
+  await provider.analyzeForTodos({ text: "用 codex 拆解", context: ctx, executorId: "agent:codex" });
+  assert.equal(seenCommands[1], "codex");
+});
