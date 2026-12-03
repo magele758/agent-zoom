@@ -266,12 +266,65 @@ test("CLI check-diff --staged --strict enforces newly staged SIM entries for gov
   assert.equal(secondEditPass.code, 0, secondEditPass.stderr);
   assert.deepEqual(JSON.parse(secondEditPass.stdout).coveredBy, { "scripts/runner.mjs": ["evl_runner_2"] });
 
-  // Staged UTF-8 / space filename is parsed accurately via git -z without quotepath corruption
+  // Staged UTF-8 / space filename (including trailing space) is preserved accurately via git -z
   execFileSync("git", ["commit", "-q", "-m", "v2 runner"], { cwd: dir });
-  const utf8Path = "scripts/测试 runner.mjs";
+  const utf8Path = "scripts/测试 runner.mjs ";
   writeFileSync(join(dir, utf8Path), "console.log('utf8');\n", "utf8");
   execFileSync("git", ["add", utf8Path], { cwd: dir });
   const utf8Missing = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
   assert.equal(utf8Missing.code, 2);
   assert.deepEqual(JSON.parse(utf8Missing.stdout).uncoveredPaths, [utf8Path]);
+
+  // Corrupt unstaged working-tree ledger does NOT break --staged check against valid staged index
+  const recUtf8 = invoke(
+    [
+      "record",
+      "--id",
+      "evl_utf8_1",
+      "--target-kind",
+      "harness_script",
+      "--path",
+      utf8Path,
+      "--cluster",
+      "utf8-path",
+      "--problem",
+      "含中文和尾空格路径",
+      "--rationale",
+      "验证 -z 不裁切尾空格",
+      "--predicted",
+      "精准覆盖",
+      "--observed",
+      "已覆盖",
+      "--failure-title",
+      "path trimmed",
+      "--failure-trace",
+      "trimmed path mismatch",
+      "--model",
+      "gemini-4-neon",
+    ],
+    dir,
+  );
+  assert.equal(recUtf8.code, 0, recUtf8.stderr);
+  execFileSync("git", ["add", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
+  writeFileSync(join(dir, "docs/harness/evolution-ledger.jsonl"), "{corrupt unstaged json\n", "utf8");
+  const stagedIgnoresCorruptWorktree = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(stagedIgnoresCorruptWorktree.code, 0, stagedIgnoresCorruptWorktree.stderr);
+  assert.deepEqual(JSON.parse(stagedIgnoresCorruptWorktree.stdout).coveredBy, { [utf8Path]: ["evl_utf8_1"] });
+
+  // Restore clean worktree & commit, then verify: (1) timestamp-only edit cannot satisfy staged coverage,
+  // and (2) deleting a governed file ALSO requires ledger coverage!
+  execFileSync("git", ["checkout", "--", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "add utf8 script"], { cwd: dir });
+  execFileSync("git", ["rm", "-q", utf8Path], { cwd: dir });
+  const ledgerPath = join(dir, "docs/harness/evolution-ledger.jsonl");
+  const lines = execFileSync("git", ["show", "HEAD:docs/harness/evolution-ledger.jsonl"], { cwd: dir, encoding: "utf8" })
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  lines[lines.length - 1].updatedAt = "2026-12-03T11:59:59.000Z";
+  writeFileSync(ledgerPath, lines.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  execFileSync("git", ["add", "docs/harness/evolution-ledger.jsonl"], { cwd: dir });
+  const deletionAndTimestampOnly = invoke(["check-diff", "--staged", "--strict", "--json"], dir);
+  assert.equal(deletionAndTimestampOnly.code, 2);
+  assert.deepEqual(JSON.parse(deletionAndTimestampOnly.stdout).uncoveredPaths, [utf8Path]);
 });

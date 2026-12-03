@@ -421,11 +421,30 @@ test("syncFile preserves newer JSONL edits without clobbering and DDL translates
   assert.equal(translated.length, 4);
   assert.ok(translated.every((stmt) => stmt.kind === "sql" && stmt.sql.trim().length > 0));
 
-  // Same-timestamp divergent content triggers 409 evolution_sync_conflict instead of clobbering
+  // Same-timestamp divergent content (including Z vs +00:00 equivalent instant and createdAt diffs) triggers 409
   const conflictDisk = loadLedgerFile(ledgerFile);
   conflictDisk[0].observedOutcome = "相同时间戳但不同内容";
+  conflictDisk[0].updatedAt = "2026-12-03T05:00:00.000+00:00";
   saveLedgerFile(ledgerFile, conflictDisk);
   assert.throws(() => store.syncFile({ direction: "both" }), fails(409, "evolution_sync_conflict"));
+
+  // createdAt-only divergence at equal updatedAt also triggers 409
+  const createdConflictDisk = loadLedgerFile(ledgerFile);
+  createdConflictDisk[0].observedOutcome = "CLI 离线补录的最新实测结论";
+  createdConflictDisk[0].updatedAt = "2026-12-03T05:00:00.000Z";
+  createdConflictDisk[0].createdAt = "2026-12-03T03:00:00.000Z";
+  saveLedgerFile(ledgerFile, createdConflictDisk);
+  assert.throws(() => store.syncFile({ direction: "both" }), fails(409, "evolution_sync_conflict"));
+
+  // Direct export refuses to discard file-only entries
+  const cleanDisk = loadLedgerFile(ledgerFile);
+  cleanDisk[0].createdAt = "2026-12-03T04:00:00.000Z";
+  cleanDisk.push({
+    ...cleanDisk[0],
+    id: "evl_file_only_entry",
+  });
+  saveLedgerFile(ledgerFile, cleanDisk);
+  assert.throws(() => store.syncFile({ direction: "export" }), fails(409, "evolution_sync_conflict"));
 });
 
 test("strict ISO timestamps, backdated revalidations, non-live supersession, and active-only diff coverage", (t) => {
@@ -498,6 +517,34 @@ test("strict ISO timestamps, backdated revalidations, non-live supersession, and
       }),
     fails(409, "evolution_validation_inactive"),
   );
+
+  // updateOutcome cannot restore status="active" while a latest validation is still failing
+  assert.throws(
+    () =>
+      store.updateOutcome(live.id, {
+        observedOutcome: "trying to bypass failing revalidation",
+        status: "active",
+      }),
+    fails(409, "evolution_validation_unresolved"),
+  );
+
+  // record() with preloaded failing validation defaults to needs_revalidation and rejects explicit active
+  const preloadedFail = {
+    modelValidations: [
+      {
+        model: "gpt-6.2",
+        status: "fail",
+        observedOutcome: "preloaded failure",
+        verifiedAt: "2026-12-03T07:00:00.000Z",
+      },
+    ],
+  };
+  assert.throws(
+    () => store.record(sampleInput({ id: "evl_preloaded_active", status: "active", ...preloadedFail })),
+    fails(400, "evolution_status_invariant"),
+  );
+  const defaultedNeedsReval = store.record(sampleInput({ id: "evl_preloaded_default", ...preloadedFail }));
+  assert.equal(defaultedNeedsReval.entry.status, "needs_revalidation");
 });
 
 test("repository seeded docs/harness/evolution-ledger.jsonl is valid and free of high-severity conflicts", () => {

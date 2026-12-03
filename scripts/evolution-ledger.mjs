@@ -19,6 +19,7 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 export const DEFAULT_LEDGER_RELATIVE_PATH = "docs/harness/evolution-ledger.jsonl";
+export const MAX_MODEL_VALIDATIONS = 500;
 export const TARGET_KINDS = ["skill", "harness_script", "agents_rule", "hook", "prompt", "workflow"];
 export const ENTRY_STATUSES = ["active", "superseded", "reverted", "needs_revalidation"];
 export const VALIDATION_STATUSES = ["pass", "fail", "degraded"];
@@ -84,14 +85,13 @@ export const USAGE = `opc-os Skill / Harness 演化原因账本（Google SIM 四
 
 export function normalizeHarnessPath(raw) {
   if (typeof raw !== "string") throw new Error("目标路径必须为字符串");
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("\0")) throw new Error("目标路径不能为空或包含非法字符");
-  const slashed = trimmed.replaceAll("\\", "/");
-  if (slashed.startsWith("/") || /^[a-zA-Z]:\//.test(slashed) || isAbsolute(trimmed)) {
+  if (!raw || !raw.trim() || /[\0\r\n]/.test(raw)) throw new Error("目标路径不能为空或包含非法字符");
+  const slashed = raw.replaceAll("\\", "/");
+  if (slashed.startsWith("/") || /^[a-zA-Z]:\//.test(slashed) || isAbsolute(raw)) {
     throw new Error(`目标路径必须为仓库相对路径：${raw}`);
   }
   const stripped = slashed.replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
-  if (!stripped) throw new Error(`无效的目标路径：${raw}`);
+  if (!stripped || !stripped.trim()) throw new Error(`无效的目标路径：${raw}`);
   const segments = stripped.split("/");
   if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
     throw new Error(`目标路径不能包含目录穿越段：${raw}`);
@@ -184,8 +184,8 @@ function requiredIsoTimestamp(value, label) {
 function compareTimestamps(a, b) {
   const pa = Date.parse(a);
   const pb = Date.parse(b);
-  if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) {
-    return pa < pb ? -1 : 1;
+  if (Number.isFinite(pa) && Number.isFinite(pb)) {
+    return pa < pb ? -1 : pa > pb ? 1 : 0;
   }
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -258,11 +258,6 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
       optionalIsoTimestamp(raw.evalContext.verifiedAt, "evalContext.verifiedAt") ?? (observedOutcome ? now : null),
   };
 
-  const status = raw.status !== undefined ? requiredText(raw.status, 40, "status") : "active";
-  if (!ENTRY_STATUSES.includes(status)) {
-    throw new Error(`status 仅支持：${ENTRY_STATUSES.join(", ")}`);
-  }
-
   const supersedesRaw = raw.supersedes ?? [];
   if (!Array.isArray(supersedesRaw)) throw new Error("supersedes 必须为数组");
   const supersedes = [...new Set(supersedesRaw.map((item) => requiredText(item, 80, "supersedes item")))];
@@ -273,6 +268,9 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
 
   const validationsRaw = raw.modelValidations ?? [];
   if (!Array.isArray(validationsRaw)) throw new Error("modelValidations 必须为数组");
+  if (validationsRaw.length > MAX_MODEL_VALIDATIONS) {
+    throw new Error(`modelValidations 最多允许 ${MAX_MODEL_VALIDATIONS} 条记录`);
+  }
   const modelValidations = validationsRaw.map((item, idx) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new Error(`modelValidations[${idx}] 必须为对象`);
@@ -289,6 +287,20 @@ export function validateEntry(raw, { requireTimestamps = false } = {}) {
       verifiedAt: requiredIsoTimestamp(item.verifiedAt, `modelValidations[${idx}].verifiedAt`),
     };
   });
+
+  const hasFailingValidation = hasLatestValidationFailure({ modelValidations });
+  let status;
+  if (raw.status !== undefined) {
+    status = requiredText(raw.status, 40, "status");
+    if (!ENTRY_STATUSES.includes(status)) {
+      throw new Error(`status 仅支持：${ENTRY_STATUSES.join(", ")}`);
+    }
+    if (!requireTimestamps && hasFailingValidation && status === "active") {
+      throw new Error("条目包含未解决的 fail/degraded 跨模型复验记录，不能以 active 状态入库");
+    }
+  } else {
+    status = hasFailingValidation ? "needs_revalidation" : "active";
+  }
 
   const createdAt = requireTimestamps
     ? requiredIsoTimestamp(raw.createdAt, "createdAt")
@@ -394,6 +406,13 @@ function latestValidationByModel(entry) {
     if (!prev || compareTimestamps(rec.verifiedAt, prev.verifiedAt) >= 0) latest.set(key, rec);
   }
   return latest;
+}
+
+function hasLatestValidationFailure(entry) {
+  for (const rec of latestValidationByModel(entry).values()) {
+    if (rec.status !== "pass") return true;
+  }
+  return false;
 }
 
 export function analyzeConflicts(entries, options = {}) {
@@ -549,7 +568,7 @@ export function analyzeConflicts(entries, options = {}) {
           recommendation: `切到 ${targetModel} 后，重跑故障用例「${entry.failureCase.title}」并用 validate 子命令登记复验。`,
         });
       }
-    } else if (entry.status === "needs_revalidation") {
+    } else if (entry.status === "needs_revalidation" || hasLatestValidationFailure(entry)) {
       const failingModels = [...latestMap.values()]
         .filter((v) => v.status !== "pass")
         .map((v) => `${v.model}(${v.status})`);
@@ -561,7 +580,7 @@ export function analyzeConflicts(entries, options = {}) {
         ruleKey: entry.ruleKey,
         problemCluster: entry.problemCluster,
         targetModel: null,
-        message: `条目 ${entry.id}（${entry.problemCluster}）已标记为 needs_revalidation${failingModels.length ? `（退化模型：${failingModels.join(", ")}）` : ""}。`,
+        message: `条目 ${entry.id}（${entry.problemCluster}）存在未解决的跨模型退化/复验告警${failingModels.length ? `（退化模型：${failingModels.join(", ")}）` : ""}。`,
         recommendation: `复验故障用例「${entry.failureCase.title}」，修复后登记 pass 或用新条目 supersedes。`,
       });
     }
@@ -571,7 +590,9 @@ export function analyzeConflicts(entries, options = {}) {
 }
 
 export function checkDiffCoverage(changedPaths, entries, options = {}) {
-  const uniquePaths = [...new Set(changedPaths.filter((p) => String(p).trim()).map((p) => normalizeHarnessPath(p)))];
+  const uniquePaths = [
+    ...new Set(changedPaths.filter((p) => typeof p === "string" && p.trim().length > 0).map((p) => normalizeHarnessPath(p))),
+  ];
   const governedPaths = [];
   const ignoredPaths = [];
   for (const p of uniquePaths) {
@@ -581,7 +602,7 @@ export function checkDiffCoverage(changedPaths, entries, options = {}) {
 
   const requiredSet = options.requiredEntryIds ? new Set(options.requiredEntryIds) : null;
   const eligible = entries.filter((entry) => {
-    if (entry.status !== "active") return false;
+    if (entry.status !== "active" || hasLatestValidationFailure(entry)) return false;
     if (requiredSet) return requiredSet.has(entry.id);
     return true;
   });
@@ -654,7 +675,7 @@ function readGitNullDelimited(repoRoot, gitArgs) {
     cwd: repoRoot,
     encoding: "utf8",
   });
-  return out.split("\0").map((s) => s.trim()).filter(Boolean);
+  return out.split("\0").filter((s) => s.length > 0);
 }
 
 function hasGitHead(repoRoot) {
@@ -681,12 +702,18 @@ function readGitBlob(repoRoot, spec) {
   }
 }
 
+function substantiveFingerprint(entry) {
+  const { createdAt: _c, updatedAt: _u, evalContext, ...rest } = entry;
+  const { verifiedAt: _v, ...restEval } = evalContext;
+  return JSON.stringify({ ...rest, evalContext: restEval });
+}
+
 function diffAddedOrUpdatedEntryIds(beforeEntries, afterEntries) {
-  const beforeMap = new Map(beforeEntries.map((e) => [e.id, JSON.stringify(e)]));
+  const beforeMap = new Map(beforeEntries.map((e) => [e.id, substantiveFingerprint(e)]));
   const changed = [];
   for (const entry of afterEntries) {
     const prev = beforeMap.get(entry.id);
-    if (!prev || prev !== JSON.stringify(entry)) {
+    if (!prev || prev !== substantiveFingerprint(entry)) {
       changed.push(entry.id);
     }
   }
@@ -706,6 +733,12 @@ function formatEntryHuman(entry) {
   ];
   if (entry.supersedes.length) lines.push(`  supersedes: ${entry.supersedes.join(", ")}`);
   return lines.join("\n");
+}
+
+function parsePathOption(value) {
+  if (!value) return [];
+  const raw = Array.isArray(value) ? value : [value];
+  return raw.filter((s) => typeof s === "string" && s.trim().length > 0);
 }
 
 function parseListOption(value) {
@@ -777,7 +810,7 @@ export function runCli(argv, io = {}) {
         rawInput = {
           ...(values.id ? { id: values.id } : {}),
           targetKind: values["target-kind"],
-          targetPaths: parseListOption(values.path),
+          targetPaths: parsePathOption(values.path),
           ruleKey: values["rule-key"] ?? null,
           problemCluster: values.cluster,
           problemDescription: values.problem,
@@ -878,6 +911,10 @@ export function runCli(argv, io = {}) {
       if (idx < 0) throw new Error(`找不到演化账本条目：${id}`);
       const now = new Date().toISOString();
       const current = entries[idx];
+      const nextStatus = values.status ?? current.status;
+      if (nextStatus === "active" && hasLatestValidationFailure(current)) {
+        throw new Error(`条目 ${id} 仍存在未解决的 fail/degraded 跨模型复验，无法直接置回 active`);
+      }
       const next = {
         ...current,
         observedOutcome,
@@ -886,7 +923,7 @@ export function runCli(argv, io = {}) {
           commitSha: commitSha ?? current.evalContext.commitSha,
           verifiedAt: now,
         },
-        status: values.status ?? current.status,
+        status: nextStatus,
         updatedAt: now,
       };
       entries[idx] = next;
@@ -933,7 +970,10 @@ export function runCli(argv, io = {}) {
       }
       const record = { model, status: vStatus, observedOutcome, verifyCommand, verifiedAt: now };
       const nextValidations = [...current.modelValidations, record];
-      const latestMap = latestValidationByModel({ ...current, modelValidations: nextValidations });
+      if (nextValidations.length > MAX_MODEL_VALIDATIONS) {
+        throw new Error(`单条目 modelValidations 最多保留 ${MAX_MODEL_VALIDATIONS} 条，请创建新演化条目 supersedes 本条目`);
+      }
+      const latestMap = latestValidationByModel({ modelValidations: nextValidations });
       const nextStatus = [...latestMap.values()].some((v) => v.status !== "pass") ? "needs_revalidation" : "active";
       const next = { ...current, modelValidations: nextValidations, status: nextStatus, updatedAt: now };
       entries[idx] = next;
@@ -1113,12 +1153,12 @@ export function runCli(argv, io = {}) {
       });
       const ledgerFile = resolve(cwd, values.file ?? resolve(repoRoot, DEFAULT_LEDGER_RELATIVE_PATH));
       const ledgerRelPath = relative(repoRoot, ledgerFile).replaceAll("\\", "/");
-      const explicitPaths = [...parseListOption(values.paths), ...parseListOption(values.path)];
+      const explicitPaths = [...parseListOption(values.paths), ...parsePathOption(values.path)];
       const modeCount = Number(Boolean(values.staged)) + Number(Boolean(values.base)) + Number(explicitPaths.length > 0);
       if (modeCount > 1) throw new Error("--staged、--base、--paths/--path 不能同时混用");
 
       let changedPaths = explicitPaths;
-      let entries = loadLedgerFile(ledgerFile);
+      let entries;
       let requiredEntryIds;
 
       const ledgerInRepo = !ledgerRelPath.startsWith("..") && !isAbsolute(ledgerRelPath);
@@ -1127,10 +1167,12 @@ export function runCli(argv, io = {}) {
         if (!ledgerInRepo && !values["allow-existing"]) {
           throw new Error("使用 --staged 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
         }
-        changedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"]);
+        changedPaths = readGitNullDelimited(repoRoot, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACDMR"]);
         if (ledgerInRepo) {
           const stagedLedgerText = readGitBlob(repoRoot, `:0:${ledgerRelPath}`);
           entries = stagedLedgerText ? parseLedgerJsonl(stagedLedgerText) : [];
+        } else {
+          entries = loadLedgerFile(ledgerFile);
         }
         if (!values["allow-existing"]) {
           const headLedgerText = ledgerInRepo ? readGitBlob(repoRoot, `HEAD:${ledgerRelPath}`) : "";
@@ -1141,7 +1183,8 @@ export function runCli(argv, io = {}) {
         if (!ledgerInRepo && !values["allow-existing"]) {
           throw new Error("使用 --base 校验新增条目时，账本 --file 必须位于当前 Git 仓库内（或显式传 --allow-existing）");
         }
-        const diffPaths = readGitNullDelimited(repoRoot, ["diff", "--name-only", "-z", "--diff-filter=ACMR", values.base]);
+        entries = loadLedgerFile(ledgerFile);
+        const diffPaths = readGitNullDelimited(repoRoot, ["diff", "--name-only", "-z", "--diff-filter=ACDMR", values.base]);
         const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
         changedPaths = [...diffPaths, ...untrackedPaths];
         if (!values["allow-existing"]) {
@@ -1150,10 +1193,11 @@ export function runCli(argv, io = {}) {
           requiredEntryIds = diffAddedOrUpdatedEntryIds(baseEntries, entries);
         }
       } else if (explicitPaths.length === 0) {
+        entries = loadLedgerFile(ledgerFile);
         const hasHead = hasGitHead(repoRoot);
         const diffPaths = hasHead
-          ? readGitNullDelimited(repoRoot, ["diff", "--name-only", "-z", "--diff-filter=ACMR", "HEAD"])
-          : readGitNullDelimited(repoRoot, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"]);
+          ? readGitNullDelimited(repoRoot, ["diff", "--name-only", "-z", "--diff-filter=ACDMR", "HEAD"])
+          : readGitNullDelimited(repoRoot, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACDMR"]);
         const untrackedPaths = readGitNullDelimited(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
         changedPaths = [...diffPaths, ...untrackedPaths];
         if (!values["allow-existing"]) {
@@ -1161,6 +1205,8 @@ export function runCli(argv, io = {}) {
           const headEntries = headLedgerText ? parseLedgerJsonl(headLedgerText) : [];
           requiredEntryIds = diffAddedOrUpdatedEntryIds(headEntries, entries);
         }
+      } else {
+        entries = loadLedgerFile(ledgerFile);
       }
 
       const result = checkDiffCoverage(changedPaths, entries, {

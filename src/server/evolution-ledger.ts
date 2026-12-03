@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -25,6 +25,7 @@ import { ApiError } from "./logic.ts";
 import { submitAuth } from "./workflow/http.ts";
 
 export const DEFAULT_LEDGER_RELATIVE_PATH = "docs/harness/evolution-ledger.jsonl";
+export const MAX_MODEL_VALIDATIONS = 500;
 
 const ENTRY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,79}$/;
 const RULE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,119}$/;
@@ -118,16 +119,15 @@ const storedModelValidationSchema = z.strictObject({
 });
 
 export function normalizeHarnessPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("\0")) {
+  if (!raw || !raw.trim() || /[\0\r\n]/.test(raw)) {
     throw new ApiError(400, "evolution_invalid_path", "目标路径不能为空或包含非法字符。");
   }
-  const slashed = trimmed.replaceAll("\\", "/");
-  if (slashed.startsWith("/") || /^[a-zA-Z]:\//.test(slashed) || isAbsolute(trimmed)) {
+  const slashed = raw.replaceAll("\\", "/");
+  if (slashed.startsWith("/") || /^[a-zA-Z]:\//.test(slashed) || isAbsolute(raw)) {
     throw new ApiError(400, "evolution_invalid_path", `目标路径必须为仓库相对路径：${raw}`);
   }
   const stripped = slashed.replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
-  if (!stripped) {
+  if (!stripped || !stripped.trim()) {
     throw new ApiError(400, "evolution_invalid_path", `无效的目标路径：${raw}`);
   }
   const segments = stripped.split("/");
@@ -139,7 +139,6 @@ export function normalizeHarnessPath(raw: string): string {
 
 const targetPathSchema = z
   .string()
-  .trim()
   .min(1)
   .max(260)
   .transform((value, ctx) => {
@@ -181,7 +180,7 @@ const baseEntrySchemaFields = {
     .max(20)
     .optional()
     .transform((items) => (items ? [...new Set(items)] : [])),
-  modelValidations: z.array(storedModelValidationSchema).max(50).optional(),
+  modelValidations: z.array(storedModelValidationSchema).max(MAX_MODEL_VALIDATIONS).optional(),
   author: z.string().trim().min(1).max(120).optional(),
   createdAt: nullableIsoTimestamp("createdAt"),
   updatedAt: nullableIsoTimestamp("updatedAt"),
@@ -205,7 +204,7 @@ const updateOutcomeSchema = z.strictObject({
 });
 
 const checkDiffSchema = z.strictObject({
-  changedPaths: z.array(z.string().trim().min(1).max(260)).max(500),
+  changedPaths: z.array(z.string().min(1).max(260)).max(500),
   requiredEntryIds: z.array(z.string().trim().regex(ENTRY_ID_RE)).max(100).optional(),
   includeTests: z.boolean().optional(),
 });
@@ -314,13 +313,13 @@ function hasSupersedesLink(closure: Map<string, Set<string>>, a: string, b: stri
 function compareTimestamps(a: string, b: string): number {
   const pa = Date.parse(a);
   const pb = Date.parse(b);
-  if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) {
-    return pa < pb ? -1 : 1;
+  if (Number.isFinite(pa) && Number.isFinite(pb)) {
+    return pa < pb ? -1 : pa > pb ? 1 : 0;
   }
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function latestValidationByModel(entry: EvolutionLedgerEntry): Map<string, ModelValidationRecord> {
+function latestValidationByModel(entry: Pick<EvolutionLedgerEntry, "modelValidations">): Map<string, ModelValidationRecord> {
   const latest = new Map<string, ModelValidationRecord>();
   for (const rec of entry.modelValidations) {
     const key = normalizeModelKey(rec.model);
@@ -330,6 +329,13 @@ function latestValidationByModel(entry: EvolutionLedgerEntry): Map<string, Model
     }
   }
   return latest;
+}
+
+function hasLatestValidationFailure(entry: Pick<EvolutionLedgerEntry, "modelValidations">): boolean {
+  for (const rec of latestValidationByModel(entry).values()) {
+    if (rec.status !== "pass") return true;
+  }
+  return false;
 }
 
 /**
@@ -505,7 +511,7 @@ export function analyzeEvolutionConflicts(
           recommendation: `切到 ${targetModel} 后，先重跑该条目的故障用例「${entry.failureCase.title}」并提交 model validation 记录。`,
         });
       }
-    } else if (entry.status === "needs_revalidation") {
+    } else if (entry.status === "needs_revalidation" || hasLatestValidationFailure(entry)) {
       const failingModels = [...latestMap.values()]
         .filter((v) => v.status !== "pass")
         .map((v) => `${v.model}(${v.status})`);
@@ -517,7 +523,7 @@ export function analyzeEvolutionConflicts(
         ruleKey: entry.ruleKey,
         problemCluster: entry.problemCluster,
         targetModel: null,
-        message: `条目 ${entry.id}（${entry.problemCluster}）已标记为 needs_revalidation${failingModels.length ? `（退化模型：${failingModels.join(", ")}）` : ""}。`,
+        message: `条目 ${entry.id}（${entry.problemCluster}）存在未解决的跨模型退化/复验告警${failingModels.length ? `（退化模型：${failingModels.join(", ")}）` : ""}。`,
         recommendation: `复验故障用例「${entry.failureCase.title}」，修复后补录 pass 复验或使用新条目 supersedes。`,
       });
     }
@@ -536,9 +542,8 @@ export function checkGovernedDiffCoverage(
 ): EvolutionDiffCheckResult {
   const normalizedAll: string[] = [];
   for (const raw of rawChangedPaths) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    normalizedAll.push(normalizeHarnessPath(trimmed));
+    if (!raw || !raw.trim()) continue;
+    normalizedAll.push(normalizeHarnessPath(raw));
   }
   const uniquePaths = [...new Set(normalizedAll)];
   const governedPaths: string[] = [];
@@ -554,7 +559,7 @@ export function checkGovernedDiffCoverage(
 
   const requiredSet = options.requiredEntryIds ? new Set(options.requiredEntryIds) : null;
   const eligibleEntries = entries.filter((entry) => {
-    if (entry.status !== "active") return false;
+    if (entry.status !== "active" || hasLatestValidationFailure(entry)) return false;
     if (requiredSet) return requiredSet.has(entry.id);
     return true;
   });
@@ -776,7 +781,7 @@ function rowToEntry(row: LedgerRow): EvolutionLedgerEntry {
 function sameCorePayload(
   existing: EvolutionLedgerEntry,
   next: EvolutionLedgerEntry,
-  explicitVerifiedAt: boolean,
+  options: { explicitVerifiedAt?: boolean; includeCreatedAt?: boolean } = {},
 ): boolean {
   const sorted = (arr: readonly string[]) => JSON.stringify([...arr].sort());
   return (
@@ -794,12 +799,18 @@ function sameCorePayload(
     (existing.evalContext.benchmarkOrSuite ?? null) === (next.evalContext.benchmarkOrSuite ?? null) &&
     (existing.evalContext.verifyCommand ?? null) === (next.evalContext.verifyCommand ?? null) &&
     (existing.evalContext.commitSha ?? null) === (next.evalContext.commitSha ?? null) &&
-    (!explicitVerifiedAt || (existing.evalContext.verifiedAt ?? null) === (next.evalContext.verifiedAt ?? null)) &&
+    (!options.explicitVerifiedAt || (existing.evalContext.verifiedAt ?? null) === (next.evalContext.verifiedAt ?? null)) &&
+    (!options.includeCreatedAt || existing.createdAt === next.createdAt) &&
     existing.status === next.status &&
     existing.author === next.author &&
     JSON.stringify(existing.modelValidations) === JSON.stringify(next.modelValidations) &&
     sorted(existing.supersedes) === sorted(next.supersedes)
   );
+}
+
+function fileContentHash(filePath: string): string | null {
+  if (!existsSync(filePath)) return null;
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
 export interface EvolutionLedgerStoreOptions {
@@ -914,6 +925,24 @@ export class EvolutionLedgerStore {
       throw new ApiError(400, "evolution_ledger_cycle", `条目 ${id} 不能 supersedes 自身。`);
     }
 
+    const normalizedValidations: ModelValidationRecord[] = (data.modelValidations ?? []).map((v) => ({
+      model: v.model,
+      status: v.status,
+      observedOutcome: v.observedOutcome,
+      verifyCommand: v.verifyCommand ?? null,
+      verifiedAt: v.verifiedAt,
+    }));
+    const hasFailingValidation = hasLatestValidationFailure({ modelValidations: normalizedValidations });
+    if (hasFailingValidation && data.status === "active") {
+      throw new ApiError(
+        400,
+        "evolution_status_invariant",
+        "条目包含未解决的 fail/degraded 跨模型复验记录，不能以 active 状态入库（请使用 needs_revalidation 或补录 pass）。",
+      );
+    }
+    const resolvedStatus: EvolutionEntryStatus =
+      data.status ?? (hasFailingValidation ? "needs_revalidation" : "active");
+
     const entry: EvolutionLedgerEntry = {
       id,
       targetKind: data.targetKind,
@@ -939,15 +968,9 @@ export class EvolutionLedgerStore {
         commitSha: data.evalContext.commitSha ?? null,
         verifiedAt: data.evalContext.verifiedAt ?? (data.observedOutcome ? now : null),
       },
-      status: data.status ?? "active",
+      status: resolvedStatus,
       supersedes: data.supersedes,
-      modelValidations: (data.modelValidations ?? []).map((v) => ({
-        model: v.model,
-        status: v.status,
-        observedOutcome: v.observedOutcome,
-        verifyCommand: v.verifyCommand ?? null,
-        verifiedAt: v.verifiedAt,
-      })),
+      modelValidations: normalizedValidations,
       author: data.author ?? "agent",
       createdAt: data.createdAt ?? now,
       updatedAt: data.updatedAt ?? now,
@@ -958,7 +981,7 @@ export class EvolutionLedgerStore {
     return this.atomic(() => {
       const existing = this.findRaw(id);
       if (existing) {
-        if (sameCorePayload(existing, entry, explicitVerifiedAt)) {
+        if (sameCorePayload(existing, entry, { explicitVerifiedAt })) {
           return { entry: existing, created: false };
         }
         throw new ApiError(409, "evolution_ledger_conflict", `条目 ID ${id} 已存在且内容不同。`);
@@ -1042,6 +1065,13 @@ export class EvolutionLedgerStore {
         verifiedAt: data.verifiedAt ?? now,
       };
       const nextStatus: EvolutionEntryStatus = data.status ?? current.status;
+      if (nextStatus === "active" && hasLatestValidationFailure(current)) {
+        throw new ApiError(
+          409,
+          "evolution_validation_unresolved",
+          `条目 ${id} 仍存在未解决的 fail/degraded 跨模型复验，无法直接置回 active（请先补录 pass 复验）。`,
+        );
+      }
       this.db
         .prepare(
           "UPDATE opc_evolution_ledger SET observed_outcome=?, eval_context_json=?, status=?, updated_at=? WHERE id=?",
@@ -1087,7 +1117,14 @@ export class EvolutionLedgerStore {
         verifiedAt: data.verifiedAt ?? now,
       };
       const nextValidations = [...current.modelValidations, record];
-      const latestMap = latestValidationByModel({ ...current, modelValidations: nextValidations });
+      if (nextValidations.length > MAX_MODEL_VALIDATIONS) {
+        throw new ApiError(
+          400,
+          "evolution_validation_limit",
+          `单条目 modelValidations 最多保留 ${MAX_MODEL_VALIDATIONS} 条，请创建新演化条目 supersedes 本条目。`,
+        );
+      }
+      const latestMap = latestValidationByModel({ modelValidations: nextValidations });
       const hasRemainingFailure = [...latestMap.values()].some((v) => v.status !== "pass");
       const nextStatus: EvolutionEntryStatus = hasRemainingFailure ? "needs_revalidation" : "active";
       this.db
@@ -1177,11 +1214,35 @@ export class EvolutionLedgerStore {
     let updated = 0;
     let skipped = 0;
     let exported = 0;
+    let totalInStore = 0;
 
-    if (direction === "import" || direction === "both") {
+    this.atomic(() => {
+      const initialHash = fileContentHash(this.ledgerFilePath);
       const fileEntries = loadLedgerFile(this.ledgerFilePath);
-      this.atomic(() => {
-        const existingMap = new Map(this.allEntries().map((e) => [e.id, e]));
+      const existingMap = new Map(this.allEntries().map((e) => [e.id, e]));
+
+      if (direction === "export") {
+        for (const item of fileEntries) {
+          const existing = existingMap.get(item.id);
+          if (!existing) {
+            throw new ApiError(
+              409,
+              "evolution_sync_conflict",
+              `账本文件存在数据库尚未收录的条目 ${item.id}，直接 export 会丢弃本地记录，请改用 direction='both' 合并。`,
+            );
+          }
+          const cmp = compareTimestamps(item.updatedAt, existing.updatedAt);
+          if (cmp > 0 || (cmp === 0 && !sameCorePayload(existing, item, { explicitVerifiedAt: true, includeCreatedAt: true }))) {
+            throw new ApiError(
+              409,
+              "evolution_sync_conflict",
+              `账本文件中的条目 ${item.id} 更新于数据库或存在同时间戳分歧，直接 export 会丢弃本地修改，请改用 direction='both' 处理。`,
+            );
+          }
+        }
+      }
+
+      if (direction === "import" || direction === "both") {
         const mergedMap = new Map(existingMap);
         for (const item of fileEntries) {
           const existing = existingMap.get(item.id);
@@ -1192,7 +1253,7 @@ export class EvolutionLedgerStore {
           const cmp = compareTimestamps(item.updatedAt, existing.updatedAt);
           if (cmp > 0) {
             mergedMap.set(item.id, item);
-          } else if (cmp === 0 && !sameCorePayload(existing, item, true)) {
+          } else if (cmp === 0 && !sameCorePayload(existing, item, { explicitVerifiedAt: true, includeCreatedAt: true })) {
             throw new ApiError(
               409,
               "evolution_sync_conflict",
@@ -1272,17 +1333,25 @@ export class EvolutionLedgerStore {
             );
           imported += 1;
         }
-      });
-    }
+      }
 
-    const all = this.allEntries();
-    if (direction === "export" || direction === "both") {
-      const ordered = [...all].sort(
-        (a, b) => compareTimestamps(a.createdAt, b.createdAt) || a.id.localeCompare(b.id),
-      );
-      saveLedgerFile(this.ledgerFilePath, ordered);
-      exported = ordered.length;
-    }
+      const all = this.allEntries();
+      totalInStore = all.length;
+      if (direction === "export" || direction === "both") {
+        if (fileContentHash(this.ledgerFilePath) !== initialHash) {
+          throw new ApiError(
+            409,
+            "evolution_sync_conflict",
+            "同步写入前检测到账本 JSONL 文件在外部被并发修改，已回滚本次同步以防覆盖。",
+          );
+        }
+        const ordered = [...all].sort(
+          (a, b) => compareTimestamps(a.createdAt, b.createdAt) || a.id.localeCompare(b.id),
+        );
+        saveLedgerFile(this.ledgerFilePath, ordered);
+        exported = ordered.length;
+      }
+    });
 
     return {
       direction,
@@ -1291,7 +1360,7 @@ export class EvolutionLedgerStore {
       updated,
       skipped,
       exported,
-      totalInStore: all.length,
+      totalInStore,
     };
   }
 }
