@@ -1,4 +1,10 @@
 import type { AgentExecutionHost } from "./dark-factory-types.ts";
+import type {
+  HerdrChildWorkerView,
+  HflowDeliverySummary,
+  HflowSlotHealthStatus,
+  UiVerifyGateSummary,
+} from "./hflow-v3-fusion-types.ts";
 import type { LoadBalanceStrategy, ReferenceRepoContext } from "./unified-dispatch-types.ts";
 
 /* ============================================================================
@@ -85,7 +91,7 @@ export const TASK_COMPLEXITY_LABELS: Record<TaskComplexity, string> = {
   complex: "复杂（进入 Design）",
 };
 
-export const TASK_RISK_TIERS = ["trivial", "low", "medium", "high"] as const;
+export const TASK_RISK_TIERS = ["trivial", "low", "medium", "high", "critical"] as const;
 export type TaskRiskTier = (typeof TASK_RISK_TIERS)[number];
 
 export const TASK_RISK_TIER_LABELS: Record<TaskRiskTier, string> = {
@@ -93,6 +99,7 @@ export const TASK_RISK_TIER_LABELS: Record<TaskRiskTier, string> = {
   low: "低风险（硬验+轻量审计）",
   medium: "中风险（硬验+异构审计）",
   high: "高风险/大改动（全量严审+熔断）",
+  critical: "核心关键（双裁判严审+硬门禁）",
 };
 
 export const TASK_ORIGIN_SOURCES = [
@@ -449,11 +456,14 @@ export interface DirectDispatchDeliveryInfo {
   commitSubject?: string | null;
   prUrl?: string | null;
   pendingRunId?: string | null;
+  activeRunId?: string | null;
   dirtyFiles?: string[];
   verifyPassed?: boolean | null;
   verifyOutput?: string | null;
   auditVerdict?: string | null;
   summary?: string | null;
+  deliveryEngine?: HflowDeliverySummary | null;
+  uiVerify?: UiVerifyGateSummary | null;
   checkedAt: string;
 }
 
@@ -470,6 +480,16 @@ export interface PipelineExecutorOption {
   trustStrategy?: string;
   launchMode?: "interactive_trusted" | "print_session";
   available: boolean;
+  slot?: string | null;
+  modelId?: string | null;
+  modelFamily?: string | null;
+  quotaBucket?: string | null;
+  pinned?: boolean;
+  reliability?: number | null;
+  degraded?: boolean;
+  healthStatus?: HflowSlotHealthStatus;
+  blockedReason?: string | null;
+  extraArgs?: string[];
 }
 
 /**
@@ -512,6 +532,7 @@ export interface DirectHerdrDispatchRecord {
   callbackTokenHash?: string | null;
   callbackUrl?: string | null;
   callbackEvents?: DirectCallbackEventRecord[];
+  activeRunId?: string | null;
   deliveryPolicy?: EffectiveDeliveryPolicy | null;
   delivery?: DirectDispatchDeliveryInfo | null;
   queueHost?: string | null;
@@ -534,6 +555,10 @@ export interface HerdrWorkspacePresence {
   spaceId: string | null;
   spaceName: string | null;
   checkedAt: string;
+  rawStatus?: string | null;
+  hidden?: boolean;
+  activeRunId?: string | null;
+  childWorkers?: HerdrChildWorkerView[];
 }
 
 export type PastHerdrWorkspace = Pick<DirectHerdrDispatchRecord,
@@ -560,6 +585,8 @@ export interface MachineConcurrencySlotInfo {
   machine: string;
   limit: number;
   activeCount: number;
+  activeDirectCount?: number;
+  activeHflowWorkerCount?: number;
   queuedCount: number;
   availableSlots: number;
   isCustomLimit: boolean;
