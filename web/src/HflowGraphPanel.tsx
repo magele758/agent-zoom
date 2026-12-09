@@ -45,6 +45,78 @@ function records(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.map(record).filter((item) => item !== undefined) : [];
 }
 
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(display).filter(Boolean) : [];
+}
+
+interface NormalizedAuditFinding {
+  severity: string;
+  title: string;
+  summary: string;
+  file: string;
+  timestampSec: number | null;
+}
+
+function normalizeAuditFindings(value: unknown): NormalizedAuditFinding[] {
+  if (!Array.isArray(value)) return [];
+  const items: NormalizedAuditFinding[] = [];
+  for (const raw of value) {
+    if (typeof raw === "string") {
+      const summary = raw.trim();
+      if (summary) {
+        items.push({ severity: "", title: "", summary, file: "", timestampSec: null });
+      }
+      continue;
+    }
+    const obj = record(raw);
+    if (!obj) continue;
+    const severity = display(obj.severity);
+    const title = display(obj.title);
+    const summary = display(obj.summary ?? obj.message ?? obj.description ?? obj.detail);
+    const file = display(obj.file ?? obj.path);
+    const rawTs = obj.timestamp_sec ?? obj.timestampSec;
+    const timestampSec = typeof rawTs === "number" && Number.isFinite(rawTs) ? rawTs : null;
+    if (severity || title || summary || file || timestampSec !== null) {
+      items.push({ severity, title, summary, file, timestampSec });
+    }
+  }
+  return items;
+}
+
+function formatUiVerifySummary(raw: unknown, fallbackStatus?: string): string {
+  if (typeof raw === "string") return raw.trim();
+  const bag = record(raw);
+  if (!bag) return "";
+  const state = display(bag.state ?? bag.decision ?? bag.status ?? fallbackStatus);
+  const rawP0 = bag.p0Count ?? bag.p0_count;
+  const rawP1 = bag.p1Count ?? bag.p1_count;
+  let p0 = typeof rawP0 === "number" && Number.isFinite(rawP0) ? rawP0 : undefined;
+  let p1 = typeof rawP1 === "number" && Number.isFinite(rawP1) ? rawP1 : undefined;
+  if (p0 === undefined && p1 === undefined && Array.isArray(bag.findings)) {
+    const parsed = normalizeAuditFindings(bag.findings);
+    if (parsed.length > 0) {
+      p0 = parsed.filter((item) => item.severity.toLowerCase() === "p0").length;
+      p1 = parsed.filter((item) => item.severity.toLowerCase() === "p1").length;
+    }
+  }
+  const reason = display(bag.waiveReason ?? bag.waive_reason ?? bag.reason ?? bag.summary);
+  if (state.toLowerCase() === "off" && !reason && (!Array.isArray(bag.findings) || bag.findings.length === 0)) {
+    return "";
+  }
+  const counts = p0 !== undefined || p1 !== undefined ? `P0 ${p0 ?? 0} / P1 ${p1 ?? 0}` : "";
+  const head = [state, counts].filter(Boolean).join(" · ");
+  if (head && reason && reason !== state) return `${head} — ${reason}`;
+  return head || reason;
+}
+
+function auditSeverityClass(severity: string): string {
+  const lower = severity.toLowerCase();
+  if (lower === "p0" || lower === "critical" || lower === "high" || lower === "error" || lower === "blocker") return "is-bad";
+  if (lower === "p1" || lower === "medium" || lower === "warn" || lower === "warning") return "is-warn";
+  if (lower) return "is-node";
+  return "";
+}
+
 function digest(value: string): string {
   return value.length > 10 ? value.slice(0, 10) : value;
 }
@@ -193,9 +265,80 @@ function NodeInspector({ node, nodes, edges, live }: {
   const address = display(terminal?.address) || display(data.terminal_id);
   const checks = records(data.verify_results);
   const latestCheck = checks.at(-1);
-  const verdict = edges.find((edge) => edge.kind === "produces" && edge.from === node.id
-    && nodes.get(edge.to)?.kind === "verdict");
-  const verdictData = verdict ? nodes.get(verdict.to)?.data : undefined;
+  const linkedVerdicts: HflowGraphNode[] = [];
+  const seenVerdictIds = new Set<string>();
+  const addLinkedVerdict = (candidate: HflowGraphNode | undefined) => {
+    if (!candidate || candidate.kind !== "verdict" || seenVerdictIds.has(candidate.id)) return;
+    seenVerdictIds.add(candidate.id);
+    linkedVerdicts.push(candidate);
+  };
+  for (const edge of edges) {
+    if ((edge.kind === "produces" || edge.kind === "audits") && edge.from === node.id) {
+      addLinkedVerdict(nodes.get(edge.to));
+    } else if (edge.kind === "audits" && edge.to === node.id) {
+      addLinkedVerdict(nodes.get(edge.from));
+    }
+  }
+  if (node.kind === "run") {
+    for (const candidate of nodes.values()) {
+      if (candidate.kind === "verdict" && belongsTo(candidate, node.id, nodes)) {
+        addLinkedVerdict(candidate);
+      }
+    }
+  }
+  const isUiVisualVerdict = (candidate: HflowGraphNode) =>
+    display(candidate.data.kind ?? candidate.data.verdict_kind) === "ui_visual";
+  const orderedVerdicts = [...linkedVerdicts]
+    .map((candidate, index) => ({
+      candidate,
+      index,
+      stamp: display(candidate.data.created_at ?? candidate.data.createdAt ?? candidate.data.ts),
+    }))
+    .sort((a, b) => {
+      if (a.stamp && b.stamp && a.stamp !== b.stamp) return a.stamp.localeCompare(b.stamp);
+      return a.index - b.index;
+    })
+    .map((entry) => entry.candidate);
+  const nonUiVerdicts = orderedVerdicts.filter((candidate) => !isUiVisualVerdict(candidate));
+  const uiVisualVerdicts = orderedVerdicts.filter(isUiVisualVerdict);
+  const primaryVerdictNode = nonUiVerdicts.at(-1) ?? orderedVerdicts.at(-1);
+  const uiVisualVerdictNode = (node.kind === "verdict" && isUiVisualVerdict(node) ? node : undefined)
+    ?? uiVisualVerdicts.at(-1);
+  const verdictData = primaryVerdictNode?.data;
+  const verdictKind = display(
+    data.verdict_kind
+    ?? (node.kind === "verdict" ? data.kind : undefined)
+    ?? verdictData?.kind
+    ?? verdictData?.verdict_kind,
+  );
+  const auditorRunner = display(
+    data.auditor_runner
+    ?? data.auditorRunner
+    ?? verdictData?.auditor_runner
+    ?? verdictData?.auditorRunner,
+  );
+  const explicitUiVerify = data.ui_verify ?? data.uiVerify ?? verdictData?.ui_verify ?? verdictData?.uiVerify;
+  const uiVerifyData = explicitUiVerify ?? uiVisualVerdictNode?.data;
+  const uiVerifyFallbackStatus = explicitUiVerify !== undefined ? undefined : uiVisualVerdictNode?.status;
+  const uiVerifySummary = formatUiVerifySummary(uiVerifyData, uiVerifyFallbackStatus);
+  const ownDefects = stringList(data.defects);
+  const defects = ownDefects.length > 0 ? ownDefects : stringList(verdictData?.defects);
+  const findings: NormalizedAuditFinding[] = [];
+  const seenFindingKeys = new Set<string>();
+  for (const source of [data.findings, verdictData?.findings, record(uiVerifyData)?.findings]) {
+    for (const item of normalizeAuditFindings(source)) {
+      const key = `${item.severity}|${item.timestampSec ?? ""}|${item.file}|${item.title}|${item.summary}`;
+      if (seenFindingKeys.has(key)) continue;
+      seenFindingKeys.add(key);
+      findings.push(item);
+    }
+  }
+  const findingTexts = new Set(
+    findings.flatMap((item) => [item.summary, item.title].filter(Boolean).map((text) => text.trim())),
+  );
+  const uniqueDefects = [...new Set(defects.map((item) => item.trim()).filter(Boolean))]
+    .filter((defect) => !findingTexts.has(defect));
+  const hasAuditDetails = uniqueDefects.length > 0 || findings.length > 0 || Boolean(uiVerifySummary);
   const rows = [
     ["类型", KINDS[node.kind] ?? node.kind],
     ["状态", node.status],
@@ -205,8 +348,11 @@ function NodeInspector({ node, nodes, edges, live }: {
     ["SHA", display(data.subject_sha || data.accepted_sha || data.snapshot_sha || data.base_sha)],
     ["Allowed Paths", display(data.allowed_paths ?? data.owned_paths ?? owner?.data.allowed_paths)],
     ["Verify", display(data.verify_status ?? data.verify ?? latestCheck?.status ?? data.required_checks)],
-    ["Verdict / 分数", [display(data.decision ?? data.verdict ?? verdictData?.decision ?? data.outcome),
+    ["Verdict / 分数", [display(data.decision ?? data.verdict ?? verdictData?.decision ?? verdictData?.verdict ?? data.outcome),
       display(data.score ?? verdictData?.score)].filter(Boolean).join(" · ")],
+    ["Verdict 类型", verdictKind],
+    ["审计 Runner", auditorRunner],
+    ["UI 终验", uiVerifySummary],
     ["阻塞上游", display(data.blocked_by)],
   ];
   const ownEvents = records(data.recent_events);
@@ -244,6 +390,44 @@ function NodeInspector({ node, nodes, edges, live }: {
       <dl className="hfg-fields">{rows.map(([label, value]) => (
         <div key={label}><dt>{label}</dt><dd>{value || "—"}</dd></div>
       ))}</dl>
+      {hasAuditDetails && (
+        <div className="hfg-audit">
+          {uiVerifySummary && (
+            <div className="hfg-audit-ui">
+              <strong>UI 终验摘要</strong>
+              <span>{uiVerifySummary}</span>
+            </div>
+          )}
+          {(findings.length > 0 || uniqueDefects.length > 0) && (
+            <>
+              <strong>审计缺陷 / Findings</strong>
+              <ul className="hfg-audit-list">
+                {findings.map((finding, index) => (
+                  <li key={`finding-${index}-${finding.title || finding.summary}`}>
+                    {finding.severity && (
+                      <span className={`ewb-badge ${auditSeverityClass(finding.severity)}`}>
+                        {finding.severity.toUpperCase()}
+                      </span>
+                    )}
+                    {finding.timestampSec !== null && (
+                      <span className="hfg-audit-ts">@{finding.timestampSec}s</span>
+                    )}
+                    {finding.file && <code>{finding.file}</code>}
+                    {finding.title && <strong>{finding.title}</strong>}
+                    {finding.summary && finding.summary !== finding.title && <span>{finding.summary}</span>}
+                  </li>
+                ))}
+                {uniqueDefects.map((defect, index) => (
+                  <li key={`defect-${index}-${defect}`}>
+                    <span className="ewb-badge is-bad">缺陷</span>
+                    <span>{defect}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      )}
       <div className="hfg-events">
         <strong>最近事件</strong>
         {recent.length > 0 ? <ul>{recent.map((event, index) => (
@@ -267,12 +451,15 @@ function NodeInspector({ node, nodes, edges, live }: {
 export function HflowGraphPanel({ taskId, runId, batchId, repoPath, active }: HflowGraphPanelProps) {
   const path = `/api/opc/pipeline/tasks/${encodeURIComponent(taskId)}/graph`;
   const alternate = new URLSearchParams();
-  if (!runId && repoPath?.trim()) {
+  const trimmedRunId = runId?.trim();
+  if (trimmedRunId) {
+    alternate.set("runId", trimmedRunId);
+  } else if (repoPath?.trim()) {
     if (batchId) alternate.set("batchId", batchId);
     alternate.set("repoPath", repoPath.trim());
   }
   const fallback = alternate.size ? `/api/opc/hflow/graph?${alternate}` : undefined;
-  return <GraphView key={JSON.stringify([path, runId, batchId])} path={path} fallback={fallback} active={active} />;
+  return <GraphView key={JSON.stringify([path, trimmedRunId ?? "", batchId])} path={path} fallback={fallback} active={active} />;
 }
 
 function GraphView({ path, fallback, active }: { path: string; fallback?: string; active: boolean }) {

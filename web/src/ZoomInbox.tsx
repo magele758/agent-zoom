@@ -160,7 +160,7 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
   const capabilitiesView = !workflowView && routeName === "capabilities";
   const repoEvolutionView = !workflowView && routeName === "repo-evolution";
   const dispatchLegacyView = !workflowView && routeName === "dispatch-legacy";
-  const dispatchHubView = !workflowView && (routeName === "dispatch-hub" || routeName === "workbench");
+  const dispatchHubView = !workflowView && (routeName === "dispatch-hub" || routeName === "workbench" || routeName === "pipeline");
   const ideasView = !workflowView && routeName === "ideas";
   const canvasView = !workflowView && routeName === "canvas";
   const metabolismView = !workflowView && routeName === "metabolism";
@@ -390,7 +390,7 @@ export function ZoomInbox({ workflowEnabled, workflowId }: {
   const folders = useMemo(() => folderEntries(views.all, projects), [views.all, projects]);
   const productNames = folders.filter(entry => !entry.depth).map(entry => entry.path);
 
-  const openPage = (target: DepartmentPage | "overview" | "dispatch-hub" | "dispatch-legacy" | "workbench" | "company-architecture" | "strategy-hub" | "cli-ledger" | "digital-twin" | "mailbox" | "executive" | "product" | "growth" | "projects" | "opportunities" | "business-lines" | "worklog" | "home-room" | "ideas" | "canvas" | "metabolism" | "planning" | "dark-factory" | "capabilities" | "repo-evolution" | "activity-index" | "delegations") => {
+  const openPage = (target: DepartmentPage | "overview" | "dispatch-hub" | "dispatch-legacy" | "workbench" | "pipeline" | "company-architecture" | "strategy-hub" | "cli-ledger" | "digital-twin" | "mailbox" | "executive" | "product" | "growth" | "projects" | "opportunities" | "business-lines" | "worklog" | "home-room" | "ideas" | "canvas" | "metabolism" | "planning" | "dark-factory" | "capabilities" | "repo-evolution" | "activity-index" | "delegations") => {
     setMobileView("list");
     location.hash = target;
   };

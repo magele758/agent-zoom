@@ -32,6 +32,7 @@ import {
   type ReviseTaskResult,
   type TaskPipelineMetadata,
 } from "../../src/execution-pipeline-types";
+import type { HflowV3RunProjection } from "../../src/hflow-v3-fusion-types";
 import type { PlanningTask } from "../../src/task-planning-types";
 import { request } from "./api";
 import { HflowGraphPanel } from "./HflowGraphPanel";
@@ -170,6 +171,20 @@ function repoChipLabel(name: string, repoPath: string): string {
   return repoPath.split("/").filter(Boolean).at(-1) ?? repoPath;
 }
 
+function formatExecutorOptionLabel(executor: PipelineExecutorOption, isPinnedDefault: boolean): string {
+  const base = executor.modelId ? `${executor.name} [${executor.modelId}]` : executor.name;
+  const tags: string[] = [];
+  if (executor.healthStatus === "blocked") {
+    tags.push("配额退避");
+  } else if (executor.degraded || executor.healthStatus === "degraded") {
+    tags.push("降级");
+  }
+  if (isPinnedDefault) {
+    tags.push("默认");
+  }
+  return tags.length > 0 ? `${base} · ${tags.join(" · ")}` : base;
+}
+
 export function PipelineTaskDrawer(props: PipelineTaskDrawerProps) {
   return props.task ? <OpenTaskDrawer key={props.task.id} {...props} task={props.task} /> : null;
 }
@@ -229,7 +244,10 @@ function OpenTaskDrawer({
   const [applyPush, setApplyPush] = useState(false);
   useEffect(() => setFollowup(""), [direct?.dispatchedAt, direct?.herdrTabId]);
   const [applying, setApplying] = useState(false);
+  const [waivingUi, setWaivingUi] = useState(false);
   const [closeoutError, setCloseoutError] = useState("");
+  const [v3Run, setV3Run] = useState<HflowV3RunProjection | null>(null);
+  const [focusingWorker, setFocusingWorker] = useState<string | null>(null);
   const followupRef = useRef<HTMLInputElement>(null);
 
   // Inline task editing & Bot revision state
@@ -264,11 +282,155 @@ function OpenTaskDrawer({
 
   const delivery = direct?.delivery ?? null;
   const workspace = pipeline.workspacePresence;
+  const resolvedRunId =
+    execution?.runId ??
+    direct?.activeRunId ??
+    direct?.delivery?.activeRunId ??
+    direct?.delivery?.pendingRunId ??
+    workspace?.activeRunId ??
+    null;
   const isHerdr = direct?.channel === "herdr_coding_agent";
+  const isTerminalBlocked = direct?.status === "blocked" || workspace?.rawStatus === "blocked";
   const resumeSession = isHerdr && workspace?.process === "ended" && direct.launchAdapterMode === "print_session" && Boolean(direct.cliSessionId);
   const canSendFollowup = direct?.channel === "agent_home_bot" ? Boolean(direct.botId)
     : resumeSession || (workspace?.process === "live" && direct?.launchAdapterMode !== "print_session");
   const hasMergedCommit = delivery?.state === "merged" && Boolean(delivery.commitSha);
+
+  useEffect(() => {
+    if (!resolvedRunId) {
+      setV3Run(null);
+      return;
+    }
+    setV3Run((prev) => (prev && prev.runId === resolvedRunId ? prev : null));
+    const controller = new AbortController();
+    let active = true;
+    void request<{ ok: true; run: HflowV3RunProjection }>(
+      `/api/opc/hflow/runs/${encodeURIComponent(resolvedRunId)}/summary`,
+      { signal: controller.signal },
+    )
+      .then((res) => {
+        if (active && !controller.signal.aborted) {
+          setV3Run(res.run ?? null);
+        }
+      })
+      .catch(() => {
+        if (active && !controller.signal.aborted) {
+          setV3Run(null);
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [resolvedRunId, direct?.updatedAt, execution?.updatedAt, task.updatedAt]);
+
+  const effectiveDelivery: DirectDispatchDeliveryInfo | null = useMemo(() => {
+    if (delivery) {
+      return {
+        ...delivery,
+        deliveryEngine: delivery.deliveryEngine ?? v3Run?.delivery ?? null,
+        uiVerify: delivery.uiVerify ?? v3Run?.uiVerify ?? null,
+        activeRunId: delivery.activeRunId ?? resolvedRunId,
+      };
+    }
+    if (v3Run && (v3Run.delivery?.status === "needs_human" || v3Run.uiVerify?.blocked)) {
+      return {
+        state: v3Run.uiVerify?.blocked ? "verify_failed" : "awaiting_closeout",
+        phase: v3Run.uiVerify?.blocked ? "ui_blocked" : "needs_human",
+        activeRunId: v3Run.runId,
+        deliveryEngine: v3Run.delivery,
+        uiVerify: v3Run.uiVerify,
+        checkedAt: v3Run.updatedAt,
+      };
+    }
+    return null;
+  }, [delivery, v3Run, resolvedRunId]);
+
+  const v3DoneShards = useMemo(
+    () => (v3Run ? v3Run.attempts.filter((a) => /^(done|completed|passed|ok|merged|succeeded)$/i.test(a.status)).length : 0),
+    [v3Run],
+  );
+
+  const v3WorkerChips = useMemo(() => {
+    if (!v3Run) return [];
+    const children = workspace?.childWorkers ?? [];
+    const matchedChildAddresses = new Set<string>();
+    const matchedChildAttemptIds = new Set<string>();
+    const chips: Array<{
+      key: string;
+      label: string;
+      runner: string | null;
+      status: string;
+      hidden: boolean;
+      address: string | null;
+      title: string;
+    }> = [];
+
+    for (const attempt of v3Run.attempts) {
+      const matchedChild = children.find(
+        (c) =>
+          (attempt.terminalId && c.address === attempt.terminalId) ||
+          (attempt.attemptId && c.attemptId === attempt.attemptId),
+      );
+      if (matchedChild) {
+        if (matchedChild.address) matchedChildAddresses.add(matchedChild.address);
+        if (matchedChild.attemptId) matchedChildAttemptIds.add(matchedChild.attemptId);
+      }
+      const address = (attempt.terminalId || matchedChild?.address || "").trim() || null;
+      const attemptLabel =
+        attempt.taskId && attempt.role && attempt.taskId !== attempt.role
+          ? `${attempt.taskId} · ${attempt.role}`
+          : attempt.taskId || attempt.role || attempt.attemptId;
+      const label = matchedChild?.name || attemptLabel;
+      const runner = attempt.runner?.trim() || null;
+      const status = matchedChild?.rawStatus || attempt.status || matchedChild?.state || "unknown";
+      const hidden = Boolean(matchedChild?.hidden);
+      chips.push({
+        key: `attempt:${attempt.attemptId || attempt.taskId || address || chips.length}`,
+        label,
+        runner,
+        status,
+        hidden,
+        address,
+        title: [
+          label,
+          attempt.role && !label.includes(attempt.role) ? `角色 ${attempt.role}` : "",
+          runner ? `Runner ${runner}` : "",
+          status,
+          address ? `终端 ${address}` : "",
+          hidden ? "隐藏 Worker" : "",
+        ].filter(Boolean).join(" · "),
+      });
+    }
+
+    for (const child of children) {
+      if (
+        (child.address && matchedChildAddresses.has(child.address)) ||
+        (child.attemptId && matchedChildAttemptIds.has(child.attemptId))
+      ) {
+        continue;
+      }
+      const address = child.address?.trim() || null;
+      const label = child.name || child.taskId || child.address;
+      const status = child.rawStatus || child.state;
+      chips.push({
+        key: `child:${child.address || child.attemptId || chips.length}`,
+        label,
+        runner: null,
+        status,
+        hidden: Boolean(child.hidden),
+        address,
+        title: [
+          label,
+          status,
+          address ? `终端 ${address}` : "",
+          child.hidden ? "隐藏 Worker" : "",
+        ].filter(Boolean).join(" · "),
+      });
+    }
+
+    return chips;
+  }, [v3Run, workspace?.childWorkers]);
   const isArchived = isArchivedTaskStatus(task.status);
   const canArchive = isCompletedFinishStatus(task.status);
   const url = externalUrl(gtm?.sourceUrl);
@@ -591,7 +753,7 @@ function OpenTaskDrawer({
     }
   };
 
-  const handleApplyCloseout = async () => {
+  const handleApplyCloseout = async (opts?: { approveDeliver?: boolean }) => {
     setBusy(true);
     setApplying(true);
     setCloseoutError("");
@@ -604,7 +766,10 @@ function OpenTaskDrawer({
         usedRunId: string | null;
       }>(`${BASE}${id}/apply-closeout`, {
         method: "POST",
-        body: JSON.stringify({ push: applyPush }),
+        body: JSON.stringify({
+          push: applyPush,
+          ...(opts?.approveDeliver ? { approveDeliver: true } : {}),
+        }),
       });
       setNotice(res.delivery.summary || (res.stage === "finish" ? "复验通过并已自动落盘合并" : "已复验并创建 PR"));
       await onRefresh();
@@ -614,6 +779,46 @@ function OpenTaskDrawer({
     } finally {
       setApplying(false);
       setBusy(false);
+    }
+  };
+
+  const handleWaiveUiVerify = async (reason: string) => {
+    setBusy(true);
+    setWaivingUi(true);
+    setCloseoutError("");
+    setError("");
+    setNotice("");
+    try {
+      await request(`${BASE}${id}/waive-ui-verify`, {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      });
+      setNotice("已豁免 UI 视觉终验门禁，可继续交付");
+      setCloseoutError("");
+      await onRefresh();
+    } catch (err) {
+      throw err;
+    } finally {
+      setWaivingUi(false);
+      setBusy(false);
+    }
+  };
+
+  const handleFocusWorker = async (address: string, label?: string) => {
+    if (!address || focusingWorker) return;
+    setFocusingWorker(address);
+    setError("");
+    setNotice("");
+    try {
+      await request("/api/opc/herdr/focus", {
+        method: "POST",
+        body: JSON.stringify({ address }),
+      });
+      setNotice(`已切换到 Herdr 终端 ${label || address}`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : `切换终端 ${address} 失败`);
+    } finally {
+      setFocusingWorker(null);
     }
   };
 
@@ -628,6 +833,7 @@ function OpenTaskDrawer({
   };
 
   const handleSendFollowup = async () => {
+    if (isTerminalBlocked) return;
     const msg = followup.trim();
     if (msg && canSendFollowup && await post("send", { message: msg, ...(isHerdr ? { expectedWorkspace: herdrWorkspaceKey(direct) } : {}) }, "已发送后续指令")) setFollowup("");
   };
@@ -694,6 +900,97 @@ function OpenTaskDrawer({
   const primaryDispatchLabel = isBotSelected
     ? `发送给 ${selectedExecutor?.name.replace(/（Bot）$/, "") ?? "Bot"} 执行`
     : "发送到 Herdr 执行";
+
+  const v3RunSummaryStrip = v3Run ? (
+    <div className="ewb-v3-run-strip" aria-label="hflow v3 Run 摘要">
+      <div className="ewb-v3-run-head">
+        <span className="ewb-badge is-node">v3 Run {v3Run.runId}</span>
+        <span className="ewb-badge is-formation">
+          队形 {FORMATION_MODE_LABELS[v3Run.resolvedMode as FormationMode] ?? v3Run.resolvedMode}
+        </span>
+        <span
+          className={`ewb-badge ${
+            /^(done|completed|passed|delivered|merged|succeeded)$/i.test(v3Run.status)
+              ? "is-ok"
+              : /^(failed|error|aborted|blocked)$/i.test(v3Run.status)
+                ? "is-bad"
+                : /^(needs_human|needs_fix|paused)$/i.test(v3Run.status)
+                  ? "is-warn"
+                  : "is-qa"
+          }`}
+        >
+          {v3Run.status}
+        </span>
+        {v3Run.attempts.length > 0 && (
+          <span className={`ewb-badge ${v3DoneShards === v3Run.attempts.length ? "is-ok" : "is-node"}`}>
+            分片 {v3DoneShards}/{v3Run.attempts.length}
+          </span>
+        )}
+        {v3Run.delivery && (
+          <span
+            className={`ewb-badge ${
+              v3Run.delivery.status === "delivered"
+                ? "is-ok"
+                : v3Run.delivery.status === "needs_human" || v3Run.delivery.status === "needs_fix"
+                  ? "is-warn"
+                  : v3Run.delivery.status === "failed" || v3Run.delivery.status === "aborted"
+                    ? "is-bad"
+                    : "is-node"
+            }`}
+          >
+            交付 {v3Run.delivery.status}
+          </span>
+        )}
+        {v3Run.uiVerify && v3Run.uiVerify.state !== "off" && (
+          <span
+            className={`ewb-badge ${
+              v3Run.uiVerify.state === "pass" || v3Run.uiVerify.state === "waived"
+                ? "is-ok"
+                : v3Run.uiVerify.blocked || v3Run.uiVerify.state === "blocked"
+                  ? "is-bad"
+                  : "is-warn"
+            }`}
+          >
+            UI 终验 {v3Run.uiVerify.state}
+          </span>
+        )}
+      </div>
+      {v3WorkerChips.length > 0 && (
+        <div className="ewb-v3-run-workers">
+          {v3WorkerChips.map((chip) => {
+            const cls = `ewb-worker-chip${chip.hidden ? " is-hidden" : ""}`;
+            const content = (
+              <>
+                <span>{chip.label}</span>
+                {chip.runner && <span>{chip.runner}</span>}
+                {chip.hidden && <span className="ewb-worker-hidden-tag">hidden</span>}
+                <span>{chip.status}</span>
+              </>
+            );
+            if (chip.address) {
+              return (
+                <button
+                  key={chip.key}
+                  type="button"
+                  className={cls}
+                  disabled={busy || focusingWorker !== null}
+                  title={`点击切换到终端 ${chip.address} · ${chip.title}`}
+                  onClick={() => void handleFocusWorker(chip.address!, chip.label)}
+                >
+                  {content}
+                </button>
+              );
+            }
+            return (
+              <span key={chip.key} className={cls} title={chip.title}>
+                {content}
+              </span>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  ) : null;
 
   return (
     <div className="ewb-drawer-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
@@ -915,13 +1212,13 @@ function OpenTaskDrawer({
                   }}
                 >
                   <option value="auto">
-                    自动选择{effectiveDefaultExecutor ? `（默认：${effectiveDefaultExecutor.name}）` : ""}
+                    自动选择{effectiveDefaultExecutor ? `（默认：${formatExecutorOptionLabel(effectiveDefaultExecutor, false)}）` : ""}
                   </option>
                   {codingAgents.length > 0 && (
                     <optgroup label={`本机 Coding Agent（已扫描 ${codingAgents.length} 个）`}>
                       {codingAgents.map((agent) => (
                         <option key={agent.id} value={agent.id}>
-                          {agent.name}{pinnedDefaultId === agent.id ? " · 默认" : ""}
+                          {formatExecutorOptionLabel(agent, pinnedDefaultId === agent.id)}
                         </option>
                       ))}
                     </optgroup>
@@ -930,7 +1227,7 @@ function OpenTaskDrawer({
                     <optgroup label={`常驻 Bot（Agent Home · ${bots.length} 个在线）`}>
                       {bots.map((bot) => (
                         <option key={bot.id} value={bot.id}>
-                          {bot.name}{pinnedDefaultId === bot.id ? " · 默认" : ""}
+                          {formatExecutorOptionLabel(bot, pinnedDefaultId === bot.id)}
                         </option>
                       ))}
                     </optgroup>
@@ -967,6 +1264,36 @@ function OpenTaskDrawer({
                   </button>
                 )}
               </div>
+              {selectedExecutor && (
+                selectedExecutor.modelId ||
+                selectedExecutor.degraded ||
+                selectedExecutor.healthStatus === "degraded" ||
+                selectedExecutor.healthStatus === "blocked"
+              ) && (
+                <div className="ewb-pills ewb-executor-slot-strip" style={{ justifyContent: "flex-start" }}>
+                  {selectedExecutor.slot && (
+                    <span className="ewb-badge is-origin">槽位 {selectedExecutor.slot}</span>
+                  )}
+                  {selectedExecutor.modelId && (
+                    <span
+                      className="ewb-badge is-node"
+                      title={selectedExecutor.modelFamily ? `模型族：${selectedExecutor.modelFamily}` : undefined}
+                    >
+                      {selectedExecutor.modelId}
+                    </span>
+                  )}
+                  {(selectedExecutor.degraded || selectedExecutor.healthStatus === "degraded") && (
+                    <span className="ewb-badge is-warn" title={selectedExecutor.blockedReason ?? undefined}>
+                      降级
+                    </span>
+                  )}
+                  {selectedExecutor.healthStatus === "blocked" && (
+                    <span className="ewb-badge is-bad" title={selectedExecutor.blockedReason ?? undefined}>
+                      配额退避
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
             {selectedExecutor?.kind === "coding_agent" && selectedExecutor.trustStrategy && (
               <p className="ewb-executor-trust-hint">
@@ -1267,11 +1594,14 @@ function OpenTaskDrawer({
               )}
               {isHerdr && direct.status !== "queued" && <HerdrWorkspacePanel
                 direct={direct} presence={workspace} history={pipeline.previousWorkspaces} busy={busy}
+                runId={resolvedRunId} repoPath={direct.repoPath || cwd || pipeline.resolvedRepoPath}
                 onFocus={() => void post("focus-workspace", { expectedWorkspace: herdrWorkspaceKey(direct) })}
                 onClose={() => void post("close-tab", { expectedWorkspace: herdrWorkspaceKey(direct) }, "本任务的旧会话已关闭")}
                 onStart={() => void handleDispatchNow(true)} onRefresh={() => void onRefresh()}
               />}
               {direct.repoPath && <p className="ewb-session-dir">本次执行目录 <code>{direct.repoPath}</code></p>}
+
+              {v3RunSummaryStrip}
 
               {direct.status === "blocked" && (!isHerdr || workspace?.process === "live") && (
                 <p className="ewb-banner is-error" role="status">
@@ -1282,11 +1612,15 @@ function OpenTaskDrawer({
                 </p>
               )}
 
-              {task.stage !== "finish" && direct.status !== "queued" && delivery && <TaskCloseoutPanel
-                delivery={delivery} verifyCommand={verifyCommand} targetBranch={direct.baseBranch?.trim() || "main"}
-                opensPr={sessionPolicy.protectedRepo} push={applyPush} busy={busy} applying={applying}
-                onPush={setApplyPush} onApply={handleApplyCloseout} error={closeoutError}
-                onPrepareRepair={canSendFollowup ? prepareRepair : undefined}
+              {task.stage !== "finish" && direct.status !== "queued" && effectiveDelivery && <TaskCloseoutPanel
+                delivery={effectiveDelivery} runId={resolvedRunId} verifyCommand={verifyCommand} targetBranch={direct.baseBranch?.trim() || "main"}
+                opensPr={sessionPolicy.protectedRepo} push={applyPush} busy={busy} applying={applying} waiving={waivingUi}
+                onPush={setApplyPush}
+                onApply={() => void handleApplyCloseout()}
+                onApproveDeliver={() => void handleApplyCloseout({ approveDeliver: true })}
+                onWaiveUiVerify={handleWaiveUiVerify}
+                error={closeoutError}
+                onPrepareRepair={canSendFollowup && !isTerminalBlocked ? prepareRepair : undefined}
               />}
 
               {delivery?.state === "pr_open" && prUrl && (
@@ -1328,22 +1662,28 @@ function OpenTaskDrawer({
                 )}
               </div>
 
+              {isTerminalBlocked && (
+                <p className="ewb-blocked-guard" role="alert">
+                  终端正等待权限/人工确认，请切到 Herdr 现场处理（禁止远程强推输入）
+                </p>
+              )}
+
               {canSendFollowup && <div className="ewb-followup-row">
                 <input
                   ref={followupRef}
                   aria-label="继续向 Herdr 或 Bot 发送指令"
                   value={followup}
-                  disabled={busy}
-                  placeholder={resumeSession ? "输入下一步要求，续接上次 CLI 会话…" : direct.channel === "agent_home_bot" ? "给 Bot 补充一句指令…" : "直接向该 Herdr 终端追加指令…"}
+                  disabled={busy || isTerminalBlocked}
+                  placeholder={isTerminalBlocked ? "终端等待权限/人工确认，禁止远程输入…" : resumeSession ? "输入下一步要求，续接上次 CLI 会话…" : direct.channel === "agent_home_bot" ? "给 Bot 补充一句指令…" : "直接向该 Herdr 终端追加指令…"}
                   onChange={(event) => setFollowup(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.nativeEvent.isComposing && followup.trim()) {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing && followup.trim() && !isTerminalBlocked) {
                       event.preventDefault();
                       void handleSendFollowup();
                     }
                   }}
                 />
-                <button type="button" disabled={busy || !followup.trim()} onClick={() => void handleSendFollowup()}>
+                <button type="button" disabled={busy || isTerminalBlocked || !followup.trim()} onClick={() => void handleSendFollowup()}>
                   {resumeSession ? "续接旧会话" : "发送指令"}
                 </button>
               </div>}
@@ -1386,6 +1726,7 @@ function OpenTaskDrawer({
                 {execution.activeNodes.map((node) => <span className="ewb-badge is-node" key={node}>{node}</span>)}
                 {execution.batchId && <span className="ewb-badge">Batch {execution.batchId}</span>}
               </div>
+              {v3RunSummaryStrip}
               <ul className="ewb-workers-list">{execution.workers.map((worker) => <li key={`${worker.name}-${worker.role}`}>
                 <strong>{worker.name}</strong> · {worker.role} · {worker.runner} · {worker.host} · {worker.branch ?? "无分支"} · {worker.status} · {worker.changedFiles ?? 0} 个变更文件
               </li>)}</ul>
@@ -1433,7 +1774,7 @@ function OpenTaskDrawer({
             <summary>执行拓扑（Pipe &amp; DAG）</summary>
             {graphOpen && <HflowGraphPanel
               taskId={task.id}
-              runId={execution?.runId}
+              runId={resolvedRunId}
               batchId={execution?.batchId}
               repoPath={cwd || pipeline.resolvedRepoPath}
               active={task.stage === "working"}

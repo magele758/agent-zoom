@@ -42,6 +42,12 @@ import {
   type TaskOriginSource,
 } from "../../src/execution-pipeline-types";
 import type {
+  InterventionActionKind,
+  InterventionListResponse,
+  InterventionSourceKind,
+  UnifiedInterventionItem,
+} from "../../src/hflow-v3-fusion-types";
+import type {
   MobileNotifyConfigPatch,
   MobileNotifyEventKind,
   MobileNotifySendResult,
@@ -369,6 +375,120 @@ function shortFormation(mode: FormationMode | null | undefined): string {
   }
 }
 
+const WORKBENCH_HASH_ROUTES = new Set(["pipeline", "dispatch-hub", "workbench"]);
+
+function readTaskIdFromHash(): string | null {
+  if (typeof window === "undefined") return null;
+  const raw = window.location.hash || "";
+  const body = raw.startsWith("#") ? raw.slice(1) : raw;
+  const qIdx = body.indexOf("?");
+  if (qIdx < 0) return null;
+  const route = body.slice(0, qIdx).trim();
+  if (route && !WORKBENCH_HASH_ROUTES.has(route)) return null;
+  const params = new URLSearchParams(body.slice(qIdx + 1));
+  const taskId = params.get("task")?.trim();
+  return taskId ? taskId : null;
+}
+
+const INTERVENTION_SOURCE_LABELS: Record<InterventionSourceKind, string> = {
+  hflow_delivery: "Release Judge (needs_human)",
+  ui_verify_blocked: "UI 视觉终验拦截",
+  herdr_blocked: "Herdr 终端阻塞",
+  pipeline_closeout: "待确认收尾",
+  pipeline_design: "方案问答/拍板",
+  agent_home_approval: "Agent Home 审批",
+};
+
+const DEFAULT_INTERVENTION_OPTIONS: Record<
+  InterventionSourceKind,
+  Array<{ label: string; detail?: string | null; action: InterventionActionKind }>
+> = {
+  hflow_delivery: [{ label: "批准交付", action: "approve_deliver" }],
+  ui_verify_blocked: [{ label: "豁免 UI", action: "waive_ui_verify" }],
+  herdr_blocked: [{ label: "切到 Herdr 确认", action: "focus_herdr" }],
+  pipeline_closeout: [{ label: "执行收尾交付", action: "apply_closeout" }],
+  pipeline_design: [{ label: "提交回答", action: "answer_design" }],
+  agent_home_approval: [
+    { label: "批准", action: "approve_agent_home" },
+    { label: "拒绝", action: "reject_agent_home" },
+  ],
+};
+
+function interventionActionBtnClass(
+  item: UnifiedInterventionItem,
+  action: InterventionActionKind,
+  index: number,
+): string {
+  if (action === "reject_agent_home") return "ewb-btn-danger";
+  if (item.recommendedAction && item.recommendedAction === action) return "ewb-btn-forest";
+  if (!item.recommendedAction) {
+    if (
+      action === "approve_deliver" ||
+      action === "resume_deliver" ||
+      action === "apply_closeout" ||
+      action === "approve_agent_home"
+    ) {
+      return "ewb-btn-forest";
+    }
+    if (
+      index === 0 &&
+      (action === "waive_ui_verify" || action === "answer_design" || action === "focus_herdr")
+    ) {
+      return "ewb-btn-primary";
+    }
+  }
+  return "";
+}
+
+function formatExecutorOptionText(e: PipelineExecutorOption, extra?: string): string {
+  const parts: string[] = [e.modelId ? `${e.name} [${e.modelId}]` : e.name];
+  if (e.healthStatus === "blocked") {
+    parts.push("配额退避");
+  } else if (e.degraded || e.healthStatus === "degraded") {
+    parts.push("降级");
+  }
+  if (extra) parts.push(extra);
+  return parts.join(" · ");
+}
+
+function hasExecutorSlotMeta(exec: PipelineExecutorOption | null | undefined): boolean {
+  if (!exec) return false;
+  return Boolean(
+    exec.modelId ||
+      exec.degraded ||
+      exec.healthStatus === "degraded" ||
+      exec.healthStatus === "blocked",
+  );
+}
+
+function renderExecutorSlotBadges(exec: PipelineExecutorOption | null | undefined): ReactNode {
+  if (!hasExecutorSlotMeta(exec) || !exec) return null;
+  const modelTitleParts: string[] = [];
+  if (exec.slot) modelTitleParts.push(`槽位 ${exec.slot}`);
+  if (exec.modelFamily) modelTitleParts.push(`模型族 ${exec.modelFamily}`);
+  if (exec.quotaBucket) modelTitleParts.push(`配额桶 ${exec.quotaBucket}`);
+  if (exec.pinned) modelTitleParts.push("已固定");
+  const modelTitle = modelTitleParts.length > 0 ? modelTitleParts.join(" · ") : `模型 ${exec.modelId}`;
+  return (
+    <>
+      {exec.modelId ? (
+        <span className="ewb-badge is-node" title={modelTitle}>
+          {exec.modelId}
+        </span>
+      ) : null}
+      {exec.healthStatus === "blocked" ? (
+        <span className="ewb-badge is-bad" title={exec.blockedReason ?? "当前配额退避或不可用"}>
+          配额退避
+        </span>
+      ) : (exec.degraded || exec.healthStatus === "degraded") ? (
+        <span className="ewb-badge is-warn" title={exec.blockedReason ?? "当前模型槽位降级"}>
+          降级
+        </span>
+      ) : null}
+    </>
+  );
+}
+
 export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps) {
   const [board, setBoard] = useState<FourStageBoardResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -393,6 +513,14 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
   const [intakeCollapsed, setIntakeCollapsed] = useState(false);
 
   // Popovers & overlays
+  const [interventionsOpen, setInterventionsOpen] = useState(false);
+  const [interventions, setInterventions] = useState<UnifiedInterventionItem[]>([]);
+  const [interventionsTotal, setInterventionsTotal] = useState(0);
+  const [loadingInterventions, setLoadingInterventions] = useState(false);
+  const [syncingInterventions, setSyncingInterventions] = useState(false);
+  const [resolvingInterventionId, setResolvingInterventionId] = useState<string | null>(null);
+  const [interventionError, setInterventionError] = useState("");
+  const [interventionReasons, setInterventionReasons] = useState<Record<string, string>>({});
   const [fleetOpen, setFleetOpen] = useState(false);
   const [policyOpen, setPolicyOpen] = useState(false);
   const [notifyOpen, setNotifyOpen] = useState(false);
@@ -402,6 +530,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
   const [feederResult, setFeederResult] = useState<QueueLoadFeederTickResult | null>(null);
   const [quickFormOpen, setQuickFormOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [pendingDeepLinkTaskId, setPendingDeepLinkTaskId] = useState<string | null>(() => readTaskIdFromHash());
 
   // Action busy flags
   const [togglingAutopilot, setTogglingAutopilot] = useState(false);
@@ -462,14 +591,19 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
   const [newPolicyRepo, setNewPolicyRepo] = useState("");
 
   const seqRef = useRef(0);
+  const interventionSeqRef = useRef(0);
   const filterKey = `${projectFilter}\0${originFilter}\0${search.trim()}`;
   const filterKeyRef = useRef(filterKey);
   filterKeyRef.current = filterKey;
+  const [boardLoadedKey, setBoardLoadedKey] = useState<string | null>(null);
+  const [boardLoadEpoch, setBoardLoadEpoch] = useState(0);
+  const deepLinkRefreshedRef = useRef<{ taskId: string; epoch: number } | null>(null);
   const finishCompletedTabRef = useRef<HTMLButtonElement>(null);
   const finishArchivedTabRef = useRef<HTMLButtonElement>(null);
 
   const loadBoard = useCallback(async (opts?: { silent?: boolean }) => {
     const seq = ++seqRef.current;
+    const reqKey = `${projectFilter}\0${originFilter}\0${search.trim()}`;
     if (!opts?.silent) setLoading((prev) => prev && !board);
     const params = new URLSearchParams();
     if (projectFilter) params.set("project", projectFilter);
@@ -480,6 +614,8 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
       const data = await request<FourStageBoardResponse>(`/api/opc/pipeline/board${qs}`);
       if (seq !== seqRef.current) return;
       setBoard(data);
+      setBoardLoadedKey(reqKey);
+      setBoardLoadEpoch((prev) => prev + 1);
       setError("");
     } catch (err) {
       if (seq !== seqRef.current) return;
@@ -536,6 +672,49 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
       setNotifyLoadError(err instanceof Error ? err.message : "读取手机通知配置失败");
     }
   }, []);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const taskId = readTaskIdFromHash();
+      if (taskId) {
+        deepLinkRefreshedRef.current = null;
+        setPendingDeepLinkTaskId(taskId);
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  const loadInterventions = useCallback(async (opts?: { surfaceError?: boolean }) => {
+    const seq = ++interventionSeqRef.current;
+    setLoadingInterventions(true);
+    try {
+      const res = await request<InterventionListResponse>("/api/opc/interventions?status=open");
+      if (seq !== interventionSeqRef.current) return;
+      const items = res.items ?? [];
+      setInterventions(items);
+      setInterventionsTotal(typeof res.total === "number" ? res.total : items.length);
+      setInterventionError("");
+    } catch (err) {
+      if (seq !== interventionSeqRef.current) return;
+      if (opts?.surfaceError) {
+        setInterventionError(err instanceof Error ? err.message : "加载待人工干预列表失败");
+      } else {
+        setInterventions([]);
+        setInterventionsTotal(0);
+      }
+    } finally {
+      if (seq === interventionSeqRef.current) setLoadingInterventions(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadInterventions();
+    const timer = setInterval(() => {
+      if (!document.hidden) void loadInterventions();
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [loadInterventions]);
 
   useEffect(() => {
     void loadConcurrency();
@@ -621,6 +800,61 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
     () => (selectedTaskId ? allCards.find((c) => c.id === selectedTaskId) ?? null : null),
     [allCards, selectedTaskId],
   );
+
+  const openTaskById = useCallback((taskId: string) => {
+    if (allCards.some((card) => card.id === taskId)) {
+      setSelectedTaskId(taskId);
+      setPendingDeepLinkTaskId(null);
+      deepLinkRefreshedRef.current = null;
+      return;
+    }
+    deepLinkRefreshedRef.current = null;
+    setPendingDeepLinkTaskId(taskId);
+  }, [allCards]);
+
+  const closeTaskDrawer = useCallback(() => {
+    setSelectedTaskId(null);
+    const raw = location.hash || "";
+    const qIdx = raw.indexOf("?");
+    if (qIdx >= 0) {
+      const params = new URLSearchParams(raw.slice(qIdx + 1));
+      if (params.has("task")) {
+        params.delete("task");
+        const base = raw.slice(0, qIdx);
+        const nextHash = params.size > 0 ? `${base}?${params.toString()}` : base;
+        try {
+          window.history.replaceState(null, "", nextHash || "#dispatch-hub");
+        } catch {
+          // ignore history restrictions
+        }
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!board || !pendingDeepLinkTaskId || boardLoadedKey !== filterKey) return;
+    if (allCards.some((card) => card.id === pendingDeepLinkTaskId)) {
+      setSelectedTaskId(pendingDeepLinkTaskId);
+      setPendingDeepLinkTaskId(null);
+      deepLinkRefreshedRef.current = null;
+      return;
+    }
+    if (projectFilter || originFilter || search.trim()) {
+      setProjectFilter("");
+      setOriginFilter("");
+      setSearch("");
+      return;
+    }
+    if (deepLinkRefreshedRef.current?.taskId !== pendingDeepLinkTaskId) {
+      deepLinkRefreshedRef.current = { taskId: pendingDeepLinkTaskId, epoch: boardLoadEpoch };
+      void latestLoadBoardRef.current({ silent: true });
+      return;
+    }
+    if (boardLoadEpoch > deepLinkRefreshedRef.current.epoch) {
+      setPendingDeepLinkTaskId(null);
+      deepLinkRefreshedRef.current = null;
+    }
+  }, [board, boardLoadedKey, boardLoadEpoch, filterKey, allCards, pendingDeepLinkTaskId, projectFilter, originFilter, search]);
 
   const autopilotEnabled = Boolean(board?.autopilot?.enabled);
   const agentPool = board?.autopilot?.summary?.agentPool ?? null;
@@ -754,6 +988,107 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
     }
   }
 
+  async function onSyncInterventionInbox() {
+    if (syncingInterventions) return;
+    setSyncingInterventions(true);
+    setInterventionError("");
+    try {
+      const res = await request<{
+        ok?: boolean;
+        appliedCount?: number;
+        syncedCount?: number;
+        summary?: string;
+      }>("/api/opc/interventions/sync-inbox", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      const count =
+        typeof res.appliedCount === "number"
+          ? res.appliedCount
+          : typeof res.syncedCount === "number"
+            ? res.syncedCount
+            : null;
+      setNotice(
+        res.summary?.trim() ||
+          (count !== null
+            ? `已同步 Plannotator 回复（处理 ${count} 条）`
+            : "已同步 Plannotator 回复"),
+      );
+      await Promise.all([
+        loadInterventions({ surfaceError: true }),
+        loadBoard({ silent: true }),
+      ]);
+    } catch (err) {
+      setInterventionError(err instanceof Error ? err.message : "同步 Plannotator 回复失败");
+    } finally {
+      setSyncingInterventions(false);
+    }
+  }
+
+  async function onResolveIntervention(
+    item: UnifiedInterventionItem,
+    opt: { label: string; action: InterventionActionKind },
+  ) {
+    if (resolvingInterventionId) return;
+    const draft = (interventionReasons[item.id] ?? "").trim();
+    const payload: {
+      action: InterventionActionKind;
+      reason?: string;
+      fixInstruction?: string;
+      answer?: string;
+      questionId?: string;
+    } = { action: opt.action };
+
+    if (opt.action === "waive_ui_verify") {
+      if (!draft) {
+        setInterventionError("豁免 UI 终验请先填写原因");
+        return;
+      }
+      payload.reason = draft;
+    } else if (opt.action === "answer_design") {
+      const answerText = (draft || (item.options.length > 0 ? opt.label : "")).trim();
+      if (!answerText) {
+        setInterventionError("请先输入方案回答内容");
+        return;
+      }
+      payload.answer = answerText;
+      if (item.designQuestionId) payload.questionId = item.designQuestionId;
+    } else if (opt.action === "return_to_fix") {
+      if (draft) payload.fixInstruction = draft;
+    }
+
+    setResolvingInterventionId(item.id);
+    setInterventionError("");
+    try {
+      const res = await request<{ ok?: boolean; summary?: string; message?: string }>(
+        `/api/opc/interventions/${encodeURIComponent(item.id)}/resolve`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      setInterventionReasons((prev) => {
+        if (!(item.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      setNotice(
+        res?.summary?.trim() ||
+          res?.message?.trim() ||
+          `已处理待人工干预「${item.title.slice(0, 40)}」：${opt.label}`,
+      );
+      await Promise.all([
+        loadInterventions({ surfaceError: true }),
+        loadBoard({ silent: true }),
+      ]);
+    } catch (err) {
+      setInterventionError(err instanceof Error ? err.message : `处理待人工干预失败：${opt.label}`);
+    } finally {
+      setResolvingInterventionId(null);
+    }
+  }
+
   async function onSyncHflowNodes() {
     if (syncingHflow) return;
     setSyncingHflow(true);
@@ -765,9 +1100,9 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
         { method: "POST", body: JSON.stringify({}) },
       );
       const count = Object.values(res.results ?? {}).filter((v) => v?.ok).length;
-      setNotice(`已同步单文件 hflow v2 到 ${count} 台在线纳管机器`);
+      setNotice(`已同步单文件 hflow v3 到 ${count} 台在线纳管机器`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "同步 hflow v2 失败");
+      setError(err instanceof Error ? err.message : "同步 hflow v3 失败");
     } finally {
       setSyncingHflow(false);
     }
@@ -1731,6 +2066,25 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
           </button>
           <button
             type="button"
+            className={`ewb-pill-btn ewb-intervention-btn${interventionsTotal > 0 ? " is-has-open" : ""}`}
+            aria-pressed={interventionsOpen}
+            onClick={() => {
+              setInterventionsOpen((v) => {
+                const next = !v;
+                if (next) void loadInterventions({ surfaceError: true });
+                return next;
+              });
+              setFleetOpen(false);
+              setPolicyOpen(false);
+              setNotifyOpen(false);
+              setFeederOpen(false);
+            }}
+          >
+            待人工干预
+            <span className="ewb-intervention-count">{interventionsTotal}</span>
+          </button>
+          <button
+            type="button"
             className="ewb-pill-btn"
             aria-pressed={fleetOpen}
             onClick={() => {
@@ -1739,6 +2093,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                 if (next) void loadConcurrency();
                 return next;
               });
+              setInterventionsOpen(false);
               setPolicyOpen(false);
               setNotifyOpen(false);
               setFeederOpen(false);
@@ -1765,7 +2120,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
             type="button"
             className="ewb-pill-btn"
             aria-pressed={policyOpen}
-            onClick={() => { setPolicyOpen((v) => !v); setFleetOpen(false); setNotifyOpen(false); setFeederOpen(false); }}
+            onClick={() => { setPolicyOpen((v) => !v); setInterventionsOpen(false); setFleetOpen(false); setNotifyOpen(false); setFeederOpen(false); }}
           >
             交付与合并策略 · {shortCloseoutSummary(deliverySettings)}
           </button>
@@ -1780,6 +2135,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                 if (next) void loadNotifyStatus();
                 return next;
               });
+              setInterventionsOpen(false);
               setFleetOpen(false);
               setPolicyOpen(false);
               setFeederOpen(false);
@@ -1799,6 +2155,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                 if (next) void loadFeeder();
                 return next;
               });
+              setInterventionsOpen(false);
               setFleetOpen(false);
               setPolicyOpen(false);
               setNotifyOpen(false);
@@ -1813,9 +2170,151 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
       {error ? <p className="ewb-banner is-error" role="alert">{error}</p> : null}
       {notice ? <p className="ewb-banner is-ok" role="status">{notice}</p> : null}
 
+      {/* Unified Intervention Center Popover */}
+      {interventionsOpen && (
+        <section className="ewb-popover ewb-popover-tall ewb-interventions-panel" aria-label="待人工干预中心">
+          <div className="ewb-intake-head">
+            <div>
+              <h3>待人工干预（{interventionsTotal}）</h3>
+              <p className="ewb-policy-sub">
+                统一收口 Release Judge 升级、UI 视觉拦截、Herdr 阻塞确认与方案问答。
+              </p>
+            </div>
+            <div className="ewb-pills">
+              <button
+                type="button"
+                disabled={syncingInterventions}
+                onClick={() => void onSyncInterventionInbox()}
+              >
+                {syncingInterventions ? "同步中…" : "同步 Plannotator 回复"}
+              </button>
+              <button
+                type="button"
+                disabled={loadingInterventions}
+                onClick={() => void loadInterventions({ surfaceError: true })}
+              >
+                {loadingInterventions ? "刷新中…" : "刷新"}
+              </button>
+              <button type="button" onClick={() => setInterventionsOpen(false)}>收起</button>
+            </div>
+          </div>
+          {interventionError ? <p className="ewb-banner is-error" role="alert">{interventionError}</p> : null}
+          {interventions.length === 0 ? (
+            <p className="ewb-empty">当前没有待人工干预事项，所有流水线运行通畅。</p>
+          ) : (
+            <div className="ewb-intervention-list">
+              {interventions.map((item) => {
+                const effectiveOptions =
+                  item.options.length > 0 ? item.options : DEFAULT_INTERVENTION_OPTIONS[item.sourceKind];
+                const hasWaive =
+                  item.sourceKind === "ui_verify_blocked" ||
+                  effectiveOptions.some((o) => o.action === "waive_ui_verify");
+                const hasAnswer =
+                  item.sourceKind === "pipeline_design" ||
+                  effectiveOptions.some((o) => o.action === "answer_design");
+                const hasReturnFix = effectiveOptions.some((o) => o.action === "return_to_fix");
+                const needsInlineInput = hasWaive || hasAnswer || hasReturnFix;
+                const isResolving = resolvingInterventionId === item.id;
+                return (
+                  <article key={item.id} className={`ewb-intervention-card is-${item.severity}`}>
+                    <div className="ewb-intervention-head">
+                      <span className={`ewb-badge ${item.severity === "p0" ? "is-bad" : "is-warn"}`}>
+                        {item.severity.toUpperCase()}
+                      </span>
+                      <span className="ewb-badge is-qa">
+                        {INTERVENTION_SOURCE_LABELS[item.sourceKind] ?? item.sourceKind}
+                      </span>
+                      {item.project ? <span className="ewb-badge is-origin">{item.project}</span> : null}
+                      {item.runId ? <span className="ewb-badge is-node">run {item.runId}</span> : null}
+                      {item.terminalAddress ? <span className="ewb-badge">终端 {item.terminalAddress}</span> : null}
+                    </div>
+                    <h4 className="ewb-intervention-title">
+                      {item.title}
+                      {item.taskTitle && item.taskTitle !== item.title ? ` · ${item.taskTitle}` : ""}
+                    </h4>
+                    {item.summary ? <p className="ewb-intervention-summary">{item.summary}</p> : null}
+                    {item.reasons.length > 0 && (
+                      <div className="ewb-intervention-reasons">
+                        {item.reasons.map((reason, rIdx) => (
+                          <span key={`${item.id}-reason-${rIdx}`} className="ewb-badge is-warn">
+                            {reason}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {needsInlineInput && (
+                      <input
+                        type="text"
+                        className="ewb-intervention-inline-input"
+                        aria-label={
+                          hasWaive
+                            ? `豁免 UI 终验原因：${item.title}`
+                            : hasAnswer
+                              ? `方案回答：${item.title}`
+                              : `返修指示：${item.title}`
+                        }
+                        placeholder={
+                          hasWaive
+                            ? "填写豁免 UI 终验原因（必填）…"
+                            : hasAnswer
+                              ? item.options.length > 0
+                                ? "输入方案回答或拍板意见（留空按按钮选项提交）…"
+                                : "输入方案回答或拍板意见（必填）…"
+                              : "可选：填写返修指示…"
+                        }
+                        value={interventionReasons[item.id] ?? ""}
+                        disabled={isResolving}
+                        onChange={(e) =>
+                          setInterventionReasons((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                      />
+                    )}
+                    <div className="ewb-intervention-actions">
+                      {item.taskId ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            openTaskById(item.taskId!);
+                            setInterventionsOpen(false);
+                          }}
+                        >
+                          打开任务抽屉
+                        </button>
+                      ) : item.deepLinkHash ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            location.hash = item.deepLinkHash;
+                            setInterventionsOpen(false);
+                          }}
+                        >
+                          前往处理 ↗
+                        </button>
+                      ) : null}
+                      {effectiveOptions.map((opt, idx) => (
+                        <button
+                          key={`${item.id}-${opt.action}-${idx}`}
+                          type="button"
+                          className={interventionActionBtnClass(item, opt.action, idx)}
+                          title={opt.detail ?? undefined}
+                          disabled={resolvingInterventionId !== null}
+                          onClick={() => void onResolveIntervention(item, opt)}
+                        >
+                          {isResolving ? "处理中…" : opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Expandable Fleet Nodes Popover */}
       {fleetOpen && (
-        <section className="ewb-popover ewb-popover-tall" aria-label="多机算力池与 hflow v2 节点">
+        <section className="ewb-popover ewb-popover-tall" aria-label="多机算力池与 hflow v3 节点">
           <div className="ewb-intake-head">
             <h3>多机执行节点（零守护进程 SSH + tmux / 本机 Herdr）</h3>
             <div className="ewb-pills">
@@ -1823,7 +2322,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                 {probingFleet ? "探测中…" : "刷新探测"}
               </button>
               <button type="button" className="ewb-btn-primary" disabled={syncingHflow} onClick={() => void onSyncHflowNodes()}>
-                {syncingHflow ? "同步中…" : "同步 hflow v2 到全节点"}
+                {syncingHflow ? "同步中…" : "同步 hflow v3 到全节点"}
               </button>
               {onOpenPage && (
                 <button type="button" onClick={() => onOpenPage("operations-department")}>
@@ -2139,19 +2638,19 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                   onChange={(e) => void onUpdateDeliverySettings({ defaultExecutorId: e.target.value || null })}
                 >
                   <option value="">
-                    自动选择（按扫描优先级{executors[0] ? `：${executors[0].name}` : ""}）
+                    自动选择（按扫描优先级{executors[0] ? `：${formatExecutorOptionText(executors[0])}` : ""}）
                   </option>
                   {executors.filter((e) => e.kind === "coding_agent").length > 0 && (
                     <optgroup label="本机 Coding Agent">
                       {executors.filter((e) => e.kind === "coding_agent").map((e) => (
-                        <option key={e.id} value={e.id}>{e.name}</option>
+                        <option key={e.id} value={e.id}>{formatExecutorOptionText(e)}</option>
                       ))}
                     </optgroup>
                   )}
                   {executors.filter((e) => e.kind === "bot").length > 0 && (
                     <optgroup label="常驻 Bot（Agent Home）">
                       {executors.filter((e) => e.kind === "bot").map((e) => (
-                        <option key={e.id} value={e.id}>{e.name}</option>
+                        <option key={e.id} value={e.id}>{formatExecutorOptionText(e)}</option>
                       ))}
                     </optgroup>
                   )}
@@ -2192,6 +2691,23 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                 </select>
               </label>
             </div>
+
+            {(() => {
+              const slotAgents = executors.filter(
+                (e) => e.kind === "coding_agent" && hasExecutorSlotMeta(e),
+              );
+              if (slotAgents.length === 0) return null;
+              return (
+                <div className="ewb-executor-slot-strip" aria-label="本机 Coding Agent 模型槽位">
+                  {slotAgents.map((e) => (
+                    <span key={e.id} className="ewb-executor-slot-item">
+                      <span>{e.name}</span>
+                      {renderExecutorSlotBadges(e)}
+                    </span>
+                  ))}
+                </div>
+              );
+            })()}
 
             <div className="ewb-policy-toggles">
               <label>
@@ -2509,14 +3025,14 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                       const defExec =
                         executors.find((e) => e.id === (defaultExecutorId ?? deliverySettings.defaultExecutorId)) ??
                         executors[0];
-                      return defExec ? `（默认：${defExec.name}）` : "本机默认 Agent";
+                      return defExec ? `（默认：${formatExecutorOptionText(defExec)}）` : "本机默认 Agent";
                     })()}
                   </option>
                   {executors.filter((e) => e.kind === "coding_agent").length > 0 && (
                     <optgroup label="本机 Coding Agent">
                       {executors.filter((e) => e.kind === "coding_agent").map((e) => (
                         <option key={e.id} value={e.id}>
-                          {e.name}{deliverySettings.defaultExecutorId === e.id ? " · 默认" : ""}
+                          {formatExecutorOptionText(e, deliverySettings.defaultExecutorId === e.id ? "默认" : undefined)}
                         </option>
                       ))}
                     </optgroup>
@@ -2525,7 +3041,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                     <optgroup label="常驻 Bot（Agent Home）">
                       {executors.filter((e) => e.kind === "bot").map((e) => (
                         <option key={e.id} value={e.id}>
-                          {e.name}{deliverySettings.defaultExecutorId === e.id ? " · 默认" : ""}
+                          {formatExecutorOptionText(e, deliverySettings.defaultExecutorId === e.id ? "默认" : undefined)}
                         </option>
                       ))}
                     </optgroup>
@@ -2557,6 +3073,20 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                   );
                 })()}
               </div>
+              {(() => {
+                const selectedExec =
+                  qfExecutor !== "auto"
+                    ? executors.find((e) => e.id === qfExecutor) ?? null
+                    : executors.find((e) => e.id === (defaultExecutorId ?? deliverySettings.defaultExecutorId)) ??
+                      executors[0] ??
+                      null;
+                if (!hasExecutorSlotMeta(selectedExec)) return null;
+                return (
+                  <div className="ewb-executor-slot-strip" aria-label="当前执行者模型槽位">
+                    {renderExecutorSlotBadges(selectedExec)}
+                  </div>
+                );
+              })()}
             </div>
             <label style={{ flex: "1 1 100%" }}>
               需求描述
@@ -2885,7 +3415,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
                           : stage === "design"
                             ? "复杂任务会自动进入此列跑 Design Agent 与 grill-me。"
                             : stage === "working"
-                              ? "无运行中任务；放行后由 hflow v2 队形执行并自动把关。"
+                              ? "无运行中任务；放行后由 hflow v3 队形执行并自动把关。"
                               : isFinishArchivedView
                                 ? "暂无已归档任务；可在「已完成」列表中将任务归档。"
                                 : archivedFinishCount > 0
@@ -2914,7 +3444,10 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
         availableRepos={board?.availableRepos ?? []}
         onOpenDeliveryPolicy={() => {
           setSelectedTaskId(null);
+          setInterventionsOpen(false);
           setFleetOpen(false);
+          setNotifyOpen(false);
+          setFeederOpen(false);
           setPolicyOpen(true);
         }}
         onSetDefaultExecutor={(nextExecutorId) =>
@@ -2923,7 +3456,7 @@ export function ExecutionWorkbench({ nav, onOpenPage }: ExecutionWorkbenchProps)
         onRescanExecutors={onRescanExecutors}
         onArchiveTask={(task) => onArchiveTask(task, { rethrow: true })}
         onUnarchiveTask={(task) => onUnarchiveTask(task, { rethrow: true })}
-        onClose={() => setSelectedTaskId(null)}
+        onClose={closeTaskDrawer}
         onRefresh={() => latestLoadBoardRef.current({ silent: true })}
       />
     </section>

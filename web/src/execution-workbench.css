@@ -45,7 +45,7 @@
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
 }
 :is(.ewb-page, .ewb-drawer) button:not(.zo-mobile-menu):disabled { opacity: .5; cursor: default; }
-:is(.ewb-page, .ewb-drawer) button:not(.zo-mobile-menu):not(.ewb-btn-primary):not(.ewb-btn-forest):not(.ewb-btn-danger):not(.ewb-switch):not(.ewb-set-default-btn):not(.ewb-inline-reset-btn):not([aria-pressed="true"]):not([aria-selected="true"]):hover:not(:disabled) {
+:is(.ewb-page, .ewb-drawer) button:not(.zo-mobile-menu):not(.ewb-btn-primary):not(.ewb-btn-forest):not(.ewb-btn-danger):not(.ewb-switch):not(.ewb-set-default-btn):not(.ewb-inline-reset-btn):not(.ewb-intervention-btn):not(.ewb-worker-chip):not(.ewb-ui-verify-ts):not([aria-pressed="true"]):not([aria-selected="true"]):hover:not(:disabled) {
   background: color-mix(in srgb, var(--ewb-ink) 6%, var(--ewb-inset)); border-color: var(--ewb-ink);
 }
 .ewb-page button:focus-visible, .ewb-page input:focus-visible, .ewb-page textarea:focus-visible, .ewb-page select:focus-visible, .ewb-drawer button:focus-visible, .ewb-drawer input:focus-visible, .ewb-drawer textarea:focus-visible, .ewb-drawer select:focus-visible {
@@ -1440,3 +1440,366 @@
 .ewb-feeder-metrics em { font-style: normal; font-weight: 400; font-size: 11.5px; color: var(--ewb-muted); }
 .ewb-feeder-last { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 8px 10px; border: 1px solid var(--ewb-line); background: var(--ewb-raise); }
 .ewb-feeder-last ul { margin: 0; padding-left: 18px; font-size: 12.5px; overflow-wrap: anywhere; }
+
+/* ============================================================================
+ * hflow v3 Fusion UI: Interventions, Slot Badges, Child Workers,
+ * Run Summary Strip, Blocked Guardrail, Release Judge, UI Verify & Audit Details
+ * ============================================================================ */
+
+/* Topbar Intervention Pill & Unified Intervention Center */
+.ewb-page .ewb-pill-btn.ewb-intervention-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ewb-page .ewb-pill-btn.ewb-intervention-btn.is-has-open:not([aria-pressed="true"]) {
+  border-color: #c98e2b;
+  background: #fbf3de;
+  color: #6a4107;
+  font-weight: 600;
+}
+.ewb-page .ewb-pill-btn.ewb-intervention-btn:not(.is-has-open):not([aria-pressed="true"]):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ewb-ink) 6%, var(--ewb-inset));
+  border-color: var(--ewb-ink);
+}
+.ewb-page .ewb-pill-btn.ewb-intervention-btn.is-has-open:not([aria-pressed="true"]):hover:not(:disabled) {
+  background: #f6e7c2;
+  border-color: #a97014;
+}
+.ewb-page .ewb-intervention-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ewb-inset);
+  border: 1px solid var(--ewb-line);
+  color: var(--ewb-muted);
+  font: 600 11px/1 var(--digits, "IBM Plex Mono", monospace);
+  font-variant-numeric: tabular-nums;
+}
+.ewb-page .ewb-pill-btn.ewb-intervention-btn.is-has-open .ewb-intervention-count {
+  background: #b93829;
+  border-color: #9e2d20;
+  color: #fffaf5;
+}
+.ewb-interventions-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.ewb-intervention-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.ewb-intervention-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--ewb-line);
+  border-left: 3px solid #c98e2b;
+  background: var(--ewb-paper);
+}
+.ewb-intervention-card.is-p0 {
+  border-color: #e2c4bb;
+  border-left-color: var(--ewb-danger);
+  background: #fdf8f6;
+}
+.ewb-intervention-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ewb-intervention-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ewb-ink);
+  overflow-wrap: anywhere;
+}
+.ewb-intervention-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ewb-muted);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.ewb-intervention-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ewb-intervention-inline-input {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 12.5px;
+}
+.ewb-intervention-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Executor Model Slot Badges */
+:is(.ewb-page, .ewb-drawer) .ewb-executor-slot-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  min-width: 0;
+}
+:is(.ewb-page, .ewb-drawer) .ewb-executor-slot-item {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 7px;
+  border: 1px solid var(--ewb-line);
+  background: var(--ewb-paper);
+  font-size: 11.5px;
+  color: var(--ewb-ink);
+}
+
+/* Herdr Hidden Child Workers & v3 Run Summary Strip */
+.ewb-child-workers {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ewb-line);
+  min-width: 0;
+}
+.ewb-child-workers-meta {
+  font-size: 12px;
+  color: var(--ewb-muted);
+}
+.ewb-v3-run-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border: 1px solid #c5d3e4;
+  border-left: 3px solid var(--ewb-forest);
+  background: #f5f8fc;
+  min-width: 0;
+}
+.ewb-v3-run-head,
+.ewb-v3-run-workers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+:is(.ewb-drawer, .ewb-herdr-workspace) .ewb-worker-chip,
+:is(.ewb-drawer, .ewb-herdr-workspace) button.ewb-worker-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--ewb-line-strong);
+  border-radius: 999px;
+  background: var(--ewb-paper);
+  color: var(--ewb-ink);
+  font-size: 11.5px;
+  line-height: 1.4;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+:is(.ewb-drawer, .ewb-herdr-workspace) button.ewb-worker-chip {
+  cursor: pointer;
+}
+:is(.ewb-drawer, .ewb-herdr-workspace) button.ewb-worker-chip:hover:not(:disabled) {
+  border-color: var(--ewb-forest);
+  background: #edf6f0;
+  color: #16552d;
+}
+:is(.ewb-drawer, .ewb-herdr-workspace) .ewb-worker-chip.is-hidden,
+:is(.ewb-drawer, .ewb-herdr-workspace) button.ewb-worker-chip.is-hidden {
+  border-style: dashed;
+  border-color: #9c6a15;
+  background: #fbf5e6;
+}
+.ewb-worker-hidden-tag {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #efe0bc;
+  color: #6a4107;
+  font: 600 10px/1.4 var(--digits, "IBM Plex Mono", monospace);
+}
+
+/* Blocked Terminal Input Guardrail */
+.ewb-blocked-guard {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid #dfb7ad;
+  border-left: 3px solid var(--ewb-danger);
+  background: #fbf0eb;
+  color: var(--ewb-danger);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+/* Release Judge Escalation & UI Visual Verify inside TaskCloseoutPanel */
+.ewb-judge-escalation,
+.ewb-ui-verify-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border: 1px solid var(--ewb-line);
+  background: var(--ewb-paper);
+  min-width: 0;
+}
+.ewb-judge-escalation {
+  border-color: #e0c285;
+  background: #fffdf6;
+}
+.ewb-judge-head,
+.ewb-ui-verify-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ewb-judge-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ewb-judge-prompt {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ewb-ink);
+  white-space: pre-line;
+}
+.ewb-judge-meta {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ewb-muted);
+}
+.ewb-judge-options {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--ewb-ink);
+}
+.ewb-ui-verify-findings {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ewb-ui-verify-findings li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--ewb-line);
+  background: var(--ewb-inset);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.ewb-drawer button.ewb-ui-verify-ts,
+.ewb-ui-verify-ts {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  min-height: 0;
+  border: 1px solid #c5d3e4;
+  border-radius: 4px;
+  background: #e7eef6;
+  color: #214063;
+  font: 600 11px/1.35 var(--digits, "IBM Plex Mono", monospace);
+}
+.ewb-drawer button.ewb-ui-verify-ts:hover {
+  background: #d6e4f3;
+  border-color: #8ca8ca;
+}
+.ewb-ui-verify-video {
+  width: 100%;
+  max-height: 280px;
+  border: 1px solid var(--ewb-line);
+  border-radius: 4px;
+  background: #141413;
+}
+.ewb-ui-verify-waive {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--ewb-line);
+}
+.ewb-ui-verify-waive input {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.ewb-ui-verify-panel [role="alert"] {
+  color: var(--ewb-danger);
+  font-size: 12px;
+}
+
+/* HflowGraphPanel Audit & UI Verify Details */
+.hfg-audit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ewb-line);
+  font-size: 12px;
+  min-width: 0;
+}
+.hfg-audit-ui {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.hfg-audit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.hfg-audit-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  padding: 4px 7px;
+  border: 1px solid var(--ewb-line);
+  background: var(--ewb-paper);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.hfg-audit-ts {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: #e7eef6;
+  color: #214063;
+  font: 600 10.5px/1.4 var(--digits, "IBM Plex Mono", monospace);
+}
