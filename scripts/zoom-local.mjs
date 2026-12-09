@@ -126,6 +126,10 @@ async function start() {
     "OPC_MOBILE_BASE_URL",
     "OPC_PUBLIC_URL",
     "OPC_GTM_AGENT_URL",
+    "OPC_DATA_ANALYSIS_URL",
+    "OPC_COMMERCE_URL",
+    "OPC_GTM_URL",
+    "OPC_OPS_URL",
     "OPC_MAX_CONCURRENT_AGENTS",
   ];
   const passthroughEnv = {};
