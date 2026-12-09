@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Bundle scripts/hflow-v2 modules into single-file zero-dependency ~/.local/bin/hflow (v2)."""
+"""Bundle scripts/hflow-v2 modules into single-file zero-dependency ~/.local/bin/hflow-v2-legacy (v2)."""
 
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 import stat
 
 ROOT = Path(__file__).resolve().parent
 BASE_V1 = Path.home() / ".local/bin/hflow.v1.bak"
-TARGET = Path.home() / ".local/bin/hflow"
+TARGET = Path.home() / ".local/bin/hflow-v2-legacy"
+V3_BIN_TARGET = Path.home() / ".local/bin/hflow"
 
 MODULES = [
     ("contracts", ROOT / "contracts.py"),
@@ -74,7 +76,24 @@ def _load_hflow_v2_cli():
 '''
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Bundle legacy hflow v2 modules into ~/.local/bin/hflow-v2-legacy by default "
+            "(preserving ~/.local/bin/hflow v3)."
+        ),
+    )
+    parser.add_argument(
+        "--overwrite-v3-bin",
+        action="store_true",
+        help="Explicitly overwrite ~/.local/bin/hflow (WARNING: replaces hflow v3 binary).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    target = V3_BIN_TARGET if args.overwrite_v3_bin else TARGET
     if not BASE_V1.is_file():
         raise SystemExit(f"Missing base backup {BASE_V1}")
     base_src = BASE_V1.read_text(encoding="utf-8")
@@ -115,9 +134,10 @@ def main() -> None:
     head, tail = base_src.rsplit(main_anchor, 1)
     base_src = head + loader_block + main_anchor + tail
 
-    TARGET.write_text(base_src, encoding="utf-8")
-    TARGET.chmod(TARGET.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    print(f"Built single-file hflow v2 -> {TARGET} ({len(base_src):,} bytes)")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(base_src, encoding="utf-8")
+    target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    print(f"Built single-file hflow v2 -> {target} ({len(base_src):,} bytes)")
 
 
 if __name__ == "__main__":

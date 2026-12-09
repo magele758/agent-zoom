@@ -18,12 +18,14 @@ export interface CloseHerdrTabParams {
   env: NodeJS.ProcessEnv;
   terminal?: string | null;
   tabId?: string | null;
+  childTerminals?: string[];
 }
 
 export interface CloseHerdrTabResult {
   killedTerminal: boolean;
   closedTab: boolean;
   resolvedTabId: string | null;
+  killedChildTerminals?: string[];
 }
 
 interface HerdrLsTab {
@@ -40,18 +42,47 @@ export async function closeHerdrTerminalAndTab(params: CloseHerdrTabParams): Pro
   const { execFn, hcBin, herdrAppBin, env } = params;
   const terminal = params.terminal?.trim() ?? "";
   const explicitTabId = params.tabId?.trim() ?? "";
+  const childTerminals = Array.from(
+    new Set(
+      (params.childTerminals ?? [])
+        .map((item) => (typeof item === "string" ? item.trim() : ""))
+        .filter((item) => Boolean(item) && item !== terminal && TERMINAL_RE.test(item)),
+    ),
+  );
+  const allowedSet = new Set<string>(childTerminals);
+  if (terminal && TERMINAL_RE.test(terminal)) {
+    allowedSet.add(terminal);
+  }
+
+  // First clean up owned child worker terminals (e.g. --view hidden / --view split hf-* workers)
+  const killedChildTerminals: string[] = [];
+  for (const child of childTerminals) {
+    try {
+      await execFn(hcBin, ["kill", child], { timeout: 4000, env });
+      killedChildTerminals.push(child);
+    } catch {
+      // Child terminal may already have exited
+    }
+    try {
+      await execFn(hcBin, ["rm", child], { timeout: 4000, env });
+    } catch {
+      // Child terminal may already be removed or rm unsupported
+    }
+  }
 
   let resolvedTabId: string | null = explicitTabId && TAB_ID_RE.test(explicitTabId) ? explicitTabId : null;
   let safeToCloseTab = Boolean(resolvedTabId);
 
-  // Inspect live Herdr layout before killing so we can:
+  // Inspect live Herdr layout before killing main terminal so we can:
   // 1) discover tabId for older dispatches that only stored herdrTerminal
   // 2) verify we never close a tab that holds unrelated user terminals
   if ((terminal && TERMINAL_RE.test(terminal)) || resolvedTabId) {
     try {
       const { stdout } = await execFn(herdrAppBin, ["ls"], { timeout: 2500, env });
       const parsed = JSON.parse(stdout) as { spaces?: HerdrLsSpace[] };
+      let matched = false;
       for (const space of parsed.spaces ?? []) {
+        if (matched) break;
         for (const tab of space.tabs ?? []) {
           const tid = typeof tab.id === "string" ? tab.id.trim() : "";
           const terms = (tab.terminals ?? [])
@@ -59,14 +90,19 @@ export async function closeHerdrTerminalAndTab(params: CloseHerdrTabParams): Pro
             .filter(Boolean);
 
           if (resolvedTabId && tid === resolvedTabId) {
-            safeToCloseTab = terms.length === 0 || !terminal || terms.every((t) => t === terminal);
+            safeToCloseTab =
+              terms.length === 0 ||
+              allowedSet.size === 0 ||
+              terms.every((t) => t === terminal || allowedSet.has(t));
+            matched = true;
             break;
           }
           if (!resolvedTabId && terminal && terms.includes(terminal) && tid && TAB_ID_RE.test(tid)) {
-            if (terms.length <= 1) {
+            if (terms.every((t) => t === terminal || allowedSet.has(t))) {
               resolvedTabId = tid;
               safeToCloseTab = true;
             }
+            matched = true;
             break;
           }
         }
@@ -101,5 +137,7 @@ export async function closeHerdrTerminalAndTab(params: CloseHerdrTabParams): Pro
     }
   }
 
-  return { killedTerminal, closedTab, resolvedTabId };
+  return killedChildTerminals.length > 0
+    ? { killedTerminal, closedTab, resolvedTabId, killedChildTerminals }
+    : { killedTerminal, closedTab, resolvedTabId };
 }

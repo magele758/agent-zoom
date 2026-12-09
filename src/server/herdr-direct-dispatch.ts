@@ -34,15 +34,24 @@ import {
   type HerdrCloseoutMode,
   type HerdrFlowDispatchParams,
   type HerdrIsolationMode,
+  type HerdrWorkspacePresence,
   type HflowExecutionSnapshot,
   type PastHerdrWorkspace,
   type PipelineExecutorOption,
   type TaskRepoResolution,
 } from "../execution-pipeline-types.ts";
+import type {
+  HflowDeliverySummary,
+  HflowModelStackSnapshot,
+  UiVerifyFindingView,
+  UiVerifyGateState,
+  UiVerifyGateSummary,
+} from "../hflow-v3-fusion-types.ts";
 import type { PlanningTask } from "../task-planning-types.ts";
 import { closeHerdrTerminalAndTab, type CloseHerdrTabResult } from "./herdr-tab-cleanup.ts";
 import { resolveProjectHerdrSpace } from "./herdr-space-router.ts";
 import { readHerdrWorkspaces } from "./herdr-workspaces.ts";
+import type { HflowV3LedgerService } from "./hflow-v3-ledger.ts";
 import {
   KNOWN_CODING_AGENTS,
   buildCodingAgentLaunch,
@@ -111,6 +120,7 @@ export interface DirectDispatchDeps {
   getDefaultExecutorId?: () => string | null;
   getConcurrencyLimit?: (machine: string) => number;
   homeClient?: StageHomeClient | null;
+  ledger?: HflowV3LedgerService;
   execFn?: DirectExecFn;
   evaluatePpengGate?: PpengGateEvaluator;
   whichFn?: (command: string) => string | null;
@@ -181,6 +191,8 @@ interface DispatchQueueResult {
 export interface ApplyCloseoutOptions {
   push?: boolean;
   skipVerify?: boolean;
+  approveDeliver?: boolean;
+  resumeDeliveryId?: string | null;
   triggeredBy?: "user" | "auto_fallback";
 }
 
@@ -224,6 +236,161 @@ function nowIso(): string {
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function isHealthyExecutor(e: PipelineExecutorOption): boolean {
+  return e.available && e.healthStatus !== "blocked" && !e.degraded;
+}
+
+function isNonBlockedExecutor(e: PipelineExecutorOption): boolean {
+  return e.available && e.healthStatus !== "blocked";
+}
+
+function parseJsonFromOutput(text: string): Record<string, unknown> | null {
+  const cleaned = cleanAnsi(text).trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned);
+    return asRecord(parsed);
+  } catch {
+    // Fall through to scan for embedded JSON object
+  }
+  const lines = cleaned.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]?.trim() ?? "";
+    if (!line.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(line);
+      const rec = asRecord(parsed);
+      if (rec) return rec;
+    } catch {
+      const slice = lines.slice(i).join("\n");
+      const lastBrace = slice.lastIndexOf("}");
+      if (lastBrace > 0) {
+        try {
+          const parsed = JSON.parse(slice.slice(0, lastBrace + 1));
+          const rec = asRecord(parsed);
+          if (rec) return rec;
+        } catch {
+          // continue searching backwards
+        }
+      }
+    }
+  }
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      return asRecord(parsed);
+    } catch {
+      // not valid JSON
+    }
+  }
+  return null;
+}
+
+function parseHflowJsonOutput(stdout?: string, stderr?: string): Record<string, unknown> | null {
+  return parseJsonFromOutput(stdout ?? "") ?? parseJsonFromOutput(stderr ?? "");
+}
+
+const UI_VERIFY_GATE_STATES = new Set<UiVerifyGateState>([
+  "off",
+  "pass",
+  "blocked",
+  "missing",
+  "stale",
+  "waived",
+  "inconclusive",
+]);
+
+function normalizeUiVerifySummary(raw: unknown): UiVerifyGateSummary | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const hasRelevantKey =
+    "state" in rec ||
+    "status" in rec ||
+    "blocked" in rec ||
+    "verdictId" in rec ||
+    "verdict_id" in rec ||
+    "p0Count" in rec ||
+    "p0_count" in rec ||
+    "findings" in rec ||
+    "waiveReason" in rec ||
+    "waive_reason" in rec;
+  if (!hasRelevantKey) return null;
+
+  const strOrNull = (val: unknown): string | null =>
+    typeof val === "string" && val.trim() ? val.trim() : null;
+  const numOrNull = (val: unknown): number | null =>
+    typeof val === "number" && Number.isFinite(val) ? val : null;
+
+  const rawFindings = Array.isArray(rec.findings) ? rec.findings : [];
+  const findings: UiVerifyFindingView[] = [];
+  for (const item of rawFindings) {
+    const f = asRecord(item);
+    if (!f) continue;
+    const sevRaw = typeof f.severity === "string" ? f.severity.trim().toLowerCase() : "info";
+    const severity: UiVerifyFindingView["severity"] =
+      sevRaw === "p0" ? "p0" : sevRaw === "p1" ? "p1" : "info";
+    const summary = strOrNull(f.summary) ?? strOrNull(f.message) ?? strOrNull(f.title) ?? "";
+    if (!summary) continue;
+    findings.push({
+      severity,
+      category: strOrNull(f.category),
+      summary,
+      timestampSec: numOrNull(f.timestampSec ?? f.timestamp_sec ?? f.timestamp),
+      fixSuggestion: strOrNull(f.fixSuggestion ?? f.fix_suggestion),
+    });
+  }
+
+  const rawState = strOrNull(rec.state ?? rec.status)?.toLowerCase() ?? "";
+  let state: UiVerifyGateState;
+  if (UI_VERIFY_GATE_STATES.has(rawState as UiVerifyGateState)) {
+    state = rawState as UiVerifyGateState;
+  } else if (rawState === "fail" || rawState === "failed") {
+    state = "blocked";
+  } else if (rec.blocked === true) {
+    state = "blocked";
+  } else if (rec.blocked === false) {
+    state = "pass";
+  } else {
+    state = "inconclusive";
+  }
+
+  const blocked =
+    typeof rec.blocked === "boolean"
+      ? rec.blocked
+      : state === "blocked" || state === "missing" || state === "stale" || state === "inconclusive";
+
+  const p0Count =
+    numOrNull(rec.p0Count ?? rec.p0_count) ?? findings.filter((f) => f.severity === "p0").length;
+  const p1Count =
+    numOrNull(rec.p1Count ?? rec.p1_count) ?? findings.filter((f) => f.severity === "p1").length;
+  const videoPath = strOrNull(rec.videoPath ?? rec.video_path);
+  const videoAvailable =
+    typeof rec.videoAvailable === "boolean"
+      ? rec.videoAvailable
+      : typeof rec.video_available === "boolean"
+        ? rec.video_available
+        : Boolean(videoPath);
+
+  return {
+    state,
+    blocked,
+    verdictId: strOrNull(rec.verdictId ?? rec.verdict_id),
+    subjectSha: strOrNull(rec.subjectSha ?? rec.subject_sha),
+    p0Count,
+    p1Count,
+    videoPath,
+    videoAvailable,
+    durationMs: numOrNull(rec.durationMs ?? rec.duration_ms),
+    manifestId: strOrNull(rec.manifestId ?? rec.manifest_id),
+    waivedBy: strOrNull(rec.waivedBy ?? rec.waived_by),
+    waiveReason: strOrNull(rec.waiveReason ?? rec.waive_reason),
+    reason: strOrNull(rec.reason ?? rec.summary ?? rec.message),
+    findings,
+  };
 }
 
 export function buildEnrichedPath(basePath = process.env.PATH ?? ""): string {
@@ -400,23 +567,57 @@ function normalizeDeliveryPolicyInput(
 export function extractPendingCloseoutRunId(screen: string): string | null {
   if (!screen) return null;
   const cleaned = cleanAnsi(screen);
-  // Look for an explicit hflow closeout plan waiting for --apply
-  const applyHint = /hflow\s+closeout\s+--run\s+(run-[a-zA-Z0-9_-]+)(?:\s+--[a-z-]+)*\s+--apply\b/g;
-  const planHint = /plan_only\s*:\s*true|status\s*:\s*plan_ready|仅计划|未自动提交|回复授权|确认落盘|执行提交|awaiting_closeout/i;
-  let lastMatch: string | null = null;
+  const planHint =
+    /plan_only\s*:\s*true|status\s*:\s*plan_ready|仅计划|未自动提交|回复授权|确认落盘|执行提交|awaiting_closeout|DELIVERY\s*\[(?:needs_human|pending)\]|needs_human|待人工审批|需要人工确认/i;
+  const hasPlanHint = planHint.test(cleaned);
+  let lastDeliveredIdx = -1;
+  const deliveredRe = /DELIVERY\s*\[delivered\]/gi;
   let m: RegExpExecArray | null;
-  while ((m = applyHint.exec(cleaned)) !== null) {
-    if (m[1]) lastMatch = m[1];
+  while ((m = deliveredRe.exec(cleaned)) !== null) {
+    lastDeliveredIdx = m.index;
   }
-  if (lastMatch && planHint.test(cleaned)) {
-    return lastMatch;
-  }
-  if (planHint.test(cleaned)) {
-    const anyRun = /hflow\s+closeout\s+--run\s+(run-[a-zA-Z0-9_-]+)/g;
-    while ((m = anyRun.exec(cleaned)) !== null) {
-      if (m[1]) lastMatch = m[1];
+
+  // Look for an explicit hflow deliver command waiting for --approve / --resume / --plan
+  const deliverActionHint =
+    /hflow\s+(?:-C\s+\S+\s+)?deliver\s+--run\s+(run-[a-zA-Z0-9_-]+)(?:[^\r\n]*\s(?:--approve|--resume|--plan)\b)/g;
+  let lastDeliverAction: string | null = null;
+  let lastDeliverActionEnd = -1;
+  while ((m = deliverActionHint.exec(cleaned)) !== null) {
+    if (m[1]) {
+      lastDeliverAction = m[1];
+      lastDeliverActionEnd = m.index + m[0].length;
     }
+  }
+  if (lastDeliverAction && lastDeliveredIdx <= lastDeliverActionEnd) {
+    return lastDeliverAction;
+  }
+
+  // Look for an explicit hflow closeout plan waiting for --apply
+  const applyHint = /hflow\s+(?:-C\s+\S+\s+)?closeout\s+--run\s+(run-[a-zA-Z0-9_-]+)(?:\s+--[a-z-]+)*\s+--apply\b/g;
+  let lastMatch: string | null = null;
+  let lastMatchEnd = -1;
+  while ((m = applyHint.exec(cleaned)) !== null) {
+    if (m[1]) {
+      lastMatch = m[1];
+      lastMatchEnd = m.index + m[0].length;
+    }
+  }
+  if (lastMatch && hasPlanHint && lastDeliveredIdx <= lastMatchEnd) {
     return lastMatch;
+  }
+  if (hasPlanHint) {
+    const anyRun = /hflow\s+(?:-C\s+\S+\s+)?(?:closeout|deliver)\s+--run\s+(run-[a-zA-Z0-9_-]+)/g;
+    lastMatch = null;
+    lastMatchEnd = -1;
+    while ((m = anyRun.exec(cleaned)) !== null) {
+      if (m[1]) {
+        lastMatch = m[1];
+        lastMatchEnd = m.index + m[0].length;
+      }
+    }
+    if (lastMatch && lastDeliveredIdx <= lastMatchEnd) {
+      return lastMatch;
+    }
   }
   return null;
 }
@@ -454,6 +655,9 @@ function stripCompactionSummaryBlocks(text: string): string {
 function isPromptOrPolicyEchoLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return true;
+  if (/DELIVERY\s*\[(?:needs_human|pending)\]|UI\s+VERIFY\s+BLOCKED|UI\s+verification\s+blocked/i.test(trimmed)) {
+    return false;
+  }
   if (
     /\$OPC_CALLBACK_URL|OPC_CALLBACK_TOKEN|"event"\s*:\s*"(?:verify_failed|audit_failed|failed)"|##\s*(?:正确性质量门禁|收尾与合并授权|状态回传反钩子|执行要求)/i.test(
       trimmed,
@@ -499,17 +703,19 @@ export function detectTerminalScreenOutcome(screen: string): { kind: "failed" | 
   if (!tail) return { kind: "unknown", summary: null };
   const failLine = [...tailLines]
     .reverse()
-    .find((l) =>
-      /(?:仍未通过验收|未通过验收|验收失败|typecheck\s*失败|failed\s*回调尚未发送|测试失败|构建失败|存在阻断|合并冲突|verify_failed)/i.test(
+    .find((l) => {
+      if (/UI\s+VERIFY\s+BLOCKED|UI\s+verification\s+blocked/i.test(l)) return true;
+      if (/DELIVERY\s*\[(?:needs_human|pending)\]/i.test(l)) return false;
+      return /(?:仍未通过验收|未通过验收|验收失败|typecheck\s*失败|failed\s*回调尚未发送|测试失败|构建失败|存在阻断|合并冲突|verify_failed)/i.test(
         l,
-      ),
-    );
+      );
+    });
   if (failLine) {
     return { kind: "failed", summary: failLine.slice(0, 220) };
   }
   const blockedLine = [...tailLines]
     .reverse()
-    .find((l) => /(?:需要人工确认|等待授权|已阻塞|blocked\s*待处理)/i.test(l));
+    .find((l) => /(?:DELIVERY\s*\[(?:needs_human|pending)\]|需要人工确认|等待授权|已阻塞|blocked\s*待处理)/i.test(l));
   if (blockedLine) {
     return { kind: "blocked", summary: blockedLine.slice(0, 220) };
   }
@@ -534,7 +740,11 @@ export function isTerminalIdleOrDone(
   if (detectWorkspaceTrustPrompt(cleaned)) return true;
   const lines = cleaned.split(/\r?\n/).slice(-6).map((l) => l.trim());
   const tailJoined = lines.join("\n");
-  if (/请回复授权|回复“执行提交”|回复"执行提交"|plan_only:\s*true|status:\s*plan_ready/i.test(tailJoined)) {
+  if (
+    /请回复授权|回复“执行提交”|回复"执行提交"|plan_only:\s*true|status:\s*plan_ready|DELIVERY\s*\[(?:needs_human|pending)\]|UI\s+VERIFY\s+BLOCKED|UI\s+verification\s+blocked/i.test(
+      tailJoined,
+    )
+  ) {
     return true;
   }
   const lastNonEmpty = [...lines].reverse().find((l) => l.length > 0) ?? "";
@@ -619,6 +829,9 @@ export function buildHerdrTaskPrompt(
   } else {
     lines.push("请直接在目标目录推进：简单局部改动可直接完成；多模块/复杂任务可按需使用 `herdr-flow` 协同。");
   }
+  lines.push(
+    `- 如使用 \`herdr-flow\` v3：请在 spec 中写入 \`"task_id": "${task.id}"\`，拿到 \`run_id\` 后尽快回调 \`{"event":"started","runId":"<run_id>"}\` 绑定运行账本。`,
+  );
 
   lines.push("");
   lines.push("## 正确性质量门禁（合并前提）");
@@ -651,11 +864,11 @@ export function buildHerdrTaskPrompt(
   lines.push("");
   lines.push("## 收尾与合并授权（OPC OS 策略中心已配置）");
   if (policy.closeoutMode === "manual") {
-    lines.push("- 当前策略为 **人工确认（`plan_only`）**：门禁通过后仅执行 `hflow closeout --run \"$R\"` 生成收尾计划，不要自动提交、合并或推送，等待人工确认。");
+    lines.push("- 当前策略为 **人工确认（`plan_only`）**：门禁通过后仅执行 `hflow closeout --run \"$R\"` 生成收尾计划，不要自动提交、合并或推送，等待人工确认；如使用 `herdr-flow` v3 请优先执行 `hflow deliver --run \"$R\" --plan`。");
   } else if (isPpengTarget && policy.closeoutMode !== "open_pr" && !policy.protectedRepo) {
-    lines.push("- 当前仓库受 **ppeng-agent-core 服务端能力不降级硬门禁** 保护：请在独立特性分支提交清洁代码（或仅执行 `hflow closeout --run \"$R\"` 出计划），**严禁自行执行 `git merge`、`git push` 或 `hflow closeout --apply` 合入主分支**；完成后回调 `event: \"awaiting_closeout\"`，由 OPC OS 服务端复核能力评估不降级后再执行合并。");
+    lines.push("- 当前仓库受 **ppeng-agent-core 服务端能力不降级硬门禁** 保护：请在独立特性分支提交清洁代码（或仅执行 `hflow closeout --run \"$R\"` / `hflow deliver --run \"$R\" --plan` 出计划），**严禁自行执行 `git merge`、`git push`、`hflow closeout --apply` 或 `hflow deliver` 合入主分支**；完成后回调 `event: \"awaiting_closeout\"`，由 OPC OS 服务端复核能力评估不降级后再执行合并。");
   } else if (policy.closeoutMode === "open_pr" || policy.protectedRepo) {
-    lines.push("- 当前仓库为 **受保护仓（提 PR）**：门禁全部通过后，已获用户预先授权在独立分支规范 `git commit`、推送分支并创建 Pull Request（`gh pr create`），如使用 `herdr-flow` v3 请在 spec 中配置 `\"closeoutPolicy\": { \"mode\": \"open_pr\", \"protectedRepo\": true }`（或加 `--protected`）并执行 `hflow closeout --run \"$R\" --protected --apply`，清理临时 worktree/子终端后汇报 PR 链接；不要直接合并主分支。");
+    lines.push("- 当前仓库为 **受保护仓（提 PR）**：门禁全部通过后，已获用户预先授权在独立分支规范 `git commit`、推送分支并创建 Pull Request（`gh pr create`），如使用 `herdr-flow` v3 请在 spec 中配置 `\"closeoutPolicy\": { \"mode\": \"open_pr\", \"protectedRepo\": true }`（或加 `--protected`）并执行 `hflow closeout --run \"$R\" --protected --apply`（v3 优先使用 `hflow deliver --run \"$R\"` 按受保护仓规则提 PR），清理临时 worktree/子终端后汇报 PR 链接；不要直接合并主分支。");
   } else {
     const pushFlag = policy.autoPush || policy.closeoutMode === "auto_merge_push";
     lines.push(
@@ -663,8 +876,8 @@ export function buildHerdrTaskPrompt(
     );
     lines.push(
       pushFlag
-        ? '  - 如使用 `herdr-flow` v3：在 spec JSON 中写入 `"closeoutPolicy": { "mode": "auto_merge", "protectedRepo": false, "autoPush": true }`（或命令行附加 `--auto-closeout --auto-push`），核对计划无冲突后直接执行 `hflow closeout --run "$R" --apply --auto-push` 落盘提交/合并、推送并清场；'
-        : '  - 如使用 `herdr-flow` v3：在 spec JSON 中写入 `"closeoutPolicy": { "mode": "auto_merge", "protectedRepo": false, "autoPush": false }`（或命令行附加 `--auto-closeout`），核对计划无冲突后直接执行 `hflow closeout --run "$R" --apply` 落盘提交/合并并清场；',
+        ? '  - 如使用 `herdr-flow` v3：在 spec JSON 中写入 `"closeoutPolicy": { "mode": "auto_merge", "protectedRepo": false, "autoPush": true }`（或命令行附加 `--auto-closeout --auto-push`），核对计划无冲突后优先使用 `hflow deliver --run "$R"`（或直接执行 `hflow closeout --run "$R" --apply --auto-push`）落盘提交/合并、推送并清场；'
+        : '  - 如使用 `herdr-flow` v3：在 spec JSON 中写入 `"closeoutPolicy": { "mode": "auto_merge", "protectedRepo": false, "autoPush": false }`（或命令行附加 `--auto-closeout`），核对计划无冲突后优先使用 `hflow deliver --run "$R"`（或直接执行 `hflow closeout --run "$R" --apply`）落盘提交/合并并清场；',
     );
     lines.push("  - 如新建了特性分支开发：验收通过后必须切回基准主分支（如 `main`）执行 `git merge --no-edit <特性分支>` 并删除已合入的临时分支/worktree，不要把工作区留在未合并的临时分支上；");
     lines.push(
@@ -680,6 +893,9 @@ export function buildHerdrTaskPrompt(
     if (callbackContext.channel === "herdr_coding_agent") {
       lines.push(
         "当前终端环境已自动注入 `$OPC_CALLBACK_URL` 与 `$OPC_CALLBACK_TOKEN`（仅限本任务回传），请务必在结束节点执行对应命令，OPC OS 看板会立即更新状态：",
+      );
+      lines.push(
+        '- 启动 `herdr-flow` v3 拿到 `run_id` 后（推荐第一时间绑定）：`curl -fsS --noproxy \'*\' -X POST "$OPC_CALLBACK_URL" -H "Authorization: Bearer $OPC_CALLBACK_TOKEN" -H "Content-Type: application/json" -d \'{"event":"started","runId":"<run_id>","summary":"已启动 hflow v3 run"}\'`',
       );
       lines.push(
         '- 合并/提交完成后（**必调**）：`curl -fsS --noproxy \'*\' -X POST "$OPC_CALLBACK_URL" -H "Authorization: Bearer $OPC_CALLBACK_TOKEN" -H "Content-Type: application/json" -d \'{"event":"merged","commitSha":"<sha>","branch":"<branch>","verifyPassed":true,"auditVerdict":"PASS","summary":"<一句话总结>"}\'`',
@@ -1024,13 +1240,27 @@ export class HerdrDirectDispatchService {
     const configured = (this.deps.getDefaultExecutorId?.() ?? "").trim();
     if (configured && configured !== "auto") {
       const matched = executors.find(
-        (e) => e.available && (e.id === configured || e.command === configured),
+        (e) => e.available && e.healthStatus !== "blocked" && (e.id === configured || e.command === configured),
       );
       if (matched) return matched.id;
+      const matchedBlocked = executors.find(
+        (e) => e.available && (e.id === configured || e.command === configured),
+      );
+      if (matchedBlocked) {
+        const healthyFallback = executors.find((e) => e.kind === "coding_agent" && isHealthyExecutor(e));
+        return healthyFallback?.id ?? matchedBlocked.id;
+      }
     }
+    const healthyCoding = executors.find((e) => e.kind === "coding_agent" && isHealthyExecutor(e));
+    if (healthyCoding) return healthyCoding.id;
+    const nonBlockedCoding = executors.find((e) => e.kind === "coding_agent" && isNonBlockedExecutor(e));
+    if (nonBlockedCoding) return nonBlockedCoding.id;
     const codingAgent = executors.find((e) => e.kind === "coding_agent" && e.available);
+    if (codingAgent) return codingAgent.id;
+    const healthyAny = executors.find(isHealthyExecutor);
+    if (healthyAny) return healthyAny.id;
     const anyAvailable = executors.find((e) => e.available);
-    return codingAgent?.id ?? anyAvailable?.id ?? executors[0]?.id ?? null;
+    return anyAvailable?.id ?? executors[0]?.id ?? null;
   }
 
   private withResolvedDefault(result: ExecutorScanResult): ExecutorScanResult {
@@ -1040,9 +1270,9 @@ export class HerdrDirectDispatchService {
   }
 
   async scanExecutors(forceRefresh = false): Promise<ExecutorScanResult> {
-    const startScan = (): Promise<ExecutorScanResult> => {
-      if (this.scanInflight) return this.scanInflight;
-      const pending = this.performScan()
+    const startScan = (refresh: boolean): Promise<ExecutorScanResult> => {
+      if (!refresh && this.scanInflight) return this.scanInflight;
+      const pending = this.performScan(refresh)
         .then((result) => {
           this.scanCache = { at: Date.now(), result };
           return result;
@@ -1055,23 +1285,34 @@ export class HerdrDirectDispatchService {
     };
     if (!forceRefresh && this.scanCache) {
       if (Date.now() - this.scanCache.at >= EXECUTOR_CACHE_MS) {
-        void startScan().catch(() => {});
+        void startScan(false).catch(() => {});
       }
       return this.withResolvedDefault(this.scanCache.result);
     }
-    const result = await startScan();
+    const result = await startScan(forceRefresh);
     return this.withResolvedDefault(result);
   }
 
-  private async performScan(): Promise<ExecutorScanResult> {
+  private async performScan(forceRefresh = false): Promise<ExecutorScanResult> {
     const env = this.enrichedEnv();
     const enrichedPath = env.PATH ?? "";
     const which = this.deps.whichFn ?? ((cmd: string) => resolveExecutableInPath(cmd, enrichedPath));
+
+    let modelStack: HflowModelStackSnapshot | null = null;
+    if (this.deps.ledger) {
+      try {
+        modelStack = await this.deps.ledger.readModelStackSnapshot(forceRefresh);
+      } catch {
+        modelStack = null;
+      }
+    }
 
     const codingAgents: PipelineExecutorOption[] = [];
     for (const spec of KNOWN_CODING_AGENTS) {
       const binPath = which(spec.command);
       if (!binPath) continue;
+      const slotInfo =
+        this.deps.ledger && modelStack ? this.deps.ledger.pickSlotForCli(spec.command, modelStack) : null;
       codingAgents.push({
         id: spec.id,
         kind: "coding_agent",
@@ -1083,6 +1324,23 @@ export class HerdrDirectDispatchService {
         trustStrategy: spec.trustStrategy,
         launchMode: spec.launchMode,
         available: true,
+        ...(slotInfo
+          ? {
+              slot: slotInfo.slot,
+              modelId: slotInfo.effectiveModel || null,
+              modelFamily: slotInfo.modelFamily || null,
+              quotaBucket: slotInfo.quotaBucket || null,
+              pinned: slotInfo.pinned,
+              reliability: slotInfo.reliability,
+              degraded: slotInfo.degraded,
+              healthStatus: slotInfo.healthStatus,
+              blockedReason:
+                slotInfo.healthStatus === "blocked"
+                  ? (slotInfo.reason ?? slotInfo.failureDomain ?? "blocked")
+                  : (slotInfo.reason ?? null),
+              extraArgs: Array.isArray(slotInfo.extraArgs) ? [...slotInfo.extraArgs] : [],
+            }
+          : {}),
       });
     }
 
@@ -1197,7 +1455,7 @@ export class HerdrDirectDispatchService {
     taskId: string,
     opts?: { force?: boolean; delayMs?: number; expectedWorkspace?: string },
   ): Promise<{ ok: true } & CloseHerdrTabResult> {
-    const noop = { ok: true as const, killedTerminal: false, closedTab: false, resolvedTabId: null };
+    const noop: { ok: true } & CloseHerdrTabResult = { ok: true as const, killedTerminal: false, closedTab: false, resolvedTabId: null };
     const task = this.getTaskForTabCleanup(taskId);
     if (!task) return noop;
     const direct = extractTaskPipelineMetadata(task.metadata, task.sourceRef).directDispatch;
@@ -1228,13 +1486,46 @@ export class HerdrDirectDispatchService {
       const terminal = direct.herdrTerminal?.trim();
       const before = (await this.readWorkspaces())(taskId, direct);
       if (!this.isSameDispatch(direct, extractTaskPipelineMetadata(this.deps.taskPlanning.getTask(taskId).metadata).directDispatch)) return noop;
-      const alreadyGone = before.tab === "closed" && before.process === "ended";
+      const discoveredChildren: string[] = [];
+      for (const w of before.childWorkers ?? []) {
+        const addr = w.address?.trim();
+        if (addr && addr !== terminal) discoveredChildren.push(addr);
+      }
+      if (this.deps.ledger) {
+        const resolvedRunId = this.deps.ledger.resolveRunForTask({
+          taskId,
+          herdrTerminal: direct.herdrTerminal,
+          repoPath: direct.repoPath,
+          dispatchedAt: direct.dispatchedAt,
+          explicitRunId:
+            before.activeRunId ?? direct.activeRunId ?? direct.delivery?.activeRunId ?? direct.delivery?.pendingRunId ?? null,
+          liveTerminals: before.childWorkers,
+        });
+        if (resolvedRunId) {
+          const ledgerRun = this.deps.ledger.readRunSummary(resolvedRunId);
+          for (const attempt of ledgerRun?.attempts ?? []) {
+            const addr = attempt.terminalId?.trim();
+            if (addr && addr !== terminal) discoveredChildren.push(addr);
+          }
+        }
+      }
+      const childTerminals = Array.from(new Set(discoveredChildren));
+      const hasLiveChildWorkers = (before.childWorkers ?? []).some((w) => w.state === "live");
+      const alreadyGone = before.tab === "closed" && before.process === "ended" && !hasLiveChildWorkers;
+      const childTerminalSet = new Set(childTerminals);
+      const allowedTerminals = new Set<string>([...childTerminals, ...(terminal ? [terminal] : [])]);
       const checkedExec: DirectExecFn = async (file, args, options) => {
-        if (args[0] === "kill" || args[0] === "do") {
+        if (args[0] === "kill" || args[0] === "rm" || args[0] === "do") {
           this.requireWorkspace(taskId, herdrWorkspaceKey(direct));
         }
-        if (args[0] === "kill" && (before.process === "ended" || (before.process === "unknown" && before.tab !== "open"))) {
-          throw new Error("Cannot identify an active task terminal");
+        if (args[0] === "kill") {
+          const targetTerm = args[1] ?? "";
+          if (
+            !childTerminalSet.has(targetTerm) &&
+            (before.process === "ended" || (before.process === "unknown" && before.tab !== "open"))
+          ) {
+            throw new Error("Cannot identify an active task terminal");
+          }
         }
         if (file === herdrAppBin && args[0] === "do" && args[1] === "tab.close") {
           // The helper can fall back to the explicit ID. Require a fresh layout
@@ -1247,7 +1538,14 @@ export class HerdrDirectDispatchService {
           const matches = (layout.spaces ?? []).flatMap((space) => space.tabs ?? [])
             .filter((tab) => tab.id?.trim() === args[3]);
           const panes = matches[0]?.terminals;
-          if (matches.length !== 1 || !Array.isArray(panes) || !panes.every((pane) => terminal && pane?.terminal?.trim() === terminal)) {
+          if (
+            matches.length !== 1 ||
+            !Array.isArray(panes) ||
+            !panes.every((pane) => {
+              const addr = pane?.terminal?.trim();
+              return Boolean(addr && ((terminal && addr === terminal) || allowedTerminals.has(addr)));
+            })
+          ) {
             throw new Error("Refusing to close a Herdr tab without a verified layout");
           }
         }
@@ -1260,10 +1558,12 @@ export class HerdrDirectDispatchService {
         env,
         terminal: direct.herdrTerminal,
         tabId: direct.herdrTabId,
+        childTerminals,
       });
-      if (!alreadyGone && !result.killedTerminal && !result.closedTab) {
+      if (!alreadyGone && !result.killedTerminal && !result.closedTab && !(result.killedChildTerminals && result.killedChildTerminals.length > 0)) {
         const presence = (await this.readWorkspaces())(taskId, direct);
-        if (presence.tab !== "closed" || presence.process !== "ended") {
+        const stillHasLiveChildren = (presence.childWorkers ?? []).some((w) => w.state === "live");
+        if (presence.tab !== "closed" || presence.process !== "ended" || stillHasLiveChildren) {
           if (opts?.force) throw new ApiError(503, "workspace_close_unconfirmed", "Herdr 尚未确认关闭，请刷新工作区状态后重试。");
           return { ok: true as const, ...result };
         }
@@ -1335,7 +1635,14 @@ export class HerdrDirectDispatchService {
     let chosen: PipelineExecutorOption | undefined;
     if (requestedExecutor === "auto") {
       const choices = newWorkspace ? scan.executors.filter((e) => e.kind === "coding_agent") : scan.executors;
-      chosen = choices.find((e) => e.id === scan.defaultExecutorId) ?? choices[0];
+      chosen =
+        choices.find((e) => e.id === scan.defaultExecutorId && isHealthyExecutor(e)) ??
+        choices.find((e) => e.kind === "coding_agent" && isHealthyExecutor(e)) ??
+        choices.find(isHealthyExecutor) ??
+        choices.find((e) => e.id === scan.defaultExecutorId && isNonBlockedExecutor(e)) ??
+        choices.find(isNonBlockedExecutor) ??
+        choices.find((e) => e.id === scan.defaultExecutorId) ??
+        choices[0];
     } else {
       chosen = scan.executors.find((e) => e.id === requestedExecutor || e.command === requestedExecutor || e.botId === requestedExecutor);
     }
@@ -1626,14 +1933,22 @@ export class HerdrDirectDispatchService {
   ): Promise<DirectHerdrDispatchRecord> {
     const spec = findCodingAgentAdapter(executor.id) ?? findCodingAgentAdapter(executor.command);
     const binPath = (matchedMachine ? executor.command : executor.binPath ?? executor.command) ?? "claude";
-    const launch = options?.resume
-      ? {
-          cliArgs: options.resume.cliArgs,
-          launchMode: spec?.launchMode ?? ("print_session" as const),
-          sessionId: options.resume.sessionId,
-          trustStrategy: spec?.trustStrategy ?? "官方会话续接模式（--resume）",
-        }
-      : buildCodingAgentLaunch(spec, prompt, cwd);
+    let launch: ReturnType<typeof buildCodingAgentLaunch>;
+    if (options?.resume) {
+      launch = {
+        cliArgs: options.resume.cliArgs,
+        launchMode: spec?.launchMode ?? ("print_session" as const),
+        sessionId: options.resume.sessionId,
+        trustStrategy: spec?.trustStrategy ?? "官方会话续接模式（--resume）",
+      };
+    } else if (this.deps.ledger && executor.slot && (executor.modelId?.trim() || executor.extraArgs?.length)) {
+      const launchOpts: CodingAgentLaunchOptions & { modelId?: string | null; extraArgs?: string[] } = {};
+      if (executor.modelId?.trim()) launchOpts.modelId = executor.modelId.trim();
+      if (executor.extraArgs?.length) launchOpts.extraArgs = [...executor.extraArgs];
+      launch = buildCodingAgentLaunch(spec, prompt, cwd, launchOpts);
+    } else {
+      launch = buildCodingAgentLaunch(spec, prompt, cwd);
+    }
     const cliArgs = launch.cliArgs;
 
     const env = this.enrichedEnv();
@@ -1866,6 +2181,7 @@ export class HerdrDirectDispatchService {
     let status: DirectHerdrDispatchRecord["status"] = direct.status;
     let rawState: string = direct.status;
     let screen = direct.lastScreen ?? "";
+    let workspacePresence: HerdrWorkspacePresence | null = null;
 
     if (direct.channel === "agent_home_bot" && direct.botTaskId && this.deps.homeClient) {
       const homeTask = await this.deps.homeClient.read(direct.botTaskId);
@@ -1892,7 +2208,9 @@ export class HerdrDirectDispatchService {
       } catch {
         rawState = "unreachable";
         const presence = (await this.readWorkspaces())(taskId, direct);
-        if (presence.process !== "live") {
+        workspacePresence = presence;
+        const hasLiveChildWorkers = (presence.childWorkers ?? []).some((w) => w.state === "live");
+        if (presence.process !== "live" && !hasLiveChildWorkers) {
           const fresh = this.deps.taskPlanning.getTask(taskId);
           const current = extractTaskPipelineMetadata(fresh.metadata, fresh.sourceRef).directDispatch;
           if (!this.isSameDispatch(direct, current)) throw new ApiError(409, "workspace_changed", "任务的执行会话已经变化。");
@@ -1904,6 +2222,17 @@ export class HerdrDirectDispatchService {
             botTaskId: null, screen: current.lastScreen ?? "", delivery: current.delivery ?? null,
             deliveryPolicy: current.deliveryPolicy ?? null, updatedAt: now,
           };
+        }
+        if (hasLiveChildWorkers) {
+          rawState = "live/child_workers";
+          status = "running";
+        }
+      }
+      if (!workspacePresence) {
+        try {
+          workspacePresence = (await this.readWorkspaces())(taskId, direct);
+        } catch {
+          workspacePresence = null;
         }
       }
       screen = "";
@@ -1925,8 +2254,29 @@ export class HerdrDirectDispatchService {
       Boolean(pipe.protectedRepo),
     );
     const gitSnap = direct.repoPath ? await this.inspectGitState(direct.repoPath) : null;
+    const childWorkers = workspacePresence?.childWorkers ?? [];
     const pendingRunId = extractPendingCloseoutRunId(screen) ?? direct.delivery?.pendingRunId ?? null;
-    const detectedPrUrl = extractPrUrlFromText(screen) ?? task.prUrl ?? direct.delivery?.prUrl ?? null;
+    const explicitRunId =
+      pendingRunId ?? workspacePresence?.activeRunId ?? direct.activeRunId ?? direct.delivery?.activeRunId ?? null;
+    const activeRunId =
+      this.deps.ledger?.resolveRunForTask({
+        taskId,
+        herdrTerminal: direct.herdrTerminal,
+        repoPath: direct.repoPath,
+        dispatchedAt: direct.dispatchedAt,
+        explicitRunId,
+        liveTerminals: childWorkers,
+      }) ?? explicitRunId;
+    const ledgerRun = activeRunId ? (this.deps.ledger?.readRunSummary(activeRunId) ?? null) : null;
+    const deliveryEngine = activeRunId ? (this.deps.ledger?.readLatestDeliveryForRun(activeRunId) ?? null) : null;
+    const uiVerify = activeRunId ? (this.deps.ledger?.readUiVerifyForRun(activeRunId) ?? null) : null;
+    const effectiveDeliveryEngine = deliveryEngine ?? direct.delivery?.deliveryEngine ?? null;
+    const effectiveUiVerify = uiVerify ?? direct.delivery?.uiVerify ?? null;
+    const effectiveActiveRunId = activeRunId ?? direct.activeRunId ?? direct.delivery?.activeRunId ?? null;
+
+    const hasActiveSubwork = childWorkers.some((w) => w.state === "live") || ledgerRun?.status === "running";
+    const detectedPrUrl =
+      extractPrUrlFromText(screen) ?? deliveryEngine?.prUrl ?? task.prUrl ?? direct.delivery?.prUrl ?? null;
     const baseSha = direct.baseSha ?? direct.delivery?.baseSha ?? null;
     const headSha = gitSnap?.headSha ?? null;
     const dirtyFiles = gitSnap?.dirtyFiles ?? [];
@@ -1937,7 +2287,10 @@ export class HerdrDirectDispatchService {
       Boolean(titleNeedle.length >= 10) &&
       Boolean(gitSnap?.commitSubject?.toLowerCase().includes(titleNeedle));
     const headAdvanced = Boolean(headSha && ((baseSha && headSha !== baseSha) || (!baseSha && subjectMatchesTask)));
-    const terminalIdle = isTerminalIdleOrDone(rawState, status, screen);
+    const terminalIdle = hasActiveSubwork ? false : isTerminalIdleOrDone(rawState, status, screen);
+    if (hasActiveSubwork) {
+      status = "running";
+    }
     const screenOutcome = terminalIdle ? detectTerminalScreenOutcome(screen) : { kind: "unknown" as const, summary: null };
     const isProtected = effectivePolicy.protectedRepo || effectivePolicy.closeoutMode === "open_pr";
     const pendingPpengCloseout = Boolean(pendingRunId && task.status !== "done" &&
@@ -1949,9 +2302,22 @@ export class HerdrDirectDispatchService {
         gitSnap?.branch &&
         gitSnap.branch !== direct.baseBranch,
     );
+    const screenCleaned = cleanAnsi(screen);
+    const uiVerifyWaived = effectiveUiVerify?.state === "waived" && effectiveUiVerify.blocked === false;
+    const uiVerifyBlocked = Boolean(effectiveUiVerify?.blocked === true);
+    const deliveryNeedsHuman = effectiveDeliveryEngine?.status === "needs_human";
+    const screenNeedsHuman =
+      effectiveDeliveryEngine?.status !== "delivered" &&
+      /DELIVERY\s*\[(?:needs_human|pending)\]/i.test(screenCleaned);
+    const screenUiBlocked =
+      !uiVerifyWaived && /UI\s+VERIFY\s+BLOCKED|UI\s+verification\s+blocked/i.test(screenCleaned);
 
+    const clearedOldUiBlock = uiVerifyWaived && direct.delivery?.phase === "ui_blocked";
     let delivery: DirectDispatchDeliveryInfo = {
-      state: direct.delivery?.state === "verify_failed" ? "verify_failed" : "in_progress",
+      state:
+        hasActiveSubwork || clearedOldUiBlock
+          ? "in_progress"
+          : (direct.delivery?.state === "verify_failed" ? "verify_failed" : "in_progress"),
       baseSha,
       headSha,
       branch: gitSnap?.branch ?? direct.baseBranch ?? null,
@@ -1959,12 +2325,15 @@ export class HerdrDirectDispatchService {
       commitSubject: headAdvanced ? gitSnap?.commitSubject ?? null : direct.delivery?.commitSubject ?? null,
       prUrl: detectedPrUrl,
       pendingRunId,
+      activeRunId: effectiveActiveRunId,
       dirtyFiles,
-      phase: direct.delivery?.phase ?? null,
-      verifyPassed: direct.delivery?.verifyPassed ?? null,
+      phase: clearedOldUiBlock ? "ui_waived" : (direct.delivery?.phase ?? null),
+      verifyPassed: clearedOldUiBlock ? null : (direct.delivery?.verifyPassed ?? null),
       auditVerdict: direct.delivery?.auditVerdict ?? null,
       verifyOutput: direct.delivery?.verifyOutput ?? null,
       summary: direct.delivery?.summary ?? null,
+      deliveryEngine: effectiveDeliveryEngine,
+      uiVerify: effectiveUiVerify,
       checkedAt: now,
     };
 
@@ -1974,7 +2343,52 @@ export class HerdrDirectDispatchService {
     let closeoutRecord: CloseoutState | undefined;
     let reconcilerEvent: DirectCallbackEventRecord | null = null;
 
-    if (detectedPrUrl && isProtected) {
+    if (hasActiveSubwork) {
+      const liveCount = childWorkers.filter((w) => w.state === "live").length;
+      delivery = {
+        ...delivery,
+        state: "in_progress",
+        phase: "subworkers_running",
+        summary:
+          liveCount > 0
+            ? `检测到 ${liveCount} 个活跃 hflow 子 Worker 正在执行${effectiveActiveRunId ? `（${effectiveActiveRunId}）` : ""}`
+            : `hflow v3 运行 ${effectiveActiveRunId ?? ""} 正在执行中`,
+      };
+      status = "running";
+      autoFinished = false;
+      shouldCleanupTab = false;
+    } else if (uiVerifyBlocked || (terminalIdle && screenUiBlocked)) {
+      delivery = {
+        ...delivery,
+        state: "verify_failed",
+        phase: "ui_blocked",
+        verifyPassed: false,
+        pendingRunId: pendingRunId ?? effectiveActiveRunId,
+        summary:
+          effectiveUiVerify?.reason ||
+          (effectiveUiVerify && effectiveUiVerify.p0Count > 0
+            ? `UI 终验存在 ${effectiveUiVerify.p0Count} 个 P0 阻断项`
+            : "UI 终验阻断，禁止自动合并"),
+      };
+      status = "failed";
+      nextTaskStatus = task.status !== "done" ? "failed" : undefined;
+      autoFinished = false;
+      shouldCleanupTab = false;
+    } else if (deliveryNeedsHuman || (terminalIdle && screenNeedsHuman)) {
+      delivery = {
+        ...delivery,
+        state: "awaiting_closeout",
+        phase: "needs_human",
+        pendingRunId: pendingRunId ?? effectiveActiveRunId,
+        summary:
+          effectiveDeliveryEngine?.escalation?.prompt ||
+          effectiveDeliveryEngine?.summary ||
+          "自主交付等待人工确认（needs_human）",
+      };
+      status = "blocked";
+      autoFinished = false;
+      shouldCleanupTab = false;
+    } else if (detectedPrUrl && isProtected) {
       delivery = {
         ...delivery,
         state: "pr_open",
@@ -2179,7 +2593,7 @@ export class HerdrDirectDispatchService {
         autoFinished = false;
         reconcilerEvent = null;
       }
-    } else if (direct.delivery?.phase === CAPABILITY_EVAL_DEGRADED) {
+    } else if (!hasActiveSubwork && !uiVerifyBlocked && !deliveryNeedsHuman && direct.delivery?.phase === CAPABILITY_EVAL_DEGRADED) {
       // Keep the failure visible when an unchanged terminal still advertises its closeout plan.
       const fallbackKey = `${task.id}:${pendingRunId || headSha || "branch"}`;
       if (!opts?.allowAutoFallbackApply || delivery.state !== "awaiting_closeout" || this.attemptedFallbackRuns.has(fallbackKey)) {
@@ -2193,6 +2607,7 @@ export class HerdrDirectDispatchService {
 
     const updatedRecord: DirectHerdrDispatchRecord = {
       ...direct,
+      activeRunId: effectiveActiveRunId,
       status,
       deliveryPolicy: effectivePolicy,
       delivery,
@@ -2209,7 +2624,7 @@ export class HerdrDirectDispatchService {
     }
     this.persistDirectDispatch(fresh, updatedRecord, nextTaskStatus, closeoutRecord, detectedPrUrl);
 
-    if (autoFinished || (shouldCleanupTab && task.status === "done")) {
+    if (!hasActiveSubwork && (autoFinished || (shouldCleanupTab && task.status === "done"))) {
       if (effectivePolicy.autoCleanupHerdrTab && !updatedRecord.herdrTabCleaned) {
         await this.closeTaskHerdrTab(task.id);
       }
@@ -2219,7 +2634,16 @@ export class HerdrDirectDispatchService {
       }
     } else if (
       opts?.allowAutoFallbackApply &&
+      !hasActiveSubwork &&
+      !uiVerifyBlocked &&
+      !deliveryNeedsHuman &&
+      !screenNeedsHuman &&
+      !screenUiBlocked &&
       delivery.state === "awaiting_closeout" &&
+      delivery.phase !== "needs_human" &&
+      delivery.phase !== "ui_blocked" &&
+      delivery.deliveryEngine?.status !== "needs_human" &&
+      delivery.uiVerify?.blocked !== true &&
       (pendingRunId || onUnmergedFeatureBranch) &&
       terminalIdle &&
       effectivePolicy.autoFallbackApply &&
@@ -2253,7 +2677,11 @@ export class HerdrDirectDispatchService {
           // Verification failed or closeout failed; failure state is persisted in applyCloseout
           const latest = extractTaskPipelineMetadata(this.deps.taskPlanning.getTask(task.id).metadata, task.sourceRef).directDispatch;
           if (latest?.delivery) delivery = latest.delivery;
-          if (latest?.delivery?.phase === CAPABILITY_EVAL_DEGRADED) status = "failed";
+          if (latest?.delivery?.state === "verify_failed" || latest?.delivery?.phase === CAPABILITY_EVAL_DEGRADED) {
+            status = "failed";
+          } else if (latest?.delivery?.phase === "needs_human") {
+            status = "blocked";
+          }
         }
       }
     }
@@ -2292,9 +2720,26 @@ export class HerdrDirectDispatchService {
       if (direct.status === "queued") throw new ApiError(409, "dispatch_queued", "任务仍在等待执行槽位。");
       const repoPath = direct.repoPath || this.resolveTaskRepoPath(task);
       const pendingRunId = direct.delivery?.pendingRunId ?? extractPendingCloseoutRunId(direct.lastScreen ?? "");
+      const activeRunId =
+        pendingRunId ??
+        direct.activeRunId ??
+        direct.delivery?.activeRunId ??
+        this.deps.ledger?.resolveRunForTask({
+          taskId,
+          herdrTerminal: direct.herdrTerminal,
+          repoPath,
+          dispatchedAt: direct.dispatchedAt,
+          explicitRunId: null,
+        }) ??
+        null;
+      const useV3Deliver = Boolean(
+        activeRunId &&
+          (this.deps.ledger || opts?.approveDeliver || opts?.resumeDeliveryId || direct.delivery?.deliveryEngine),
+      );
+      const effectiveRunId = pendingRunId ?? (useV3Deliver ? activeRunId : null);
       const ppeng = isPpengAgentCoreTarget(ppengTaskTarget(task, repoPath, direct.delivery?.prUrl ?? pipe.execution?.closeout?.prUrl));
       const validRepoPath = Boolean(repoPath && isAbsolute(repoPath) && existsSync(repoPath));
-      const pendingTarget = ppeng && pendingRunId && validRepoPath ? readPpengGateCloseoutTarget(repoPath, pendingRunId) : null;
+      const pendingTarget = ppeng && effectiveRunId && validRepoPath ? readPpengGateCloseoutTarget(repoPath, effectiveRunId) : null;
 
       const policy = this.resolveEffectivePolicy(
         task.project,
@@ -2328,17 +2773,17 @@ export class HerdrDirectDispatchService {
         if (ppeng) this.persistCapabilityGateFailure(task, direct, error);
         throw error;
       };
-      let gitBefore = validRepoPath && (!pendingRunId || pendingTarget) ? await this.inspectGitState(repoPath, true) : null;
+      let gitBefore = validRepoPath && (!effectiveRunId || pendingTarget) ? await this.inspectGitState(repoPath, true) : null;
       let evaluatedSha = pendingTarget?.sha ?? gitBefore?.headSha ?? undefined;
       const evaluate = async () => {
-        const gateError = await this.capabilityGateError(task, direct, { repoPath, targetSha: evaluatedSha, closeoutRunId: pendingRunId });
+        const gateError = await this.capabilityGateError(task, direct, { repoPath, targetSha: evaluatedSha, closeoutRunId: effectiveRunId });
         refresh();
         if (gateError) {
           this.persistCapabilityGateFailure(task, direct, gateError);
           throw gateError;
         }
       };
-      if (ppeng && !pendingRunId && gitBefore?.dirtyFiles.length &&
+      if (ppeng && !effectiveRunId && gitBefore?.dirtyFiles.length &&
         ![direct.capabilityEvalVerdict, direct.delivery?.auditVerdict].some(isPpengDegradedVerdict)) {
         // Prepare a candidate away from the target branch, then evaluate its committed tree.
         refresh();
@@ -2352,10 +2797,10 @@ export class HerdrDirectDispatchService {
       }
       await evaluate();
       if (!validRepoPath) throw new ApiError(400, "invalid_repo_path", `目标工作目录不存在：${repoPath || "未配置"}`);
-      if ((!pendingRunId || pendingTarget) && !gitBefore?.isRepo) {
+      if ((!effectiveRunId || pendingTarget) && !gitBefore?.isRepo) {
         throw new ApiError(400, "not_git_repo", `目录不是 Git 仓库，无法执行合并：${repoPath}`);
       }
-      if (ppeng && pendingRunId && !pendingTarget) rejectChangedTarget();
+      if (ppeng && effectiveRunId && !pendingTarget) rejectChangedTarget();
 
       const pendingGitBefore = pendingTarget ? await this.inspectGitState(pendingTarget.cwd, true) : null;
       if (pendingTarget && (pendingGitBefore?.headSha !== evaluatedSha || pendingGitBefore?.dirtyFiles.length)) rejectChangedTarget();
@@ -2401,9 +2846,9 @@ export class HerdrDirectDispatchService {
         if (!afterVerify.isRepo || afterVerify.headSha !== gitBefore.headSha || afterVerify.branch !== gitBefore.branch ||
           afterVerify.dirtyFiles.join("\0") !== gitBefore.dirtyFiles.join("\0")) rejectChangedTarget();
       }
-      if (pendingTarget && pendingRunId) {
+      if (pendingTarget && effectiveRunId) {
         const afterVerify = await this.inspectGitState(pendingTarget.cwd, true);
-        const currentTarget = readPpengGateCloseoutTarget(repoPath, pendingRunId);
+        const currentTarget = readPpengGateCloseoutTarget(repoPath, effectiveRunId);
         if (afterVerify.headSha !== evaluatedSha || afterVerify.dirtyFiles.length > 0 ||
           !currentTarget || currentTarget.sha !== evaluatedSha || currentTarget.cwd !== pendingTarget.cwd || currentTarget.base !== pendingTarget.base) {
           rejectChangedTarget();
@@ -2411,29 +2856,221 @@ export class HerdrDirectDispatchService {
       }
       refresh();
 
-      // Step 2: Execute closeout (hflow --apply if pendingRunId exists, else safe git commit / PR)
+      // Step 2: Execute closeout (hflow deliver / closeout --apply if effectiveRunId exists, else safe git commit / PR)
       let usedRunId: string | null = null;
       let prUrl: string | null = direct.delivery?.prUrl ?? task.prUrl ?? null;
+      let step2DeliveryEngine: HflowDeliverySummary | null = null;
+      let step2UiVerify: UiVerifyGateSummary | null = null;
+      let step2Status = "";
 
-      if (pendingRunId) {
-        usedRunId = pendingRunId;
+      if (effectiveRunId) {
+        usedRunId = effectiveRunId;
         const hflow = this.hflowBinary(enrichedPath);
-        const args = ["-C", repoPath, "closeout", "--run", pendingRunId, "--apply", "--json"];
-        if (isProtected) args.push("--protected");
-        if (shouldPush) args.push("--auto-push");
+        const resumeId = opts?.resumeDeliveryId?.trim() || null;
+        const args = useV3Deliver
+          ? [
+              "-C",
+              repoPath,
+              "deliver",
+              "--run",
+              effectiveRunId,
+              ...(resumeId ? ["--resume", resumeId] : ["--approve"]),
+              "--no-inbox",
+              "--json",
+            ]
+          : [
+              "-C",
+              repoPath,
+              "closeout",
+              "--run",
+              effectiveRunId,
+              "--apply",
+              "--json",
+              ...(isProtected ? ["--protected"] : []),
+              ...(shouldPush ? ["--auto-push"] : []),
+            ];
+
+        let hflowStdout = "";
+        let hflowStderr = "";
+        let hflowExecError: unknown = null;
         try {
-          const { stdout } = await this.exec()(hflow, args, {
+          const res = await this.exec()(hflow, args, {
             cwd: repoPath,
             timeout: CLOSEOUT_TIMEOUT_MS,
             maxBuffer: 2 * 1024 * 1024,
             env,
           });
-          prUrl = extractPrUrlFromText(stdout) ?? prUrl;
+          hflowStdout = res.stdout;
+          hflowStderr = res.stderr;
         } catch (err) {
+          hflowExecError = err;
           const errObj = err as { stdout?: string; stderr?: string; message?: string };
-          const detail = `${errObj.stderr ?? ""}\n${errObj.stdout ?? ""}\n${errObj.message ?? ""}`.trim().slice(0, 500);
-          throw new ApiError(502, "hflow_closeout_failed", `hflow closeout --apply 失败：${detail}`);
+          hflowStdout = errObj.stdout ?? "";
+          hflowStderr = errObj.stderr ?? "";
         }
+
+        const parsed = parseHflowJsonOutput(hflowStdout, hflowStderr);
+        const parsedUiVerify = normalizeUiVerifySummary(parsed?.ui_verify ?? parsed?.uiVerify);
+        const ledgerUiVerify = this.deps.ledger?.readUiVerifyForRun(effectiveRunId) ?? null;
+        const latestUiVerify = parsedUiVerify ?? ledgerUiVerify ?? direct.delivery?.uiVerify ?? null;
+        const ledgerDeliveryEngine = this.deps.ledger?.readLatestDeliveryForRun(effectiveRunId) ?? null;
+        const latestDeliveryEngine = ledgerDeliveryEngine ?? direct.delivery?.deliveryEngine ?? null;
+        step2DeliveryEngine = latestDeliveryEngine;
+        step2UiVerify = latestUiVerify;
+
+        const parsedStatus = typeof parsed?.status === "string" ? parsed.status.trim().toLowerCase() : "";
+        step2Status = parsedStatus;
+        const parsedOkFalse = parsed?.ok === false;
+        const combinedOutput = cleanAnsi(`${hflowStdout}\n${hflowStderr}`);
+        const parsedUiBlocked =
+          parsedUiVerify?.blocked === true ||
+          parsed?.code === "ui_verify_blocked" ||
+          parsed?.error === "ui_verify_blocked" ||
+          /UI\s+VERIFY\s+BLOCKED|UI\s+verification\s+blocked/i.test(combinedOutput);
+        const isUiBlockedFailure =
+          parsedUiBlocked ||
+          (Boolean(hflowExecError || parsedOkFalse || parsedStatus === "failed" || parsedStatus === "needs_fix") &&
+            latestUiVerify?.blocked === true);
+        const isNeedsHuman =
+          parsedStatus === "needs_human" ||
+          parsed?.code === "needs_human" ||
+          parsed?.error === "needs_human" ||
+          (!isUiBlockedFailure &&
+            Boolean(hflowExecError || parsedOkFalse) &&
+            (latestDeliveryEngine?.status === "needs_human" || /DELIVERY\s*\[needs_human\]/i.test(combinedOutput)));
+        const isFailedStatus =
+          Boolean(hflowExecError) ||
+          parsedOkFalse ||
+          parsedStatus === "failed" ||
+          parsedStatus === "needs_fix" ||
+          parsedStatus === "aborted" ||
+          isUiBlockedFailure ||
+          isNeedsHuman;
+
+        if (isFailedStatus) {
+          const failNow = nowIso();
+          const parsedEscalation = asRecord(parsed?.escalation);
+          const parsedEscalationPrompt =
+            typeof parsedEscalation?.prompt === "string" && parsedEscalation.prompt.trim()
+              ? parsedEscalation.prompt.trim()
+              : null;
+          const parsedMsg =
+            (typeof parsed?.summary === "string" && parsed.summary.trim()) ||
+            (typeof parsed?.reason === "string" && parsed.reason.trim()) ||
+            (typeof parsed?.message === "string" && parsed.message.trim()) ||
+            (typeof parsed?.error === "string" && parsed.error.trim()) ||
+            "";
+          const errMessage =
+            hflowExecError instanceof Error
+              ? hflowExecError.message
+              : hflowExecError
+                ? String(hflowExecError)
+                : "";
+          const rawDetail = `${hflowStderr}\n${hflowStdout}\n${errMessage}`.trim();
+
+          if (isUiBlockedFailure) {
+            const uiSummary =
+              latestUiVerify?.reason ||
+              parsedMsg ||
+              (latestUiVerify && latestUiVerify.p0Count > 0
+                ? `UI 终验存在 ${latestUiVerify.p0Count} 个 P0 阻断项`
+                : "UI 终验阻断，禁止自动合并");
+            const persistedUiVerify: UiVerifyGateSummary = latestUiVerify ?? {
+              state: "blocked",
+              blocked: true,
+              verdictId: null,
+              subjectSha: null,
+              p0Count: 0,
+              p1Count: 0,
+              videoPath: null,
+              videoAvailable: false,
+              durationMs: null,
+              manifestId: null,
+              reason: uiSummary,
+              findings: [],
+            };
+            const failedDelivery: DirectDispatchDeliveryInfo = {
+              ...(direct.delivery ?? { state: "verify_failed", checkedAt: failNow }),
+              state: "verify_failed",
+              phase: "ui_blocked",
+              verifyPassed: false,
+              activeRunId: effectiveRunId,
+              pendingRunId: effectiveRunId,
+              uiVerify: persistedUiVerify,
+              deliveryEngine: latestDeliveryEngine,
+              summary: uiSummary,
+              checkedAt: failNow,
+            };
+            this.persistDirectDispatch(task, {
+              ...direct,
+              activeRunId: effectiveRunId,
+              status: "failed",
+              delivery: failedDelivery,
+              updatedAt: failNow,
+            });
+            throw new ApiError(422, "ui_verify_blocked", `UI 终验阻断：${uiSummary.slice(0, 400)}`);
+          }
+
+          if (isNeedsHuman) {
+            const humanSummary =
+              parsedEscalationPrompt ||
+              parsedMsg ||
+              latestDeliveryEngine?.escalation?.prompt ||
+              latestDeliveryEngine?.summary ||
+              "自主交付等待人工确认（needs_human）";
+            const humanDelivery: DirectDispatchDeliveryInfo = {
+              ...(direct.delivery ?? { state: "awaiting_closeout", checkedAt: failNow }),
+              state: "awaiting_closeout",
+              phase: "needs_human",
+              activeRunId: effectiveRunId,
+              pendingRunId: effectiveRunId,
+              deliveryEngine: latestDeliveryEngine,
+              uiVerify: latestUiVerify,
+              summary: humanSummary,
+              checkedAt: failNow,
+            };
+            this.persistDirectDispatch(task, {
+              ...direct,
+              activeRunId: effectiveRunId,
+              status: "blocked",
+              delivery: humanDelivery,
+              updatedAt: failNow,
+            });
+            throw new ApiError(409, "delivery_needs_human", humanSummary.slice(0, 400));
+          }
+
+          const detail = (parsedMsg || rawDetail).slice(0, 500);
+          const failedDelivery: DirectDispatchDeliveryInfo = {
+            ...(direct.delivery ?? { state: "verify_failed", checkedAt: failNow }),
+            state: "verify_failed",
+            phase: "hflow_closeout_failed",
+            verifyPassed: false,
+            activeRunId: effectiveRunId,
+            pendingRunId: effectiveRunId,
+            uiVerify: latestUiVerify,
+            deliveryEngine: latestDeliveryEngine,
+            summary: detail || (useV3Deliver ? "hflow deliver 失败" : "hflow closeout --apply 失败"),
+            checkedAt: failNow,
+          };
+          this.persistDirectDispatch(task, {
+            ...direct,
+            activeRunId: effectiveRunId,
+            status: "failed",
+            delivery: failedDelivery,
+            updatedAt: failNow,
+          });
+          throw new ApiError(
+            502,
+            "hflow_closeout_failed",
+            `${useV3Deliver ? "hflow deliver" : "hflow closeout --apply"} 失败：${detail}`,
+          );
+        }
+
+        const parsedPrUrl =
+          (typeof parsed?.pr_url === "string" && parsed.pr_url.trim()) ||
+          (typeof parsed?.prUrl === "string" && parsed.prUrl.trim()) ||
+          null;
+        prUrl = parsedPrUrl ?? extractPrUrlFromText(hflowStdout) ?? latestDeliveryEngine?.prUrl ?? prUrl;
       } else {
         if (!gitBefore?.isRepo || !evaluatedSha) {
           throw new ApiError(400, "not_git_repo", `目录不是 Git 仓库，无法执行合并：${repoPath}`);
@@ -2487,7 +3124,20 @@ export class HerdrDirectDispatchService {
       const gitAfter = await this.inspectGitState(repoPath);
       refresh();
       const now = nowIso();
-      const landedAsPr = Boolean(isProtected && prUrl);
+      const finalActiveRunId = effectiveRunId ?? direct.activeRunId ?? direct.delivery?.activeRunId ?? null;
+      const finalDeliveryEngine =
+        (finalActiveRunId ? this.deps.ledger?.readLatestDeliveryForRun(finalActiveRunId) : null) ??
+        step2DeliveryEngine ??
+        direct.delivery?.deliveryEngine ??
+        null;
+      const finalUiVerify =
+        (finalActiveRunId ? this.deps.ledger?.readUiVerifyForRun(finalActiveRunId) : null) ??
+        step2UiVerify ??
+        direct.delivery?.uiVerify ??
+        null;
+      const landedAsPr = Boolean(
+        prUrl && (isProtected || step2Status === "pr_waiting" || finalDeliveryEngine?.status === "pr_waiting"),
+      );
       const delivery: DirectDispatchDeliveryInfo = {
         state: landedAsPr ? "pr_open" : "merged",
         baseSha: direct.baseSha ?? null,
@@ -2497,9 +3147,12 @@ export class HerdrDirectDispatchService {
         commitSubject: gitAfter.commitSubject,
         prUrl,
         pendingRunId: null,
+        activeRunId: finalActiveRunId,
         dirtyFiles: gitAfter.dirtyFiles,
         verifyPassed: verifyCmd ? verified : direct.delivery?.verifyPassed ?? null,
         verifyOutput,
+        deliveryEngine: finalDeliveryEngine,
+        uiVerify: finalUiVerify,
         summary: landedAsPr
           ? `已复验并创建 PR：${prUrl}`
           : `已复验并落盘合并 ${gitAfter.headSha?.slice(0, 7) ?? ""}${shouldPush ? "（已 push）" : ""}`,
@@ -2524,6 +3177,7 @@ export class HerdrDirectDispatchService {
       const nextStatus: PlanningTask["status"] = landedAsPr ? "pr_open" : "done";
       const nextDirect: DirectHerdrDispatchRecord = {
         ...direct,
+        activeRunId: finalActiveRunId,
         status: landedAsPr ? "running" : "done",
         deliveryPolicy: policy,
         delivery,
@@ -2545,6 +3199,147 @@ export class HerdrDirectDispatchService {
     } finally {
       this.applyingTasks.delete(taskId);
     }
+  }
+
+  async waiveUiVerify(
+    taskId: string,
+    reason: string,
+  ): Promise<{
+    ok: true;
+    taskId: string;
+    runId: string;
+    uiVerify: UiVerifyGateSummary;
+    delivery: DirectDispatchDeliveryInfo;
+    task: PlanningTask;
+  }> {
+    const trimmedReason = reason.trim();
+    if (!trimmedReason) {
+      throw new ApiError(400, "waive_reason_required", "放行 UI 终验必须填写原因");
+    }
+    const task = this.deps.taskPlanning.getTask(taskId);
+    const pipe = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
+    const direct = pipe.directDispatch;
+    if (!direct) {
+      throw new ApiError(404, "no_direct_dispatch", "该任务尚未通过 Herdr / Bot 直发。");
+    }
+    const repoPath = direct.repoPath || this.resolveTaskRepoPath(task);
+    if (!repoPath) {
+      throw new ApiError(400, "missing_repo_path", "无法确定任务对应的仓库路径，无法执行 UI 终验放行。");
+    }
+    const runId =
+      direct.delivery?.pendingRunId ??
+      direct.delivery?.activeRunId ??
+      direct.activeRunId ??
+      extractPendingCloseoutRunId(direct.lastScreen ?? "") ??
+      this.deps.ledger?.resolveRunForTask({
+        taskId,
+        herdrTerminal: direct.herdrTerminal,
+        repoPath,
+        dispatchedAt: direct.dispatchedAt,
+        explicitRunId: null,
+      }) ??
+      null;
+    if (!runId) {
+      throw new ApiError(400, "missing_run_id", "未找到关联的 hflow runId，无法执行 UI 终验放行。");
+    }
+
+    const env = this.enrichedEnv();
+    const hflow = this.hflowBinary(env.PATH ?? "");
+    let stdout = "";
+    let stderr = "";
+    try {
+      const res = await this.exec()(
+        hflow,
+        ["-C", repoPath, "ui-verify", "waive", "--run", runId, "--reason", trimmedReason, "--json"],
+        {
+          cwd: existsSync(repoPath) ? repoPath : undefined,
+          timeout: 30_000,
+          maxBuffer: 1024 * 1024,
+          env,
+        },
+      );
+      stdout = res.stdout;
+      stderr = res.stderr;
+    } catch (err) {
+      const errObj = err as { stdout?: string; stderr?: string; message?: string };
+      const detail = `${errObj.stderr ?? ""}\n${errObj.stdout ?? ""}\n${errObj.message ?? ""}`.trim().slice(0, 400);
+      throw new ApiError(502, "ui_verify_waive_failed", `hflow ui-verify waive 失败：${detail}`);
+    }
+
+    const parsed = parseHflowJsonOutput(stdout, stderr);
+    if (parsed?.ok === false) {
+      const detail =
+        (typeof parsed.reason === "string" && parsed.reason.trim()) ||
+        (typeof parsed.message === "string" && parsed.message.trim()) ||
+        (typeof parsed.error === "string" && parsed.error.trim()) ||
+        stdout.trim().slice(0, 400);
+      throw new ApiError(502, "ui_verify_waive_failed", `hflow ui-verify waive 失败：${detail}`);
+    }
+
+    const ledgerUi = this.deps.ledger?.readUiVerifyForRun(runId) ?? null;
+    const parsedUi = normalizeUiVerifySummary(parsed?.ui_verify ?? parsed?.uiVerify ?? parsed);
+    const baseUi = ledgerUi ?? parsedUi ?? direct.delivery?.uiVerify ?? null;
+    const uiVerify: UiVerifyGateSummary = {
+      verdictId: baseUi?.verdictId ?? null,
+      subjectSha: baseUi?.subjectSha ?? null,
+      p0Count: baseUi?.p0Count ?? 0,
+      p1Count: baseUi?.p1Count ?? 0,
+      videoPath: baseUi?.videoPath ?? null,
+      videoAvailable: baseUi?.videoAvailable ?? false,
+      durationMs: baseUi?.durationMs ?? null,
+      manifestId: baseUi?.manifestId ?? null,
+      waivedBy: baseUi?.waivedBy ?? null,
+      reason: baseUi?.reason ?? null,
+      findings: baseUi?.findings ?? [],
+      state: "waived",
+      blocked: false,
+      waiveReason: trimmedReason,
+    };
+
+    const now = nowIso();
+    const prevDelivery = direct.delivery ?? { state: "awaiting_closeout" as const, checkedAt: now };
+    const wasUiBlockedOrFailed = prevDelivery.phase === "ui_blocked" || prevDelivery.state === "verify_failed";
+    const delivery: DirectDispatchDeliveryInfo = {
+      ...prevDelivery,
+      state: wasUiBlockedOrFailed ? "awaiting_closeout" : prevDelivery.state,
+      phase: wasUiBlockedOrFailed ? "ui_waived" : prevDelivery.phase ?? "ui_waived",
+      verifyPassed: prevDelivery.phase === "ui_blocked" ? null : prevDelivery.verifyPassed,
+      activeRunId: runId,
+      pendingRunId: prevDelivery.pendingRunId ?? runId,
+      uiVerify,
+      summary: `UI 终验已人工放行：${trimmedReason}`,
+      checkedAt: now,
+    };
+
+    this.attemptedFallbackRuns.delete(`${task.id}:${runId}`);
+
+    const freshTask = this.deps.taskPlanning.getTask(taskId);
+    const freshDirect = extractTaskPipelineMetadata(freshTask.metadata, freshTask.sourceRef).directDispatch ?? direct;
+    const nextTaskStatus: PlanningTask["status"] | undefined =
+      freshTask.status === "failed" ? "in_progress" : undefined;
+    const nextDirectStatus: DirectHerdrDispatchRecord["status"] =
+      freshDirect.status === "failed" || freshDirect.status === "blocked" ? "running" : freshDirect.status;
+
+    this.persistDirectDispatch(
+      freshTask,
+      {
+        ...freshDirect,
+        activeRunId: runId,
+        status: nextDirectStatus,
+        delivery,
+        updatedAt: now,
+      },
+      nextTaskStatus,
+    );
+
+    return {
+      ok: true as const,
+      taskId,
+      runId,
+      uiVerify,
+      delivery,
+      task: this.deps.taskPlanning.getTask(taskId),
+    };
   }
 
   private appendCallbackEvent(
@@ -2622,7 +3417,12 @@ export class HerdrDirectDispatchService {
         ...eventRecord,
         summary: payloadSummary ?? (payloadExitCode === 0 ? "Herdr 进程正常退出，已触发即时回流核验" : `Herdr 进程异常退出（exit ${payloadExitCode ?? "?"}）`),
       });
-      this.persistDirectDispatch(task, { ...direct, callbackEvents: nextEvents, updatedAt: now });
+      this.persistDirectDispatch(task, {
+        ...direct,
+        activeRunId: payloadRunId ?? direct.activeRunId ?? null,
+        callbackEvents: nextEvents,
+        updatedAt: now,
+      });
       if (task.status === "done") {
         const curDelivery: DirectDispatchDeliveryInfo = direct.delivery ?? { state: "merged", checkedAt: now };
         return { ok: true, taskId: task.id, event, stage: "finish", status: "done", delivery: curDelivery, autoFinished: false };
@@ -2654,8 +3454,14 @@ export class HerdrDirectDispatchService {
         return { ok: true, taskId: task.id, event, stage: "working", status: "failed", delivery: failDelivery, autoFinished: false };
       }
       // The shell reports the child exit before the Herdr terminal itself exits.
-      if (sameDispatch && !failedReceipt && live.status !== "failed" &&
-          (latestDirect.status === "running" || latestDirect.status === "dispatched")) {
+      if (
+        sameDispatch &&
+        !failedReceipt &&
+        live.status !== "failed" &&
+        live.rawState !== "live/child_workers" &&
+        live.delivery?.phase !== "subworkers_running" &&
+        (latestDirect.status === "running" || latestDirect.status === "dispatched")
+      ) {
         this.persistDirectDispatch(freshTask, { ...latestDirect, status: "done", updatedAt: now });
       }
       return {
@@ -2686,6 +3492,7 @@ export class HerdrDirectDispatchService {
     let closeoutRecord: CloseoutState | undefined;
     let autoFinished = false;
 
+    const preservePendingOnly = event === "started" || event === "progress";
     const callbackDelivery = (): DirectDispatchDeliveryInfo => ({
       ...(direct.delivery ?? { state: "in_progress", checkedAt: now }),
       phase: payloadPhase ?? event,
@@ -2695,7 +3502,10 @@ export class HerdrDirectDispatchService {
       commitSha: payloadSha ?? (gitSnap?.headSha && gitSnap.headSha !== direct.baseSha ? gitSnap.headSha : direct.delivery?.commitSha ?? null),
       commitSubject: gitSnap?.commitSubject ?? direct.delivery?.commitSubject ?? null,
       prUrl: payloadPrUrl ?? direct.delivery?.prUrl ?? task.prUrl ?? null,
-      pendingRunId: payloadRunId ?? direct.delivery?.pendingRunId ?? null,
+      pendingRunId: preservePendingOnly
+        ? (direct.delivery?.pendingRunId ?? null)
+        : (payloadRunId ?? direct.delivery?.pendingRunId ?? null),
+      activeRunId: payloadRunId ?? direct.activeRunId ?? direct.delivery?.activeRunId ?? null,
       dirtyFiles,
       verifyPassed: (event === "pr_open" && payloadVerifyPassed === true ? null : payloadVerifyPassed) ?? direct.delivery?.verifyPassed ?? null,
       auditVerdict: payloadAuditVerdict ?? direct.delivery?.auditVerdict ?? null,
@@ -2818,12 +3628,34 @@ export class HerdrDirectDispatchService {
         nextTaskStatus = "pr_open";
       }
     } else if (event === "awaiting_closeout") {
+      const cbRunId = payloadRunId ?? delivery.pendingRunId ?? delivery.activeRunId ?? null;
+      const ledgerDelivery = cbRunId ? (this.deps.ledger?.readLatestDeliveryForRun(cbRunId) ?? null) : null;
+      const ledgerUi = cbRunId ? (this.deps.ledger?.readUiVerifyForRun(cbRunId) ?? null) : null;
+      const uiBlocked = ledgerUi?.blocked === true;
+      const needsHuman = ledgerDelivery?.status === "needs_human";
       delivery = {
         ...delivery,
-        state: "awaiting_closeout",
-        pendingRunId: payloadRunId ?? delivery.pendingRunId ?? null,
-        summary: payloadSummary ?? (payloadRunId ? `收尾计划 ${payloadRunId} 等待 --apply` : "等待落盘合并"),
+        state: uiBlocked ? "verify_failed" : "awaiting_closeout",
+        phase: uiBlocked ? "ui_blocked" : needsHuman ? "needs_human" : (payloadPhase ?? event),
+        pendingRunId: cbRunId,
+        activeRunId: cbRunId ?? delivery.activeRunId ?? null,
+        deliveryEngine: ledgerDelivery ?? delivery.deliveryEngine ?? null,
+        uiVerify: ledgerUi ?? delivery.uiVerify ?? null,
+        summary:
+          payloadSummary ??
+          (uiBlocked
+            ? (ledgerUi?.reason ?? "UI 终验阻断，禁止自动合并")
+            : needsHuman
+              ? (ledgerDelivery?.escalation?.prompt ?? ledgerDelivery?.summary ?? "自主交付等待人工确认（needs_human）")
+              : cbRunId
+                ? `收尾计划 ${cbRunId} 等待 --apply`
+                : "等待落盘合并"),
       };
+      if (uiBlocked) {
+        nextDirectStatus = "failed";
+      } else if (needsHuman) {
+        nextDirectStatus = "blocked";
+      }
     } else if (event === "verify_failed" || event === "audit_failed" || event === "failed") {
       delivery = {
         ...delivery,
@@ -2844,6 +3676,7 @@ export class HerdrDirectDispatchService {
 
     const updatedRecord: DirectHerdrDispatchRecord = {
       ...direct,
+      activeRunId: payloadRunId ?? direct.activeRunId ?? direct.delivery?.activeRunId ?? null,
       status: nextDirectStatus,
       deliveryPolicy: effectivePolicy,
       delivery,
@@ -2863,6 +3696,10 @@ export class HerdrDirectDispatchService {
     } else if (
       event === "awaiting_closeout" &&
       delivery.pendingRunId &&
+      delivery.phase !== "needs_human" &&
+      delivery.phase !== "ui_blocked" &&
+      delivery.deliveryEngine?.status !== "needs_human" &&
+      delivery.uiVerify?.blocked !== true &&
       effectivePolicy.autoFallbackApply &&
       (effectivePolicy.closeoutMode === "auto_merge" || effectivePolicy.closeoutMode === "auto_merge_push") &&
       !this.attemptedFallbackRuns.has(`${task.id}:${delivery.pendingRunId}`) &&
@@ -3419,6 +4256,7 @@ export function registerHerdrDirectDispatchRoutes(
   app.use(`${base}/tasks/:id/live-status`, guard);
   app.use(`${base}/tasks/:id/send`, guard);
   app.use(`${base}/tasks/:id/apply-closeout`, guard);
+  app.use(`${base}/tasks/:id/waive-ui-verify`, guard);
   app.use(`${base}/tasks/:id/mark-done`, guard);
   app.use(`${base}/tasks/:id/stop`, guard);
   app.use(`${base}/tasks/:id/close-tab`, guard);
@@ -3465,8 +4303,19 @@ export function registerHerdrDirectDispatchRoutes(
     const result = await service.applyCloseout(c.req.param("id"), {
       push: typeof body.push === "boolean" ? body.push : undefined,
       skipVerify: typeof body.skipVerify === "boolean" ? body.skipVerify : undefined,
+      approveDeliver: typeof body.approveDeliver === "boolean" ? body.approveDeliver : undefined,
+      resumeDeliveryId: typeof body.resumeDeliveryId === "string" ? body.resumeDeliveryId : undefined,
       triggeredBy: "user",
     });
+    return c.json(result);
+  });
+
+  app.post(`${base}/tasks/:id/waive-ui-verify`, async (c) => {
+    const body = await readJsonBody(c, true);
+    const result = await service.waiveUiVerify(
+      c.req.param("id"),
+      typeof body.reason === "string" ? body.reason : "",
+    );
     return c.json(result);
   });
 

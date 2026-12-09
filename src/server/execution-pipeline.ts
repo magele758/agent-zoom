@@ -3,6 +3,7 @@
  * (todo / design / working / finish), dual-source admission,
  * repo closeout policy, and the unified board projection.
  */
+import { basename } from "node:path";
 import type { Context, Hono } from "hono";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -51,6 +52,10 @@ import {
   type TaskRiskTier,
   type FleetNodeSummary,
 } from "../execution-pipeline-types.ts";
+import {
+  CentralTaskIngestSchema,
+  type CentralTaskIngestResult,
+} from "../hflow-v3-fusion-types.ts";
 import type { QueueLoadFeederStatusView } from "../queue-load-feeder-types.ts";
 import type { PlanningTask } from "../task-planning-types.ts";
 import type { WorkspaceLookup } from "./herdr-workspaces.ts";
@@ -61,6 +66,7 @@ import {
   sanitizeHerdrFlowParams,
   type ExecutorScanResult,
 } from "./herdr-direct-dispatch.ts";
+import { normalizeCanonicalHostAlias } from "./hflow-v3-ledger.ts";
 import { isUmbrellaProjectName } from "./task-repo-matcher.ts";
 import { ApiError } from "./logic.ts";
 import {
@@ -253,6 +259,7 @@ export interface ExecutionPipelineDeps {
   isAutopilotEnabled?: () => boolean;
   getAutopilotSummary?: () => unknown;
   getFleetNodes?: () => Promise<FleetNodeSummary[]>;
+  getActiveHflowWorkersByHost?: () => Record<string, number>;
   getQueueFeederStatus?: () => Promise<QueueLoadFeederStatusView | null> | QueueLoadFeederStatusView | null;
   getExecutors?: () => Promise<ExecutorScanResult>;
   getHerdrWorkspaces?: () => Promise<WorkspaceLookup>;
@@ -883,16 +890,18 @@ export class ExecutionPipelineService {
   ): PipelineConcurrencySnapshot {
     const settings = this.getConcurrencySettings();
     const overrides = new Map(Object.entries(settings.perMachineLimits).map(([host, limit]) => [host.toLowerCase(), limit]));
-    const machines = new Map<string, { machine: string; activeCount: number; queuedCount: number }>();
+    const machines = new Map<
+      string,
+      { machine: string; activeDirectCount: number; activeHflowWorkerCount: number; queuedCount: number }
+    >();
     const ensureMachine = (host: string) => {
       const machine = normalizeDispatchMachine(host);
       const key = machine.toLowerCase();
-      const info = machines.get(key) ?? { machine, activeCount: 0, queuedCount: 0 };
+      const info = machines.get(key) ?? { machine, activeDirectCount: 0, activeHflowWorkerCount: 0, queuedCount: 0 };
       machines.set(key, info);
       return info;
     };
     for (const host of ["local", ...extraMachines, ...Object.keys(settings.perMachineLimits)]) ensureMachine(host);
-    let totalActive = 0;
     let totalQueued = 0;
     const scheduledHosts = new Map<string, string>();
     for (const { task, dispatch, machine } of listScheduledDirectDispatches(this.deps.taskPlanning)) {
@@ -902,24 +911,66 @@ export class ExecutionPipelineService {
         info.queuedCount += 1;
         totalQueued += 1;
       } else {
-        info.activeCount += 1;
-        totalActive += 1;
+        info.activeDirectCount += 1;
       }
     }
     for (const [taskId, machine] of launchReservations ?? []) {
       if (scheduledHosts.get(taskId) === machine.toLowerCase()) continue;
-      ensureMachine(machine).activeCount += 1;
-      totalActive += 1;
+      ensureMachine(machine).activeDirectCount += 1;
     }
+    const hasHflowWorkerSource = typeof this.deps.getActiveHflowWorkersByHost === "function";
+    if (hasHflowWorkerSource) {
+      let workerCounts: Record<string, number> = {};
+      try {
+        const raw = this.deps.getActiveHflowWorkersByHost!();
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          workerCounts = raw;
+        }
+      } catch {
+        workerCounts = {};
+      }
+      for (const [rawHost, rawCount] of Object.entries(workerCounts)) {
+        if (typeof rawCount !== "number" || !Number.isFinite(rawCount) || rawCount <= 0) continue;
+        const count = Math.floor(rawCount);
+        if (count <= 0) continue;
+        const normalizedHost = normalizeDispatchMachine(normalizeCanonicalHostAlias(rawHost));
+        ensureMachine(normalizedHost).activeHflowWorkerCount += count;
+      }
+    }
+    let totalActive = 0;
+    const machineSlots = [...machines].map(([key, info]) => {
+      const custom = overrides.get(key);
+      const limit = custom ?? settings.defaultMaxConcurrent;
+      const activeCount = Math.max(info.activeDirectCount, info.activeHflowWorkerCount);
+      totalActive += activeCount;
+      const availableSlots = Math.max(0, limit - activeCount);
+      const isCustomLimit = custom !== undefined;
+      if (hasHflowWorkerSource) {
+        return {
+          machine: info.machine,
+          limit,
+          activeCount,
+          activeDirectCount: info.activeDirectCount,
+          activeHflowWorkerCount: info.activeHflowWorkerCount,
+          queuedCount: info.queuedCount,
+          availableSlots,
+          isCustomLimit,
+        };
+      }
+      return {
+        machine: info.machine,
+        limit,
+        activeCount,
+        queuedCount: info.queuedCount,
+        availableSlots,
+        isCustomLimit,
+      };
+    });
     return {
       settings,
       totalActive,
       totalQueued,
-      machines: [...machines].map(([key, info]) => {
-        const custom = overrides.get(key);
-        const limit = custom ?? settings.defaultMaxConcurrent;
-        return { ...info, limit, availableSlots: Math.max(0, limit - info.activeCount), isCustomLimit: custom !== undefined };
-      }),
+      machines: machineSlots,
     };
   }
 
@@ -1361,6 +1412,152 @@ export class ExecutionPipelineService {
     return { task: advanced.task, stage: advanced.stage, autoAdvanced: true };
   }
 
+  async ingestCentralTask(rawInput: unknown): Promise<CentralTaskIngestResult> {
+    const parsed = CentralTaskIngestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new ApiError(
+        400,
+        "invalid_central_intake",
+        parsed.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "),
+      );
+    }
+    const input = parsed.data;
+    const sourceRef = `agent-home:${input.externalRef}`;
+    const existing = this.deps.taskPlanning
+      .listTasks({ includeSubtasks: true })
+      .find((t) => (t.sourceRef ?? "").trim() === sourceRef);
+
+    if (existing) {
+      const pipe = extractTaskPipelineMetadata(existing.metadata, existing.sourceRef);
+      const stage = mapTaskStatusToPipelineStage(existing.status, existing.metadata);
+      const started =
+        stage === "working" ||
+        stage === "finish" ||
+        Boolean(pipe.directDispatch && pipe.directDispatch.status !== "queued");
+      const rawPipe = asRecord(asRecord(existing.metadata)?.pipeline);
+      const queued =
+        pipe.directDispatch?.status === "queued" || (!started && stage === "todo" && rawPipe?.autoQueue === true);
+      return {
+        ok: true,
+        deduplicated: true,
+        started,
+        queued,
+        stage,
+        taskId: existing.id,
+        externalRef: input.externalRef,
+        formation: pipe.formation,
+        complexity: pipe.complexity,
+        riskTier: pipe.riskTier,
+      };
+    }
+
+    const repoPath = input.repoPath || null;
+    const repoBasename = repoPath ? basename(repoPath).trim().slice(0, 120) : "";
+    const project = input.project.trim() || repoBasename || "default";
+    const priorityMap: Record<"P0" | "P1" | "P2" | "P3", number> = {
+      P0: 10,
+      P1: 8,
+      P2: 5,
+      P3: 3,
+    };
+    const mappedPriority = priorityMap[input.priority];
+
+    const classified = classifyTaskInput({
+      title: input.title,
+      description: input.description,
+      project,
+      complexity: input.complexity,
+      riskTier: input.riskTier,
+      formation: input.formation,
+    });
+    const policy = this.getRepoPolicy(project);
+    const sanitizedFlow = sanitizeHerdrFlowParams({
+      ...(repoPath ? { cwd: repoPath } : {}),
+      ...(input.formation !== "auto" ? { mode: input.formation } : {}),
+      ...(input.targetHost && input.targetHost !== "auto" ? { host: input.targetHost } : {}),
+      ...(input.verifyCommand ? { verify: input.verifyCommand } : {}),
+    });
+    const herdrFlow = Object.keys(sanitizedFlow).length > 0 ? sanitizedFlow : null;
+    const targetHost = (input.targetHost && input.targetHost.trim()) || policy.defaultHost.trim() || "auto";
+    const formation: FormationMode = input.formation !== "auto" ? input.formation : classified.formation;
+    const requesterBotId = input.requesterBotId || null;
+    const sessionId = input.sessionId || null;
+    const goalId = input.goalId || null;
+    const callbackUrl = input.callbackUrl || null;
+
+    const metadata: Record<string, unknown> = {
+      pipeline: {
+        originSource: "intake_chat" as TaskOriginSource,
+        complexity: classified.complexity,
+        riskTier: classified.riskTier,
+        formation,
+        targetHost,
+        executorId: null,
+        herdrFlow,
+        resolvedRepoPath: repoPath,
+        autoAdvanceEligible: input.autoStart,
+        autoQueue: input.autoQueue,
+        focusGateStatus: "none",
+        focusGateReason: null,
+        protectedRepo: policy.protectedRepo,
+        gtmSource: null,
+        design: null,
+        execution: null,
+        skipAudit: false,
+        suggestedFormation: classified.suggestedFormation,
+        requesterBotId,
+        sessionId,
+        goalId,
+        callbackUrl,
+        repoPath,
+      },
+      centralIntake: {
+        externalRef: input.externalRef,
+        requesterBotId,
+        sessionId,
+        goalId,
+        callbackUrl,
+        autoQueue: input.autoQueue,
+        repoPath,
+      },
+    };
+
+    const created = this.deps.taskPlanning.createTask({
+      project,
+      title: input.title,
+      description: input.description.slice(0, 10_000),
+      verifyCommand: input.verifyCommand,
+      priority: mappedPriority,
+      sourceRef,
+      status: "todo",
+      metadata,
+    });
+
+    let currentTask = created;
+    let started = false;
+    if (input.autoStart && classified.complexity !== "complex") {
+      const advanced = await this.advanceFromTodo(created.id, { targetStage: "working" });
+      currentTask = advanced.task;
+      started = true;
+    }
+
+    const stage = mapTaskStatusToPipelineStage(currentTask.status, currentTask.metadata);
+    const pipeAfter = extractTaskPipelineMetadata(currentTask.metadata, currentTask.sourceRef);
+    const queued = pipeAfter.directDispatch?.status === "queued" || (!started && input.autoQueue && stage === "todo");
+    return {
+      ok: true,
+      deduplicated: false,
+      started,
+      queued,
+      stage,
+      taskId: currentTask.id,
+      externalRef: input.externalRef,
+      formation: pipeAfter.formation,
+      complexity: pipeAfter.complexity,
+      riskTier: pipeAfter.riskTier,
+    };
+  }
+
   async advanceFromTodo(taskId: string, opts?: AdvanceFromTodoOptions): Promise<AdvanceTaskResult> {
     const id = this.requireTaskId(taskId);
     if (opts?.targetStage !== undefined && opts.targetStage !== "design" && opts.targetStage !== "working") {
@@ -1383,10 +1580,6 @@ export class ExecutionPipelineService {
     }
 
     const existing = this.deps.taskPlanning.getTask(id);
-    if (existing.status !== "todo") {
-      throw new ApiError(409, "pipeline_stage", `任务当前状态为 ${existing.status}，仅 todo 可以推进`);
-    }
-
     const meta = asRecord(existing.metadata) ?? {};
     const pipeline: Record<string, unknown> = { ...(asRecord(meta.pipeline) ?? {}) };
     if (opts?.formation !== undefined) pipeline.formation = opts.formation;
@@ -1407,6 +1600,15 @@ export class ExecutionPipelineService {
     const complexity: TaskComplexity = isComplexity(pipeline.complexity) ? pipeline.complexity : "medium";
     const targetStage: "design" | "working" =
       opts?.targetStage ?? (complexity === "complex" ? "design" : "working");
+
+    if (targetStage === "working") {
+      if (existing.status !== "todo" && existing.status !== "designing") {
+        throw new ApiError(409, "pipeline_stage", `任务当前状态为 ${existing.status}，仅 todo 或 designing 可以推进到 working`);
+      }
+    } else if (existing.status !== "todo") {
+      throw new ApiError(409, "pipeline_stage", `任务当前状态为 ${existing.status}，仅 todo 可以推进`);
+    }
+
     const nextMetadata: Record<string, unknown> = { ...meta, pipeline };
 
     if (targetStage === "design") {
@@ -2381,6 +2583,12 @@ export function registerExecutionPipelineRoutes(
     const body = requireJsonObject(await readJsonBody(c));
     const result = await service.admitTask(body as unknown as AdmitTaskInput);
     return c.json(result, 201);
+  });
+
+  app.post(`${base}/central-intake`, async (c) => {
+    const body = await readJsonBody(c);
+    const result = await service.ingestCentralTask(body);
+    return c.json(result, result.deduplicated ? 200 : 201);
   });
 
   app.post(`${base}/tasks/batch-delete`, async (c) => {
