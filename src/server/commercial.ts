@@ -488,6 +488,15 @@ export class CommercialHubService {
     `);
   }
 
+  private isLoopbackOrigin(originUrl: string): boolean {
+    try {
+      const h = new URL(originUrl).hostname;
+      return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+    } catch {
+      return false;
+    }
+  }
+
   private origins() {
     return {
       commerce: this.endpoints.commerceOrigin || process.env.OPC_COMMERCE_URL || "http://127.0.0.1:52331",
@@ -770,7 +779,7 @@ export class CommercialHubService {
         layer: "L5",
         origin: origins.commerce,
         healthPath: "/api/health",
-        canStart: Boolean(dirs.commerce && existsSync(join(dirs.commerce, "src/cli.ts"))),
+        canStart: Boolean(this.isLoopbackOrigin(origins.commerce) && dirs.commerce && existsSync(join(dirs.commerce, "src/cli.ts"))),
       },
       {
         id: "gtm",
@@ -779,7 +788,7 @@ export class CommercialHubService {
         layer: "L5",
         origin: origins.gtm,
         healthPath: "/api/health",
-        canStart: Boolean(dirs.gtm && existsSync(join(dirs.gtm, "src/cli.ts"))),
+        canStart: Boolean(this.isLoopbackOrigin(origins.gtm) && dirs.gtm && existsSync(join(dirs.gtm, "src/cli.ts"))),
       },
       {
         id: "ops",
@@ -788,7 +797,7 @@ export class CommercialHubService {
         layer: "L5",
         origin: origins.ops,
         healthPath: "/api/health",
-        canStart: Boolean(dirs.ops && existsSync(join(dirs.ops, "src/cli.ts"))),
+        canStart: Boolean(this.isLoopbackOrigin(origins.ops) && dirs.ops && existsSync(join(dirs.ops, "src/cli.ts"))),
       },
       {
         id: "data_analysis",
@@ -798,7 +807,8 @@ export class CommercialHubService {
         origin: origins.data_analysis,
         healthPath: "/health",
         canStart: Boolean(
-          dirs.data_analysis &&
+          this.isLoopbackOrigin(origins.data_analysis) &&
+            dirs.data_analysis &&
             (existsSync(join(dirs.data_analysis, ".venv/bin/uvicorn")) ||
               existsSync(join(dirs.data_analysis, ".venv/bin/python"))),
         ),
@@ -905,13 +915,13 @@ export class CommercialHubService {
     for (const id of ["commerce", "gtm", "ops"] as const) {
       const status = initial.services.find((s) => s.id === id);
       const dir = dirs[id];
-      if (!status?.healthy && dir && existsSync(join(dir, "src/cli.ts"))) {
+      if (!status?.healthy && this.isLoopbackOrigin(origins[id]) && dir && existsSync(join(dir, "src/cli.ts"))) {
         spawnNodeService(id, dir, origins[id]);
       }
     }
 
     const daStatus = initial.services.find((s) => s.id === "data_analysis");
-    if (!daStatus?.healthy && dirs.data_analysis) {
+    if (!daStatus?.healthy && this.isLoopbackOrigin(origins.data_analysis) && dirs.data_analysis) {
       const py = join(dirs.data_analysis, ".venv/bin/python");
       if (existsSync(py)) {
         const port = new URL(origins.data_analysis).port || "8000";

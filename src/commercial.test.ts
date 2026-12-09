@@ -168,3 +168,28 @@ test("CommercialHubService bootstraps 7-layer portfolio, playbooks, and runs end
     db.close();
   }
 });
+
+test("CommercialHubService marks non-loopback remote companion URLs as unmanaged and never spawns local processes", async () => {
+  const db = openDatabase(":memory:");
+  const store = new Store(db, false);
+  void store;
+  const opportunities = new OpportunityStore(db);
+  try {
+    const hub = new CommercialHubService(db, opportunities, {
+      commerceOrigin: "http://198.51.100.10:52331",
+      gtmOrigin: "http://198.51.100.10:52332",
+      opsOrigin: "http://198.51.100.10:52333",
+      dataAnalysisOrigin: "http://198.51.100.10:8000",
+    });
+    const checked = await hub.checkServices();
+    for (const id of ["commerce", "gtm", "ops", "data_analysis"] as const) {
+      const svc = checked.services.find((s) => s.id === id);
+      assert.ok(svc, `missing service ${id}`);
+      assert.equal(svc.managedCanStart, false, `${id} remote origin must not advertise local canStart`);
+    }
+    const ensured = await hub.ensureServices();
+    assert.deepEqual(ensured.started, []);
+  } finally {
+    db.close();
+  }
+});
