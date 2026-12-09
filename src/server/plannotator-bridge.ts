@@ -152,11 +152,19 @@ export interface PlannotatorThreadSummary {
 
 export interface PlannotatorReadThreadInput {
   threadId: string;
+  /** 按 deliveries.inbox_message_id 直接定位 hflow-deliver 卡片所在线程。 */
+  messageId?: string;
   after?: string | number;
   limit?: number;
   format?: "full";
   expand?: string[];
   projectPath?: string;
+}
+
+export interface InboxDeliveryReply {
+  messageId: string;
+  threadId: string | null;
+  reply: string | null;
 }
 
 export interface PlannotatorListThreadsInput {
@@ -1280,9 +1288,11 @@ export class CliPlannotatorTransport implements PlannotatorTransport {
 
   async readThread(input: PlannotatorReadThreadInput): Promise<PlannotatorThreadDetail | null> {
     const payload: Record<string, unknown> = {
-      thread_id: input.threadId,
       project_path: input.projectPath || this.projectPath,
     };
+    if (input.messageId) payload.message_id = input.messageId;
+    else payload.thread_id = input.threadId;
+    if (input.threadId && input.messageId && input.threadId !== input.messageId) payload.thread_id = input.threadId;
     if (input.after !== undefined && input.after !== null) payload.after = input.after;
     if (input.limit !== undefined) payload.limit = input.limit;
     if (input.format) payload.format = input.format;
@@ -1290,7 +1300,7 @@ export class CliPlannotatorTransport implements PlannotatorTransport {
 
     try {
       const raw = await this.runCall<Record<string, unknown>>("read_thread", payload);
-      return mapRawReadThreadResponse(raw, input.threadId);
+      return mapRawReadThreadResponse(raw, input.threadId || input.messageId || "");
     } catch (err) {
       if (err instanceof PlannotatorCommandError && err.code === "not_found") {
         return null;
@@ -1458,6 +1468,36 @@ function isSkippedHookResult(result: unknown): result is { skipped: true; reason
   return Boolean(result && typeof result === "object" && (result as { skipped?: unknown }).skipped === true);
 }
 
+function answerText(answer: PlannotatorQuestionAnswer | null | undefined): string {
+  if (!answer || answer.skipped) return "";
+  return [...(answer.selected ?? []), answer.text, answer.other, answer.note]
+    .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+    .map((part) => part.trim())
+    .join("\n");
+}
+
+/** 从线程里取出用户对指定卡片的最后一条回答（正文或选项）。 */
+export function extractInboxReplyText(detail: PlannotatorThreadDetail, messageId?: string): string | null {
+  const messages = [...(detail.earlier ?? []), ...detail.messages];
+  const people = messages.filter((message) => message.authorKind === "person");
+  const directed = messageId ? people.filter((message) => message.replyTo === messageId) : [];
+  const chosen = directed.length > 0 ? directed : people;
+  const chunks: string[] = [];
+  for (const message of chosen) {
+    if (message.body.trim()) chunks.push(message.body.trim());
+    for (const question of message.questions ?? []) {
+      const text = answerText(question.answer);
+      if (text) chunks.push(text);
+    }
+  }
+  for (const question of detail.openQuestions) {
+    if (messageId && question.messageId && question.messageId !== messageId) continue;
+    const text = answerText(question.answer);
+    if (text) chunks.push(text);
+  }
+  return chunks.at(-1) ?? null;
+}
+
 export class PlannotatorBridgeService {
   private readonly db: DatabaseSync;
   private readonly transport: PlannotatorTransport;
@@ -1492,6 +1532,26 @@ export class PlannotatorBridgeService {
 
   setHooks(patch: Partial<PlannotatorBridgeHooks>): void {
     this.hooks = { ...this.hooks, ...patch };
+  }
+
+  /** 按 ledger deliveries.inbox_message_id 读取用户对 hflow-deliver 卡片的回答。 */
+  async readInboxMessageReply(messageId: string, projectPath?: string): Promise<InboxDeliveryReply | null> {
+    const id = messageId.trim();
+    if (!id) return null;
+    const detail = await this.transport.readThread({ threadId: id, messageId: id, projectPath, format: "full" });
+    if (!detail) return null;
+    return {
+      messageId: id,
+      threadId: detail.threadId || null,
+      reply: extractInboxReplyText(detail, id),
+    };
+  }
+
+  /** 执行后归档销单。失败由调用方决定是否忽略。 */
+  async dismissInboxMessage(messageId: string, projectPath?: string): Promise<{ resolved: boolean; threadId?: string }> {
+    const id = messageId.trim();
+    if (!id) throw new PlannotatorCommandError("missing_message", "缺少 messageId", 1);
+    return this.transport.resolveMessage({ messageId: id, resolved: true, projectPath });
   }
 
   private nowIso(): string {

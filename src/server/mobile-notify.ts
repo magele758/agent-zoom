@@ -213,10 +213,29 @@ function eventSwitchOff(config: StoredConfig, event: MobileNotifyEventKind): boo
   }
 }
 
+/** 完成类事件共用一把钥匙，避免同一任务被 hflow 与 Herdr 各推一张飞书完成卡。 */
+export function stableCompletionDedupeKey(input: {
+  event: string;
+  taskId: string;
+  commitSha?: string | null;
+  prUrl?: string | null;
+  updatedAt?: string | null;
+}): string {
+  if (input.event === "task_completed" || input.event === "task_merged") {
+    return `opc:done:${input.taskId}`;
+  }
+  const stamp = (input.commitSha || input.prUrl || input.updatedAt || "latest").trim() || "latest";
+  return `opc:${input.event}:${input.taskId}:${stamp}`;
+}
+
+export function mobileDispatchHubHash(taskId: string): string {
+  return `#dispatch-hub?task=${encodeURIComponent(taskId)}&focus=intervention`;
+}
+
 function mobileDetailUrl(mobileBaseUrl: string, payload: MobileNotifyPayload): string | null {
   const base = mobileBaseUrl.trim();
   if (!base || (!payload.taskId && !payload.detailHash)) return null;
-  const target = payload.detailHash || (payload.taskId ? `#pipeline?task=${encodeURIComponent(payload.taskId)}` : "#pipeline");
+  const target = payload.detailHash || (payload.taskId ? mobileDispatchHubHash(payload.taskId) : "#dispatch-hub?focus=intervention");
   return `${base.replace(/\/+$/, "")}/${target}`;
 }
 

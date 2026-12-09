@@ -38,6 +38,7 @@ const {
   queueLoadFeeder,
   designStage,
   gtmDiscovery,
+  interventionHub,
   close: closeApp,
 } = createApp(store, {
   workflow,
@@ -255,6 +256,21 @@ const runScheduledHerdrReconcile = () => {
 };
 setInterval(runScheduledHerdrReconcile, 25 * 1000).unref();
 setTimeout(runScheduledHerdrReconcile, 6000).unref();
+
+// 统一干预中心：每 45 秒把 Plannotator hflow-deliver 回复销单，并幂等通知新增的人工待决。
+let interventionSyncRunning = false;
+const interventionTimer = setInterval(() => {
+  if (interventionSyncRunning) return;
+  interventionSyncRunning = true;
+  void interventionHub
+    .runScheduledTick()
+    .catch((error) => console.error("干预中心 Plannotator 同步", error))
+    .finally(() => {
+      interventionSyncRunning = false;
+    });
+}, 45_000);
+interventionTimer.unref?.();
+interventionHub.bindBackgroundTimer(interventionTimer);
 
 // Periodic per-machine concurrency queue drain safety loop (every 5s)
 const runScheduledQueueDrain = () => {

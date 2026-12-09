@@ -13,7 +13,7 @@ import { ApiError, PRESENCE_MS, type Principal, type Store } from "./logic.ts";
 import { waitInbox } from "./wait.ts";
 import { CoordinatorService, type CoordinatorModel } from "./coordinator.ts";
 
-import { addWorkflowRoutes, type configureWorkflow } from "./workflow/http.ts";
+import { addWorkflowRoutes, submitAuth, type configureWorkflow } from "./workflow/http.ts";
 import { addOpportunityRoutes } from "./autonomy.ts";
 import { addSourceDiscoveryRoutes, SourceDiscovery } from "./source-discovery.ts";
 import { addHomeRoomRoutes } from "./home-room.ts";
@@ -33,11 +33,14 @@ import { ensureOrcaResearchBacklogTasks } from "./orca-research-backlog.ts";
 import { QueueLoadAutoFeederService, registerQueueLoadFeederRoutes } from "./queue-load-feeder.ts";
 import type { FleetNodeSummary } from "../execution-pipeline-types.ts";
 import type { QueueLoadFeederStatusView } from "../queue-load-feeder-types.ts";
-import { MobileNotifyService, registerMobileNotifyRoutes } from "./mobile-notify.ts";
+import { MobileNotifyService, registerMobileNotifyRoutes, stableCompletionDedupeKey } from "./mobile-notify.ts";
 import { DEFAULT_MACHINE_CONCURRENCY_LIMIT } from "../execution-pipeline-types.ts";
 import type { MobileNotifyEventKind } from "../mobile-notify-types.ts";
 import { TaskRepoMatcher, type TaskRepoProfile } from "./task-repo-matcher.ts";
 import { HflowBridgeService, registerHflowBridgeRoutes } from "./hflow-bridge.ts";
+import { HflowV3LedgerService } from "./hflow-v3-ledger.ts";
+import { HerdrController } from "./herdr-control.ts";
+import { countActiveHflowWorkers, InterventionHub, registerInterventionHubRoutes } from "./intervention-hub.ts";
 import { evaluatePpengCapabilityGate } from "./ppeng-eval-gate.ts";
 import { IntakeAgentService, registerIntakeRoutes } from "./intake-agent.ts";
 import { IntakeHerdrCliService, registerIntakeHerdrCliRoutes } from "./intake-herdr-cli.ts";
@@ -56,6 +59,10 @@ export interface CreateAppOptions {
   pgUrl?: string;
   repoEvolution?: RepoEvolutionService;
   callbackBaseUrl?: string;
+  /** 测试注入隔离账本。未传入时生产进程才关联本机 ~/.herdr/hflow/ledger.db。 */
+  hflowLedger?: HflowV3LedgerService;
+  hflowHome?: string;
+  attachHflowLedger?: boolean;
 }
 
 export function createApp(store: Store, options: CreateAppOptions = {}) {
@@ -317,7 +324,13 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
       "";
     const dedupeKey =
       extra.dedupeKey ??
-      `opc:${event === "task_merged" || event === "task_completed" ? "done" : event}:${task.id}:${commitSha || prUrl || task.updatedAt || "latest"}`;
+      stableCompletionDedupeKey({
+        event,
+        taskId: task.id,
+        commitSha,
+        prUrl,
+        updatedAt: task.updatedAt,
+      });
     void mobileNotify
       .notify({
         event,
@@ -394,10 +407,24 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
   });
   gtmDiscoveryRef = gtmDiscovery;
 
+  const hflowLedger = options.hflowLedger ?? new HflowV3LedgerService(options.hflowHome ? { hflowHome: options.hflowHome } : {});
+  const attachHflowLedger = Boolean(options.hflowLedger || options.attachHflowLedger || options.hflowHome) || (() => {
+    if (process.env.NODE_TEST_CONTEXT) return false;
+    if (process.env.NODE_ENV === "production" || process.env.HFLOW_HOME?.trim()) return true;
+    try {
+      return existsSync(join(homedir(), ".herdr", "hflow", "ledger.db"));
+    } catch {
+      return false;
+    }
+  })();
+  let herdrDirectDispatchRef: HerdrDirectDispatchService | null = null;
+
   const hflowBridge = new HflowBridgeService({
     taskPlanning,
     resolveRepoPath: resolveRepoPathForDispatch,
     evaluatePpengGate: evaluatePpengCapabilityGate,
+    ledger: hflowLedger,
+    stopDirectTask: (id) => herdrDirectDispatchRef?.stopTask(id) ?? Promise.resolve({ stopped: false }),
     getRepoPolicy: (project) => {
       const policy = executionPipelineRef?.getRepoPolicy(project);
       return {
@@ -508,6 +535,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     resolveRepoPath: resolveRepoPathForDispatch,
     resolveTaskRepo,
     evaluatePpengGate: evaluatePpengCapabilityGate,
+    ledger: attachHflowLedger ? hflowLedger : undefined,
     getRepoPolicy: (project) => {
       const policy = executionPipelineRef?.getRepoPolicy(project);
       return {
@@ -568,9 +596,40 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
       }
     },
   });
+  herdrDirectDispatchRef = herdrDirectDispatch;
 
   let intakeAgentRef: IntakeAgentService | null = null;
   let queueLoadFeederRef: QueueLoadAutoFeederService | null = null;
+  let activeHflowWorkerCounts: Record<string, number> = {};
+  let activeHflowWorkerRefresh: Promise<void> | null = null;
+  let activeHflowWorkerRefreshedAt = 0;
+  const refreshActiveHflowWorkers = () => {
+    if (process.env.NODE_TEST_CONTEXT) return;
+    const now = Date.now();
+    if (activeHflowWorkerRefresh || now - activeHflowWorkerRefreshedAt < 15_000) return;
+    activeHflowWorkerRefreshedAt = now;
+    activeHflowWorkerRefresh = (async () => {
+      const nodes = await hflowBridge.probeFleetNodes(false).catch(() => []);
+      const childWorkers: Array<{ host?: string | null; name?: string | null; state?: string | null; rawStatus?: string | null; runId?: string | null }> = [];
+      try {
+        const lookup = await herdrDirectDispatch.readWorkspaces();
+        for (const task of taskPlanning.listTasks({ includeSubtasks: true })) {
+          const direct = extractTaskPipelineMetadata(task.metadata, task.sourceRef).directDispatch;
+          if (!direct || direct.channel !== "herdr_coding_agent") continue;
+          const presence = lookup(task.id, direct);
+          const host = direct.queueHost || direct.herdrFlowParams?.host || "local";
+          for (const child of presence.childWorkers ?? []) {
+            childWorkers.push({ host, name: child.name, state: child.state, rawStatus: child.rawStatus, runId: child.runId });
+          }
+        }
+      } catch {
+        // Herdr 桌面不可达时仍保留 fleet 缓存。
+      }
+      activeHflowWorkerCounts = countActiveHflowWorkers({ fleetNodes: nodes, childWorkers });
+    })().finally(() => {
+      activeHflowWorkerRefresh = null;
+    });
+  };
   let feederStatusCache: { at: number; version: string; value: Promise<QueueLoadFeederStatusView> } | null = null;
   const executionPipeline = new ExecutionPipelineService({
     db: store.db,
@@ -595,6 +654,10 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
       agentPool: unifiedDispatch.getAgentPool(),
     }),
     getFleetNodes: () => hflowBridge.probeFleetNodes(false),
+    getActiveHflowWorkersByHost: () => {
+      refreshActiveHflowWorkers();
+      return { ...activeHflowWorkerCounts };
+    },
     getExecutors: () => herdrDirectDispatch.scanExecutors(false),
     getHerdrWorkspaces: () => herdrDirectDispatch.readWorkspaces(),
     resolveRepoPath: resolveRepoPathForDispatch,
@@ -850,6 +913,25 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     },
   });
 
+  const herdrController = new HerdrController();
+  const interventionHub = new InterventionHub({
+    db: store.db,
+    ledger: hflowLedger,
+    taskPlanning,
+    herdrDirectDispatch,
+    herdrController,
+    designStage,
+    plannotator: plannotatorBridge,
+    mobileNotify,
+    evaluatePpengGate: evaluatePpengCapabilityGate,
+  });
+  const interventionGuard = submitAuth(submitToken);
+  registerInterventionHubRoutes(app, interventionHub, async (c, next) => {
+    if (!interventionGuard.permits(c)) homeUser(c);
+    c.header("Cache-Control", "no-store");
+    await next();
+  });
+
   registerExecutionPipelineRoutes(app, executionPipeline, homeUser, submitToken);
   // `/api/opc/pipeline/*` 已由上方 registerExecutionPipelineRoutes 的统一鉴权（submit token 或登录用户）覆盖，此处不再重复挂载 guard。
   registerQueueLoadFeederRoutes(app, queueLoadFeeder);
@@ -883,6 +965,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
   const close = async () => {
     if (closed) return;
     closed = true;
+    interventionHub.stopBackgroundSync();
     queueLoadFeeder.stop();
     hflowBridgeRef?.dispose();
     unifiedDispatch.dispose();
@@ -1417,6 +1500,8 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     mobileNotify,
     designStage,
     hflowBridge,
+    hflowLedger,
+    interventionHub,
     gtmDiscovery,
     intakeAgent,
     intakeHerdrCli,
