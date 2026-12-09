@@ -14,6 +14,43 @@ export type CodingAgentLaunchMode = "interactive_trusted" | "print_session";
 export interface CodingAgentLaunchOptions {
   /** Stable session UUID for print-session CLIs (e.g. Claude Code `--session-id`). */
   sessionId?: string | null;
+  /** Concrete model id. Empty and `auto` leave the CLI's native default untouched. */
+  modelId?: string | null;
+  /** Extra official CLI flags inserted before the prompt. Duplicate flags are dropped. */
+  extraArgs?: string[];
+}
+
+const MODEL_LAUNCH_CLIS = new Set(["claude", "agy", "codex", "cursor-agent", "grok", "omp"]);
+
+function withModelArgs(command: string, args: string[], opts?: CodingAgentLaunchOptions): string[] {
+  if (!MODEL_LAUNCH_CLIS.has(command) || args.length === 0) return args;
+  const modelRaw = opts?.modelId?.trim() ?? "";
+  const useModel = modelRaw.length > 0 && modelRaw.toLowerCase() !== "auto";
+  const extra = (opts?.extraArgs ?? []).filter((item): item is string => typeof item === "string" && item.length > 0);
+  if (!useModel && extra.length === 0) return args;
+  let promptAt = args.length - 1;
+  if (promptAt > 0 && (args[promptAt - 1] === "-i" || args[promptAt - 1] === "--prompt")) promptAt -= 1;
+  const head = args.slice(0, promptAt);
+  const tail = args.slice(promptAt);
+  const seen = new Set([...head, ...tail]);
+  const injected: string[] = [];
+  for (let i = 0; i < extra.length; i++) {
+    const token = extra[i] ?? "";
+    if (token === "--model" || token === "-m") {
+      const next = extra[i + 1];
+      if (next !== undefined && !next.startsWith("-")) i += 1;
+      continue;
+    }
+    if (token.startsWith("--model=")) continue;
+    if (seen.has(token)) continue;
+    injected.push(token);
+    seen.add(token);
+  }
+  if (useModel && !seen.has("--model") && ![...seen].some((arg) => arg.startsWith("--model="))) {
+    injected.push("--model", modelRaw);
+  }
+  if (injected.length === 0) return args;
+  return [...head, ...injected, ...tail];
 }
 
 export interface CodingAgentSpec {
@@ -60,7 +97,7 @@ export const KNOWN_CODING_AGENTS: readonly CodingAgentSpec[] = [
       const sessionId = opts?.sessionId?.trim();
       if (sessionId) args.push("--session-id", sessionId);
       args.push(prompt);
-      return args;
+      return withModelArgs("claude", args, opts);
     },
     buildResumeArgs: (prompt, _cwd, sessionId) => [
       "-p",
@@ -77,14 +114,14 @@ export const KNOWN_CODING_AGENTS: readonly CodingAgentSpec[] = [
     description: "本机 Antigravity CLI 交互终端（官方 trustedWorkspaces 免信任弹窗）",
     trustStrategy: "官方 --settings trustedWorkspaces 声明当前目录信任 + 交互式 -i",
     launchMode: "interactive_trusted",
-    buildInteractiveArgs: (prompt, cwd) => {
+    buildInteractiveArgs: (prompt, cwd, opts) => {
       const trusted = trustedPathsForCwd(cwd);
       const args = ["--dangerously-skip-permissions"];
       if (trusted.length > 0) {
         args.push("--settings", JSON.stringify({ trustedWorkspaces: trusted }));
       }
       args.push("-i", prompt);
-      return args;
+      return withModelArgs("agy", args, opts);
     },
   },
   {
@@ -94,7 +131,7 @@ export const KNOWN_CODING_AGENTS: readonly CodingAgentSpec[] = [
     description: "本机 Codex CLI 交互终端（官方 trust_level=trusted + --no-daemon）",
     trustStrategy: "官方 -c projects.<dir>.trust_level=trusted + --dangerously-bypass-hook-trust",
     launchMode: "interactive_trusted",
-    buildInteractiveArgs: (prompt, cwd) => {
+    buildInteractiveArgs: (prompt, cwd, opts) => {
       const args = [
         "--no-daemon",
         "--dangerously-bypass-approvals-and-sandbox",
@@ -104,7 +141,7 @@ export const KNOWN_CODING_AGENTS: readonly CodingAgentSpec[] = [
         args.push("-c", `projects."${escapeTomlKeySegment(dir)}".trust_level="trusted"`);
       }
       args.push(prompt);
-      return args;
+      return withModelArgs("codex", args, opts);
     },
   },
   {
@@ -114,12 +151,12 @@ export const KNOWN_CODING_AGENTS: readonly CodingAgentSpec[] = [
     description: "本机 Cursor Agent 交互终端（官方 --trust + --workspace 免信任弹窗）",
     trustStrategy: "官方 --trust + --workspace + --approve-mcps",
     launchMode: "interactive_trusted",
-    buildInteractiveArgs: (prompt, cwd) => {
+    buildInteractiveArgs: (prompt, cwd, opts) => {
       const args = ["-f", "--sandbox", "disabled", "--trust", "--approve-mcps"];
       const trimmed = cwd.trim();
       if (trimmed) args.push("--workspace", trimmed);
       args.push(prompt);
-      return args;
+      return withModelArgs("cursor-agent", args, opts);
     },
   },
   {
@@ -129,7 +166,7 @@ export const KNOWN_CODING_AGENTS: readonly CodingAgentSpec[] = [
     description: "本机 Grok CLI 交互终端（官方 --always-approve + --sandbox disabled + --cwd）",
     trustStrategy: "官方 --always-approve + --permission-mode bypassPermissions + --sandbox disabled + --cwd",
     launchMode: "interactive_trusted",
-    buildInteractiveArgs: (prompt, cwd) => {
+    buildInteractiveArgs: (prompt, cwd, opts) => {
       const args = [
         "--always-approve",
         "--permission-mode",
@@ -141,7 +178,7 @@ export const KNOWN_CODING_AGENTS: readonly CodingAgentSpec[] = [
       const trimmed = cwd.trim();
       if (trimmed) args.push("--cwd", trimmed);
       args.push(prompt);
-      return args;
+      return withModelArgs("grok", args, opts);
     },
   },
   {
@@ -151,12 +188,12 @@ export const KNOWN_CODING_AGENTS: readonly CodingAgentSpec[] = [
     description: "本机 OMP 交互终端（官方 --auto-approve + --approval-mode=yolo + --cwd）",
     trustStrategy: "官方 --auto-approve + --approval-mode=yolo + --cwd",
     launchMode: "interactive_trusted",
-    buildInteractiveArgs: (prompt, cwd) => {
+    buildInteractiveArgs: (prompt, cwd, opts) => {
       const args = ["--auto-approve", "--approval-mode=yolo"];
       const trimmed = cwd.trim();
       if (trimmed) args.push(`--cwd=${trimmed}`);
       args.push(prompt);
-      return args;
+      return withModelArgs("omp", args, opts);
     },
   },
   {
@@ -203,7 +240,7 @@ export function buildCodingAgentLaunch(
   spec: CodingAgentSpec | undefined,
   prompt: string,
   cwd: string,
-  opts?: { sessionId?: string | null },
+  opts?: CodingAgentLaunchOptions,
 ): {
   cliArgs: string[];
   launchMode: CodingAgentLaunchMode;
@@ -222,8 +259,13 @@ export function buildCodingAgentLaunch(
     spec.launchMode === "print_session"
       ? opts?.sessionId?.trim() || randomUUID()
       : null;
+  const forwarded: CodingAgentLaunchOptions = {};
+  if (sessionId) forwarded.sessionId = sessionId;
+  if (opts?.modelId != null) forwarded.modelId = opts.modelId;
+  if (opts?.extraArgs) forwarded.extraArgs = opts.extraArgs;
+  const hasForward = forwarded.sessionId != null || forwarded.modelId != null || forwarded.extraArgs != null;
   return {
-    cliArgs: spec.buildInteractiveArgs(prompt, cwd, sessionId ? { sessionId } : undefined),
+    cliArgs: spec.buildInteractiveArgs(prompt, cwd, hasForward ? forwarded : undefined),
     launchMode: spec.launchMode,
     sessionId,
     trustStrategy: spec.trustStrategy,

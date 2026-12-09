@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import * as os from "node:os";
 import type { FleetNodeSummary, PipelineConcurrencySnapshot } from "../execution-pipeline-types.ts";
 import type { MachineLoadSnapshot, QueueLoadFeederConfig, QueueSkipReason } from "../queue-load-feeder-types.ts";
+import { normalizeCanonicalHostAlias } from "./hflow-v3-ledger.ts";
 
 const BYTES_PER_MIB = 1024 ** 2;
 const DARWIN_MIN_PRESSURE_FREE_RATIO = 0.35;
@@ -181,14 +182,22 @@ function sampleFleetMemoryAndCpu(node: FleetNodeSummary | null | undefined, obse
 export function buildMachineLoadSnapshots({ config, local, fleetNodes, concurrency }: MachineLoadSnapshotsInput): MachineLoadSnapshot[] {
   const localAliases = new Set(["local", ...fleetNodes.filter((node) => node.isLocal).map((node) => node.hostAlias.trim().toLowerCase())]);
   const machineKey = (alias: string) => {
-    const key = alias.trim().toLowerCase();
-    return localAliases.has(key) ? "local" : key;
+    const trimmed = alias.trim();
+    const canonical = normalizeCanonicalHostAlias(trimmed).toLowerCase();
+    if (localAliases.has(trimmed.toLowerCase()) || localAliases.has(canonical) || canonical === "local") return "local";
+    return canonical;
+  };
+  const hflowJobs = new Map<string, number>();
+  const rememberHflowJobs = (key: string, jobs: number) => {
+    if (!Number.isFinite(jobs) || jobs <= 0) return;
+    hflowJobs.set(key, Math.max(hflowJobs.get(key) ?? 0, jobs));
   };
   const allowed = new Set(config.allowedMachines.map(machineKey));
   const names = new Map<string, string>([["local", "local"]]);
   const nodes = new Map<string, FleetNodeSummary | null>();
   for (const node of fleetNodes) {
     const key = machineKey(node.hostAlias);
+    rememberHflowJobs(key, node.activeHflowJobs);
     if (!key || key === "local") continue;
     if (!names.has(key)) names.set(key, node.hostAlias.trim());
     nodes.set(key, nodes.has(key) ? null : node);
@@ -210,7 +219,8 @@ export function buildMachineLoadSnapshots({ config, local, fleetNodes, concurren
       : limits.get(key) ?? concurrency.settings.defaultMaxConcurrent;
     const activeCount = occupancy.reduce((count, row) => count + row.activeCount, 0);
     const queuedCount = occupancy.reduce((count, row) => count + row.queuedCount, 0);
-    const availableConcurrencySlots = Math.max(0, machineLimit - activeCount);
+    const effectiveActive = Math.max(activeCount, hflowJobs.get(key) ?? node?.activeHflowJobs ?? 0);
+    const availableConcurrencySlots = Math.max(0, machineLimit - effectiveActive);
     const availableQueueSlots = Math.max(0, config.maxQueuedPerMachine - queuedCount);
     const insertSlots = Math.max(0, Math.min(availableConcurrencySlots - queuedCount, availableQueueSlots));
     const memoryPressured = sample.memoryPressure === "elevated"
