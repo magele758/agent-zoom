@@ -4,10 +4,11 @@
  * NDJSON into the planning task so the board can observe fleet work.
  */
 import { execFile, spawn } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { readFile, realpath } from "node:fs/promises";
+import { createReadStream, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { Readable } from "node:stream";
 import type { Context, Hono } from "hono";
 import {
   FORMATION_MODES,
@@ -25,10 +26,18 @@ import {
   type QaAuditState,
   type TaskRiskTier,
 } from "../execution-pipeline-types.ts";
+import type {
+  HflowDeliverySummary,
+  HflowDeliveryStatus,
+  HflowV3RunProjection,
+  UiVerifyGateSummary,
+} from "../hflow-v3-fusion-types.ts";
 import type { PlanningTask, PlanningTaskStatus } from "../task-planning-types.ts";
 import type { PpengTargetContext } from "../ppeng-eval-gate-types.ts";
 import type { LoadBalanceStrategy, ReferenceRepoContext } from "../unified-dispatch-types.ts";
 import { ApiError } from "./logic.ts";
+import { redactScreenLine } from "./herdr-control.ts";
+import type { HflowV3LedgerService } from "./hflow-v3-ledger.ts";
 import { parseSshHostAliases, readHubMachines } from "./ops-fleet.ts";
 import { checkPpengCapabilityGate, isPpengAgentCoreTarget, isPpengDegradedVerdict, ppengTaskTarget, readPpengGateBaseSha, type PpengGateEvaluator } from "./ppeng-eval-gate.ts";
 import type { TaskPlanningStore } from "./task-planning.ts";
@@ -80,6 +89,14 @@ const IMMEDIATE_EVENTS = new Set([
   "closeout_started",
   "closeout_completed",
   "execution_finished",
+  "ui_verify_result",
+  "ui_verify.finished",
+  "delivery.started",
+  "delivery.judged",
+  "delivery.escalated",
+  "delivery.shipped",
+  "delivery.failed",
+  "verdict.submitted",
 ]);
 
 export interface HflowProcessHandle {
@@ -99,6 +116,10 @@ export interface HflowBridgeDeps {
   getRepoPolicy?: (project: string) => { protectedRepo: boolean; autoPush: boolean; defaultHost: string };
   spawnHflow?: (bin: string, args: string[], cwd: string) => HflowProcessHandle;
   execHflow?: (bin: string, args: string[], timeoutMs?: number) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  ledger?: HflowV3LedgerService;
+  stopDirectTask?: (taskId: string) => Promise<unknown>;
+  hcBin?: string;
+  execHc?: (bin: string, args: string[], timeoutMs?: number) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
   onExecutionFinished?: (evt: {
     taskId: string;
     ok: boolean;
@@ -347,7 +368,7 @@ export class HflowBridgeService {
       fleet: {
         targetHost,
         preferredNodes: targetHost !== "auto" ? [targetHost] : [],
-        gitHubHost: gitHubHost(),
+        gitHubHost: this.gitHubHost(),
         loadBalanceStrategy: strategy,
         pinnedRunner: opts?.pinnedRunner ?? null,
       },
@@ -445,6 +466,7 @@ export class HflowBridgeService {
 
   async syncHflowToNodes(): Promise<HflowSyncNodesResult> {
     this.assertActive();
+    await this.assertHflowV3Binary();
     const result = await this.runHflow(["sync-nodes", "--json"], SYNC_TIMEOUT_MS);
     let parsed: unknown = null;
     if (result.stdout.trim()) {
@@ -489,10 +511,19 @@ export class HflowBridgeService {
       const task = this.deps.taskPlanning.getTask(taskId);
       const pipeline = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
       const execution = this.live.get(taskId) ?? pipeline.execution;
-      const runId = str(execution?.runId);
-      if (runId) return this.readHflowGraph({ ...opts, runId });
       const repoPath = str(pipeline.directDispatch?.repoPath) ?? str(pipeline.herdrFlow?.cwd)
         ?? str(this.deps.resolveRepoPath?.(task.project));
+      const runId = str(execution?.runId)
+        ?? str(pipeline.directDispatch?.activeRunId)
+        ?? str(pipeline.directDispatch?.delivery?.activeRunId)
+        ?? str(pipeline.directDispatch?.delivery?.pendingRunId)
+        ?? str(this.deps.ledger?.resolveRunForTask({
+          taskId,
+          herdrTerminal: pipeline.directDispatch?.herdrTerminal,
+          repoPath,
+          dispatchedAt: pipeline.directDispatch?.dispatchedAt,
+        }));
+      if (runId) return this.readHflowGraph({ ...opts, runId });
       return this.readHflowGraph({
         ...opts,
         batchId: nonempty(execution?.batchId),
@@ -512,7 +543,7 @@ export class HflowBridgeService {
     if (runId) {
       args.push("--run", runId);
     } else if (repoPath) {
-      args.push("-C", repoPath);
+      args.push("--repo", repoPath);
       if (batchId) args.push("--batch", batchId);
     } else {
       return graphUnavailable("暂无关联的 hflow Run 或仓库。");
@@ -527,7 +558,7 @@ export class HflowBridgeService {
       const result = await this.runHflow(args, GRAPH_TIMEOUT_MS);
       if (result.exitCode === 0) {
         const snapshot = parseGraphSnapshot(JSON.parse(result.stdout), runId ? ifRevision : undefined);
-        if (snapshot?.scope.kind === kind && (!id || snapshot.scope.id === id)) {
+        if (snapshot && graphSnapshotAccepted(snapshot, { kind, id, repoScoped: !runId && Boolean(repoPath) })) {
           return graphResponse("cli", snapshot, ifRevision);
         }
       }
@@ -541,6 +572,78 @@ export class HflowBridgeService {
       : repoPath ? await readLatestRepoVizSnapshot(vizDir, repoPath) : null;
     return snapshot ? graphResponse("viz_cache", snapshot, ifRevision)
       : graphUnavailable("暂无可用的 hflow 拓扑快照。");
+  }
+
+  readRunSummary(runId: string): { ok: true; run: HflowV3RunProjection } {
+    const id = runId?.trim();
+    if (!id) throw new ApiError(400, "run_id_required", "缺少 run id");
+    const run = this.deps.ledger?.readRunSummary(id) ?? null;
+    if (!run) throw new ApiError(404, "run_not_found", "未找到该 hflow run");
+    return { ok: true, run };
+  }
+
+  async openRunVideo(runId: string, rangeHeader: string | undefined): Promise<HflowVideoBody> {
+    const id = runId?.trim();
+    if (!id) throw new ApiError(400, "run_id_required", "缺少 run id");
+    const media = this.deps.ledger?.resolveValidatedVideoForRun(id) ?? null;
+    if (!media?.filePath) throw new ApiError(404, "video_not_found", "未找到该 run 的录像");
+    let fileStat;
+    try {
+      fileStat = await stat(media.filePath);
+    } catch {
+      throw new ApiError(404, "video_not_found", "录像文件不存在或不可读");
+    }
+    if (!fileStat.isFile()) throw new ApiError(404, "video_not_found", "录像文件不存在或不可读");
+    const size = fileStat.size;
+    const headers: Record<string, string> = {
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "no-store",
+      "Content-Type": safeMime(media.mimeType),
+    };
+    const range = parseByteRange(rangeHeader, size);
+    if (range === "invalid") {
+      return { status: 416, headers: { ...headers, "Content-Range": `bytes */${size}` }, stream: null };
+    }
+    if (range === "all") {
+      const stream = Readable.toWeb(createReadStream(media.filePath)) as ReadableStream<Uint8Array>;
+      return { status: 200, headers: { ...headers, "Content-Length": String(size) }, stream };
+    }
+    const stream = Readable.toWeb(createReadStream(media.filePath, { start: range.start, end: range.end })) as ReadableStream<Uint8Array>;
+    return {
+      status: 206,
+      headers: {
+        ...headers,
+        "Content-Length": String(range.end - range.start + 1),
+        "Content-Range": `bytes ${range.start}-${range.end}/${size}`,
+      },
+      stream,
+    };
+  }
+
+  async readWorkerTail(rawTerminalId: string): Promise<{ ok: true; terminalId: string; output: string }> {
+    let terminalId = rawTerminalId?.trim() ?? "";
+    try {
+      terminalId = decodeURIComponent(terminalId);
+    } catch {
+      throw new ApiError(400, "invalid_terminal_id", "Worker 终端 id 格式无效");
+    }
+    if (!/^[a-zA-Z0-9/_-]+$/.test(terminalId)) {
+      throw new ApiError(400, "invalid_terminal_id", "Worker 终端 id 格式无效");
+    }
+    const bin = this.deps.hcBin?.trim() || process.env.HC_BIN?.trim() || "hc";
+    const args = ["read", "--lines", "80", terminalId];
+    let result: ExecResult;
+    try {
+      result = this.deps.execHc
+        ? await this.deps.execHc(bin, args, TAIL_TIMEOUT_MS)
+        : await execHflowCommand(bin, args, TAIL_TIMEOUT_MS);
+    } catch {
+      throw new ApiError(502, "worker_tail_failed", `无法读取 Worker 终端 ${terminalId}`);
+    }
+    if (result.exitCode !== 0) {
+      throw new ApiError(502, "worker_tail_failed", `无法读取 Worker 终端 ${terminalId}`);
+    }
+    return { ok: true, terminalId, output: redactScreenLine(result.stdout.replace(/\r/g, "")) };
   }
 
   async escalateTask(
@@ -566,8 +669,10 @@ export class HflowBridgeService {
     }
   }
 
-  abortTask(taskId: string): { taskId: string; execution: HflowExecutionSnapshot } {
+  async abortTask(taskId: string): Promise<{ taskId: string; execution: HflowExecutionSnapshot }> {
     const task = this.deps.taskPlanning.getTask(taskId);
+    const hadLocalRun = this.runs.has(taskId);
+    const directStatus = extractTaskPipelineMetadata(task.metadata, task.sourceRef).directDispatch?.status;
     this.stopRun(taskId);
     this.clearTimer(taskId);
     const execution = this.ensureExecution(task);
@@ -578,7 +683,13 @@ export class HflowBridgeService {
     this.desiredStatus.set(taskId, "failed");
     this.flush(taskId);
     this.emitFinished(taskId, false, execution);
-    return { taskId, execution: cloneJson(execution) };
+    const snapshot = cloneJson(execution);
+    const directActive = directStatus === "queued" || directStatus === "dispatched"
+      || directStatus === "running" || directStatus === "blocked";
+    if (!hadLocalRun && directActive && this.deps.stopDirectTask) {
+      await this.deps.stopDirectTask(taskId);
+    }
+    return { taskId, execution: snapshot };
   }
 
   dispose(): void {
@@ -671,6 +782,20 @@ export class HflowBridgeService {
       case "execution_finished":
         this.applyFinished(taskId, execution, bag, now);
         break;
+      case "ui_verify_result":
+      case "ui_verify.finished":
+        this.applyUiVerify(taskId, execution, bag, now);
+        break;
+      case "delivery.started":
+      case "delivery.judged":
+      case "delivery.escalated":
+      case "delivery.shipped":
+      case "delivery.failed":
+        this.applyDeliveryEvent(taskId, name, execution, bag, now);
+        break;
+      case "verdict.submitted":
+        this.applyVerdictSubmitted(execution, bag, now);
+        break;
       default:
         this.pushLog(execution, `${name} ${compactEvent(bag)}`);
         break;
@@ -718,6 +843,161 @@ export class HflowBridgeService {
     const summary = str(bag.summary ?? bag.lastSummary ?? bag.last_summary ?? bag.message);
     if (summary) execution.qa.lastSummary = summary.slice(0, 2000);
     execution.qa.updatedAt = now;
+  }
+
+  private applyUiVerify(
+    taskId: string,
+    execution: HflowExecutionSnapshot,
+    bag: Record<string, unknown>,
+    now: string,
+  ): void {
+    const blockedFlag = boolOrNull(bag.blocked);
+    const state = uiVerifyState(bag, blockedFlag === true);
+    const blocked = blockedFlag === true || state === "blocked";
+    const videoPath = str(bag.videoPath ?? bag.video_path);
+    const summary: UiVerifyGateSummary = {
+      state,
+      blocked,
+      verdictId: str(bag.verdictId ?? bag.verdict_id),
+      subjectSha: str(bag.subjectSha ?? bag.subject_sha),
+      p0Count: Math.max(0, intOrNull(bag.p0Count ?? bag.p0_count) ?? 0),
+      p1Count: Math.max(0, intOrNull(bag.p1Count ?? bag.p1_count) ?? 0),
+      videoPath,
+      videoAvailable: boolOrNull(bag.videoAvailable ?? bag.video_available) ?? Boolean(videoPath),
+      durationMs: intOrNull(bag.durationMs ?? bag.duration_ms),
+      manifestId: str(bag.manifestId ?? bag.manifest_id),
+      waivedBy: str(bag.waivedBy ?? bag.waived_by),
+      waiveReason: str(bag.waiveReason ?? bag.waive_reason),
+      reason: str(bag.reason ?? bag.summary ?? bag.message),
+      findings: uiFindings(bag.findings),
+    };
+    v3Execution(execution).uiVerify = summary;
+    execution.qa.updatedAt = now;
+    if (summary.reason) execution.qa.lastSummary = summary.reason.slice(0, 2000);
+    if (blocked || state === "inconclusive") {
+      execution.qa.verifyPassed = false;
+      execution.subphase = "blocked";
+      execution.lastError = summary.reason ?? (state === "inconclusive" ? "UI 验收结论不足" : "UI 视觉验收未通过");
+      this.terminalFailure.add(taskId);
+      if (state === "inconclusive") rememberVerdict(execution, "inconclusive");
+    } else if (state === "pass") {
+      execution.qa.verifyPassed = true;
+      rememberVerdict(execution, "pass");
+    }
+    this.pushLog(execution, `ui_verify ${state}${summary.reason ? ` ${summary.reason}` : ""}`);
+  }
+
+  private applyDeliveryEvent(
+    taskId: string,
+    name: string,
+    execution: HflowExecutionSnapshot,
+    bag: Record<string, unknown>,
+    now: string,
+  ): void {
+    const decision = str(bag.decision)?.toLowerCase() ?? null;
+    const status = deliveryStatusOf(name, str(bag.status), decision);
+    const prUrl = cleanPr(bag.prUrl ?? bag.pr_url);
+    const commitSha = str(bag.commitSha ?? bag.commit_sha);
+    const summaryText = str(bag.summary ?? bag.reason ?? bag.message ?? bag.rationale);
+    const escalation = name === "delivery.escalated" || status === "needs_human" || status === "aborted"
+      ? deliveryEscalation(bag, summaryText)
+      : deliveryEscalation(bag, null);
+    const delivery: HflowDeliverySummary = {
+      deliveryId: str(bag.deliveryId ?? bag.delivery_id) ?? `delivery:${str(bag.runId ?? bag.run_id) ?? taskId}`,
+      runId: str(bag.runId ?? bag.run_id) ?? execution.runId ?? "",
+      repoPath: str(bag.repoPath ?? bag.repo_path) ?? "",
+      subjectSha: str(bag.subjectSha ?? bag.subject_sha) ?? "",
+      autonomy: deliveryAutonomyOf(bag.autonomy),
+      target: deliveryTargetOf(bag.target),
+      targetBranch: str(bag.targetBranch ?? bag.target_branch),
+      status,
+      decision,
+      confidence: numOrNull(bag.confidence),
+      judgeRunner: str(bag.judgeRunner ?? bag.judge_runner),
+      rulePack: str(bag.rulePack ?? bag.rule_pack),
+      prUrl,
+      commitSha,
+      summary: summaryText ? summaryText.slice(0, 4000) : null,
+      inboxNotified: boolOrNull(bag.inboxNotified ?? bag.inbox_notified) ?? false,
+      inboxMessageId: str(bag.inboxMessageId ?? bag.inbox_message_id),
+      escalation,
+      updatedAt: str(bag.updatedAt ?? bag.updated_at) ?? now,
+    };
+    v3Execution(execution).delivery = delivery;
+    if (decision === "inconclusive") rememberVerdict(execution, "inconclusive");
+    else if (decision === "ship" || decision === "pass") rememberVerdict(execution, "pass");
+    else if (decision === "fix" || decision === "abort" || decision === "fail" || decision === "reject") {
+      rememberVerdict(execution, "fail");
+    }
+    if (summaryText) execution.qa.lastSummary = summaryText.slice(0, 2000);
+    execution.qa.updatedAt = now;
+
+    if (name === "delivery.failed" || status === "failed" || status === "aborted") {
+      execution.subphase = "blocked";
+      execution.lastError = delivery.summary ?? "交付失败";
+      if (!execution.closeout) execution.closeout = initialCloseout("auto_merge", now);
+      execution.closeout.status = "failed";
+      if (delivery.summary) execution.closeout.summary = delivery.summary;
+      this.terminalFailure.add(taskId);
+    } else if (name === "delivery.escalated" || status === "needs_human") {
+      execution.subphase = "blocked";
+      execution.lastError = delivery.summary ?? escalation?.prompt ?? "交付需要人工确认";
+      this.pushEscalation(execution, execution.lastError);
+      this.terminalFailure.add(taskId);
+    } else if (name === "delivery.shipped" || status === "delivered") {
+      this.terminalFailure.delete(taskId);
+      if (!execution.closeout) execution.closeout = initialCloseout(prUrl ? "open_pr" : "auto_merge", now);
+      if (commitSha) execution.closeout.commitSha = commitSha;
+      if (delivery.targetBranch) execution.closeout.targetBranch = delivery.targetBranch;
+      if (delivery.summary) execution.closeout.summary = delivery.summary;
+      if (prUrl) {
+        execution.closeout.prUrl = prUrl;
+        execution.closeout.status = "pr_open";
+        execution.subphase = "awaiting_pr";
+      } else {
+        execution.closeout.status = delivery.target === "local_merge" ? "merged" : "committed";
+        execution.subphase = "closing";
+        execution.lastError = null;
+      }
+    } else if (name === "delivery.judged" && (decision === "fix" || decision === "ask_human" || decision === "abort")) {
+      execution.subphase = decision === "fix" ? "fixing" : "blocked";
+      if (decision !== "fix") this.terminalFailure.add(taskId);
+      if (delivery.summary) this.pushEscalation(execution, delivery.summary);
+    } else if (name === "delivery.started" || name === "delivery.judged") {
+      if (execution.subphase === "executing" || execution.subphase === "qa_auditing") execution.subphase = "closing";
+    }
+    this.pushLog(execution, `${name} ${delivery.summary ?? delivery.status}`);
+  }
+
+  private applyVerdictSubmitted(
+    execution: HflowExecutionSnapshot,
+    bag: Record<string, unknown>,
+    now: string,
+  ): void {
+    const decision = explicitVerdictDecision(bag);
+    if (decision) rememberVerdict(execution, decision);
+    const summary = str(bag.summary ?? bag.rationale ?? bag.message);
+    if (summary) execution.qa.lastSummary = summary.slice(0, 2000);
+    const agent = str(bag.auditorRunner ?? bag.auditor_runner ?? bag.auditor ?? bag.runner);
+    if (agent) execution.qa.auditAgent = agent;
+    const defects = stringList(bag.defects, 30);
+    if (defects && defects.length > 0) execution.qa.defects = defects;
+    const verifyPassed = boolOrNull(bag.verifyPassed ?? bag.verify_passed);
+    if (verifyPassed !== null) execution.qa.verifyPassed = verifyPassed;
+    else if (decision === "fail" || decision === "inconclusive") execution.qa.verifyPassed = false;
+    else if (decision === "pass") execution.qa.verifyPassed = execution.qa.verifyPassed ?? true;
+    execution.qa.updatedAt = now;
+    if (decision === "fail") execution.subphase = execution.subphase === "blocked" ? "blocked" : "qa_auditing";
+    v3Execution(execution).verdictDetail = {
+      decision: decision ?? "inconclusive",
+      verdictId: str(bag.verdictId ?? bag.verdict_id),
+      summary: summary ? summary.slice(0, 2000) : null,
+      defects: defects ?? [],
+      auditorRunner: agent,
+      subjectSha: str(bag.subjectSha ?? bag.subject_sha),
+      kind: str(bag.kind),
+    };
+    this.pushLog(execution, `verdict.submitted ${decision ?? "unknown"}${summary ? ` ${summary}` : ""}`);
   }
 
   private applyFinished(
@@ -1132,6 +1412,31 @@ export class HflowBridgeService {
   private assertActive(): void {
     if (this.disposed) throw new ApiError(503, "bridge_disposed", "执行桥已关闭");
   }
+
+  private async assertHflowV3Binary(): Promise<void> {
+    let stdout = "";
+    let stderr = "";
+    try {
+      const result = await this.runHflow(["--version"], 8_000);
+      stdout = result.stdout ?? "";
+      stderr = result.stderr ?? "";
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      return;
+    }
+    const head = `${stdout}\n${stderr}`.trim();
+    if (head.startsWith("hflow 1.") || head.startsWith("hflow 2.")) {
+      throw new ApiError(409, "hflow_version_mismatch", "检测到旧版 hflow 二进制，已拒绝覆盖远端 v3 节点");
+    }
+  }
+
+  private gitHubHost(): string {
+    const fromEnv = process.env.OPC_HFLOW_GIT_HUB_HOST?.trim();
+    if (fromEnv) return fromEnv;
+    const fromLedger = this.deps.ledger?.readGitHubHost()?.trim();
+    if (fromLedger) return fromLedger;
+    return "ubuntu1";
+  }
 }
 
 export function registerHflowBridgeRoutes(
@@ -1188,10 +1493,34 @@ export function registerHflowBridgeRoutes(
     return c.json(await service.escalateTask(taskIdFrom(c), mode));
   });
 
-  app.post("/api/opc/pipeline/tasks/:id/abort", (c) => {
+  app.post("/api/opc/pipeline/tasks/:id/abort", async (c) => {
     requireUser(c);
     c.header("Cache-Control", "no-store");
-    return c.json(service.abortTask(taskIdFrom(c)));
+    return c.json(await service.abortTask(taskIdFrom(c)));
+  });
+
+  app.get("/api/opc/hflow/runs/:runId/summary", (c) => {
+    requireUser(c);
+    c.header("Cache-Control", "no-store");
+    return c.json(service.readRunSummary(c.req.param("runId")));
+  });
+
+  app.get("/api/opc/hflow/runs/:runId/video", async (c) => {
+    requireUser(c);
+    const opened = await service.openRunVideo(c.req.param("runId"), c.req.header("range"));
+    if (!opened.stream) return c.body(null, opened.status, opened.headers);
+    return c.body(opened.stream, opened.status, opened.headers);
+  });
+
+  app.get("/api/opc/hflow/workers/*", async (c) => {
+    requireUser(c);
+    c.header("Cache-Control", "no-store");
+    const prefix = "/api/opc/hflow/workers/";
+    const path = c.req.path;
+    if (!path.startsWith(prefix) || !path.endsWith("/tail")) {
+      throw new ApiError(404, "not_found", "未找到 Worker tail");
+    }
+    return c.json(await service.readWorkerTail(decodeURIComponent(path.slice(prefix.length, -"/tail".length))));
   });
 }
 
@@ -1212,6 +1541,174 @@ function graphResponse(
     snapshot = { ...snapshot, unchanged: true, nodes: [], edges: [] };
   }
   return { available: true, source, snapshot };
+}
+
+interface HflowVideoBody {
+  status: 200 | 206 | 416;
+  headers: Record<string, string>;
+  stream: ReadableStream<Uint8Array> | null;
+}
+
+interface V3LiveExecution extends HflowExecutionSnapshot {
+  uiVerify?: UiVerifyGateSummary | null;
+  delivery?: HflowDeliverySummary | null;
+  verdictDetail?: {
+    decision: "pass" | "fail" | "inconclusive";
+    verdictId: string | null;
+    summary: string | null;
+    defects: string[];
+    auditorRunner: string | null;
+    subjectSha: string | null;
+    kind: string | null;
+  } | null;
+}
+
+const UI_VERIFY_STATES = new Set(["off", "pass", "blocked", "missing", "stale", "waived", "inconclusive"]);
+const DELIVERY_STATUSES = new Set<HflowDeliveryStatus>([
+  "pending", "judging", "closing_out", "pr_waiting", "shipping", "post_verifying",
+  "delivered", "needs_fix", "needs_human", "aborted", "failed",
+]);
+
+function v3Execution(execution: HflowExecutionSnapshot): V3LiveExecution {
+  return execution as V3LiveExecution;
+}
+
+function graphSnapshotAccepted(
+  snapshot: HflowGraphSnapshot,
+  expected: { kind: string; id?: string; repoScoped: boolean },
+): boolean {
+  const liveRepoSnapshot = expected.repoScoped && (snapshot.scope.kind === "run" || snapshot.scope.kind === "repo");
+  const kindOk = snapshot.scope.kind === expected.kind || liveRepoSnapshot;
+  const idOk = !expected.id || snapshot.scope.id === expected.id
+    || (liveRepoSnapshot && snapshot.scope.kind !== expected.kind);
+  return kindOk && idOk;
+}
+
+function rememberVerdict(execution: HflowExecutionSnapshot, decision: "pass" | "fail" | "inconclusive"): void {
+  if (decision === "pass") execution.qa.lastVerdict = "pass";
+  else if (decision === "fail") execution.qa.lastVerdict = "reject";
+  else execution.qa.lastVerdict = "inconclusive" as QaAuditState["lastVerdict"];
+}
+
+function explicitVerdictDecision(bag: Record<string, unknown>): "pass" | "fail" | "inconclusive" | null {
+  const raw = str(bag.decision ?? bag.verdict ?? bag.lastVerdict ?? bag.last_verdict)?.toLowerCase() ?? "";
+  if (raw === "inconclusive") return "inconclusive";
+  if (raw === "pass" || raw === "passed" || raw === "ok") return "pass";
+  if (raw === "fail" || raw === "failed" || raw === "reject" || raw === "rejected") return "fail";
+  if (!raw) {
+    const passed = boolOrNull(bag.passed ?? bag.ok);
+    if (passed === true) return "pass";
+    if (passed === false) return "fail";
+  }
+  return null;
+}
+
+function uiVerifyState(bag: Record<string, unknown>, blocked: boolean): UiVerifyGateSummary["state"] {
+  const tokens = [str(bag.state), str(bag.decision), str(bag.status)].map((item) => item?.toLowerCase() ?? "");
+  for (const token of tokens) {
+    if (token === "passed") return "pass";
+    if (token === "fail" || token === "failed" || token === "block") return "blocked";
+    if (UI_VERIFY_STATES.has(token)) return token as UiVerifyGateSummary["state"];
+  }
+  return blocked ? "blocked" : "off";
+}
+
+function uiFindings(value: unknown): UiVerifyGateSummary["findings"] {
+  if (!Array.isArray(value)) return [];
+  const findings: UiVerifyGateSummary["findings"] = [];
+  for (const item of value) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const summary = str(rec.summary ?? rec.title ?? rec.message);
+    if (!summary) continue;
+    const severityRaw = str(rec.severity)?.toLowerCase();
+    const severity = severityRaw === "p0" || severityRaw === "p1" ? severityRaw : "info";
+    findings.push({
+      severity,
+      category: str(rec.category),
+      summary: summary.slice(0, 500),
+      timestampSec: numOrNull(rec.timestampSec ?? rec.timestamp_sec),
+      fixSuggestion: str(rec.fixSuggestion ?? rec.fix_suggestion),
+    });
+    if (findings.length >= 30) break;
+  }
+  return findings;
+}
+
+function deliveryStatusOf(name: string, explicit: string | null, decision: string | null): HflowDeliveryStatus {
+  if (decision === "ask_human") return "needs_human";
+  if (decision === "abort") return "aborted";
+  if (decision === "fix") return "needs_fix";
+  if (explicit && DELIVERY_STATUSES.has(explicit as HflowDeliveryStatus)) return explicit as HflowDeliveryStatus;
+  if (name === "delivery.started") return "pending";
+  if (name === "delivery.judged") return decision === "ship" ? "closing_out" : "judging";
+  if (name === "delivery.escalated") return "needs_human";
+  if (name === "delivery.shipped") return "delivered";
+  return "failed";
+}
+
+function deliveryAutonomyOf(value: unknown): HflowDeliverySummary["autonomy"] {
+  const token = str(value);
+  if (token === "manual" || token === "judge" || token === "strict") return token;
+  return "manual";
+}
+
+function deliveryTargetOf(value: unknown): HflowDeliverySummary["target"] {
+  const token = str(value);
+  if (
+    token === "local_commit" || token === "local_merge" || token === "push_branch"
+    || token === "open_pr" || token === "pr_auto_merge" || token === "custom_ship"
+  ) return token;
+  return "local_commit";
+}
+
+function deliveryEscalation(
+  bag: Record<string, unknown>,
+  fallbackPrompt: string | null,
+): HflowDeliverySummary["escalation"] {
+  const raw = asRecord(bag.escalation) ?? asRecord(bag.human_question) ?? asRecord(bag.humanQuestion);
+  const reasons = stringList(
+    bag.reasons ?? bag.escalation_reasons ?? bag.escalationReasons ?? raw?.reasons,
+    20,
+  ) ?? [];
+  const prompt = str(raw?.prompt ?? bag.prompt) ?? fallbackPrompt;
+  if (!raw && reasons.length === 0 && !prompt) return null;
+  const options = (Array.isArray(raw?.options) ? raw.options : []).flatMap((item) => {
+    if (typeof item === "string" && item.trim()) return [{ label: item.trim() }];
+    const rec = asRecord(item);
+    const label = str(rec?.label ?? rec?.action);
+    return label ? [{ label, detail: str(rec?.detail) }] : [];
+  });
+  return {
+    prompt: prompt ?? "交付需要人工确认",
+    context: str(raw?.context),
+    reasons,
+    options,
+    recommended: str(raw?.recommended ?? raw?.recommended_action),
+    stakes: str(raw?.stakes),
+    stopped: str(raw?.stopped),
+    why: str(raw?.why ?? bag.reason),
+  };
+}
+
+function parseByteRange(
+  header: string | undefined,
+  size: number,
+): { start: number; end: number } | "all" | "invalid" {
+  const raw = header?.trim() ?? "";
+  if (!raw) return "all";
+  const match = /^bytes=(\d+)-(\d+)$/i.exec(raw);
+  if (!match) return "invalid";
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return "invalid";
+  if (start < 0 || end < start || start >= size || end >= size) return "invalid";
+  return { start, end };
+}
+
+function safeMime(value: string | null | undefined): string {
+  const mime = value?.split(";", 1)[0]?.trim() || "application/octet-stream";
+  return /^[\w.+-]+\/[\w.+-]+$/.test(mime) ? mime : "application/octet-stream";
 }
 
 function parseGraphSnapshot(input: unknown, ifRevision?: string): HflowGraphSnapshot | null {
@@ -1598,10 +2095,6 @@ function norm(value: string): string {
 function clampRounds(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value)) return DEFAULT_MAX_FIX_ROUNDS;
   return Math.min(20, Math.max(1, Math.trunc(value)));
-}
-
-function gitHubHost(): string {
-  return process.env.OPC_GIT_HUB_HOST?.trim() || "ubuntu2";
 }
 
 function cleanPr(value: unknown): string | null {

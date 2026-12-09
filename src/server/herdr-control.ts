@@ -53,7 +53,19 @@ export interface HerdrControlOptions {
 export interface HerdrFocusResult {
   ok: true;
   address: string;
-  command: "agent.focus" | "pane.focus";
+  command: "agent.focus" | "pane.focus" | "terminal.peek";
+  mode?: "peek";
+}
+
+export interface HerdrOpenGraphInput {
+  spaceId?: string;
+  runId?: string;
+  repoPath?: string;
+}
+
+export interface HerdrOpenResult {
+  ok: true;
+  mod: "hflow-graph" | "hflow-workers";
 }
 
 export interface HerdrSendResult {
@@ -100,15 +112,63 @@ export class HerdrController {
           timeout: 4000,
         });
         return { ok: true, address, command: "pane.focus" };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new ApiError(
-          502,
-          "herdr_focus_failed",
-          `无法切换到 Herdr 终端 ${address}，请确认 Herdr 桌面端正在运行。${msg.includes("ENOENT") ? "（未找到 herdr-app）" : ""}`,
-        );
+      } catch {
+        try {
+          await this.execFn(this.herdrAppBin, ["do", "terminal.peek", "--terminal", address], {
+            timeout: 4000,
+          });
+          return { ok: true, address, command: "terminal.peek", mode: "peek" };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new ApiError(
+            502,
+            "herdr_focus_failed",
+            `无法切换到 Herdr 终端 ${address}，请确认 Herdr 桌面端正在运行。${msg.includes("ENOENT") ? "（未找到 herdr-app）" : ""}`,
+          );
+        }
       }
     }
+  }
+
+  async openGraph(input: HerdrOpenGraphInput = {}): Promise<HerdrOpenResult> {
+    const spaceId = optionalText(input.spaceId);
+    const runId = optionalText(input.runId);
+    const repoPath = optionalText(input.repoPath);
+    const payload: Record<string, unknown> = {
+      mod: "hflow-graph",
+      name: "Herdr Flow",
+      focus: true,
+      props: {
+        ...(runId ? { run_id: runId } : {}),
+        ...(repoPath ? { repo_path: repoPath } : {}),
+      },
+    };
+    if (spaceId) payload.space = spaceId;
+    try {
+      await this.execFn(this.herdrAppBin, ["do", "tab.new", JSON.stringify(payload)], { timeout: 4000 });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ApiError(
+        502,
+        "herdr_open_graph_failed",
+        `无法打开 Herdr Flow 图谱。${msg.includes("ENOENT") ? "（未找到 herdr-app）" : ""}`,
+      );
+    }
+    return { ok: true, mod: "hflow-graph" };
+  }
+
+  async openWorkers(): Promise<HerdrOpenResult> {
+    try {
+      await this.execFn(this.herdrAppBin, ["do", "mod.open", "--name", "hflow-workers"], { timeout: 4000 });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ApiError(
+        502,
+        "herdr_open_workers_failed",
+        `无法打开隐藏 Worker 实况浮窗。${msg.includes("ENOENT") ? "（未找到 herdr-app）" : ""}`,
+      );
+    }
+    return { ok: true, mod: "hflow-workers" };
   }
 
   async inspectTerminal(rawAddress: string): Promise<{ state: string | null; status: string | null; title: string | null }> {
@@ -251,5 +311,28 @@ export function registerHerdrControlRoutes(
     return c.json(await controller.readScreenTail(address, lines));
   });
 
+  app.post(`${base}/open-graph`, async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      spaceId?: unknown;
+      runId?: unknown;
+      repoPath?: unknown;
+    };
+    return c.json(await controller.openGraph({
+      spaceId: typeof body.spaceId === "string" ? body.spaceId : undefined,
+      runId: typeof body.runId === "string" ? body.runId : undefined,
+      repoPath: typeof body.repoPath === "string" ? body.repoPath : undefined,
+    }));
+  });
+
+  app.post(`${base}/open-workers`, async (c) => {
+    return c.json(await controller.openWorkers());
+  });
+
   return controller;
+}
+
+function optionalText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
 }
