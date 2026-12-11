@@ -609,10 +609,13 @@ export class WorkflowService {
     const path = join(this.config.attemptRoot, attempt.id, "receipt.json");
     let status;
     let issue = "未找到启动回执，等待对账";
+    let statusFaultWhileUnknown = false;
     try {
       status = await this.executor.status(attempt.id);
     } catch (error) {
-      issue = String(error);
+      // hc ls timeouts must not flap an already-unknown problem every 750ms tick.
+      if (attempt.state === "unknown" && attempt.problem) statusFaultWhileUnknown = true;
+      else issue = String(error);
     }
     let invalidReceipt = false;
     try {
@@ -629,6 +632,8 @@ export class WorkflowService {
       this.setState(run.id, attempt.id, "unknown", `终端已结束。 ${issue}`, status.terminal);
     } else if (status?.state === "running" && !invalidReceipt) {
       this.setState(run.id, attempt.id, "running", undefined, status.terminal);
+    } else if (statusFaultWhileUnknown) {
+      return;
     } else {
       this.setState(run.id, attempt.id, "unknown", issue);
     }

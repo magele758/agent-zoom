@@ -738,6 +738,7 @@ export class OpsDepartment implements DepartmentModule {
         rollbackPlan: "未重新登录前，调度器会自动路由至其余健康 CLI。",
         tags: ["ops", "cli_auth", `tool:${tool.tool}`],
         recommendedOptionId: "ack_relogin",
+        approvedCooldownMs: 6 * 60 * 60 * 1000,
         options: [
           {
             id: "ack_relogin",

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -66,6 +66,8 @@ const SAFE_DELEGATED_REDLINE_BLOCKLIST = new Set<string>([
 export interface BotReviewRequest {
   targetKind: "decision" | "workflow";
   targetId: string;
+  revisionKey?: string;
+  attemptIndex?: number;
   itemKind: string;
   title: string;
   botRole: "super" | "rd";
@@ -249,6 +251,8 @@ export interface BotArbitratorDeps {
   nowFn?: () => number;
   botTimeoutMs?: number;
   pollIntervalMs?: number;
+  maxScheduledRetries?: number;
+  scheduledRetryBackoffMs?: number;
 }
 
 export interface RegisterBotArbitratorDeps extends BotArbitratorDeps {
@@ -343,6 +347,7 @@ async function readGitReleaseDiffSummary(
 }
 
 const AGENT_HOME_PROMPT_CAP = 3400;
+const ACTIVE_HOME_TASK_STATUSES = new Set(["queued", "pending", "running", "in_progress"]);
 
 const STABLE_DECISION_HOLD_GATES = new Set([
   "non_delegable_redline",
@@ -378,6 +383,15 @@ function isRetryableEscalationReason(reason: string): boolean {
   return RETRYABLE_ESCALATION_MARKERS.some((marker) => reason.includes(marker));
 }
 
+function isRetryableReview(gate: string, reason: string): boolean {
+  return (
+    gate === "execution_error" ||
+    gate === "release_execution_failed" ||
+    gate === "workflow_execution_failed" ||
+    ((gate === "bot_escalated" || gate === "bot_did_not_approve") && isRetryableEscalationReason(reason))
+  );
+}
+
 function isSubstantiveEscalation(log: BotArbitrationLogRecord): boolean {
   return (
     log.escalated &&
@@ -393,6 +407,13 @@ type ArbitrationLogMeta = {
   mainlineId?: string | null;
   productId?: string | null;
   assetId?: string | null;
+  revisionKey: string;
+};
+
+type ReviewHistory = {
+  latest: BotArbitrationLogRecord | null;
+  attemptIndex: number;
+  consecutiveRetries: number;
 };
 
 function extractSectionFromEvidence(evidence: string, heading: string, maxLen: number): string {
@@ -600,6 +621,8 @@ export class BotArbitratorService {
   private readonly nowFn: () => number;
   private readonly botTimeoutMs: number;
   private readonly pollIntervalMs: number;
+  private readonly maxScheduledRetries: number;
+  private readonly scheduledRetryBackoffMs: number;
   private readonly inFlightTargets = new Set<string>();
 
   constructor(db: DatabaseSync, deps: BotArbitratorDeps) {
@@ -613,8 +636,13 @@ export class BotArbitratorService {
     this.stageHomeClient = deps.stageHomeClient;
     this.botReviewer = deps.botReviewer;
     this.nowFn = deps.nowFn ?? (() => Date.now());
-    this.botTimeoutMs = Math.max(1_000, deps.botTimeoutMs ?? 45_000);
+    const envTimeout = Number(process.env.OPC_BOT_ARBITRATOR_TIMEOUT_MS?.trim() || NaN);
+    this.botTimeoutMs =
+      deps.botTimeoutMs ??
+      (Number.isFinite(envTimeout) ? Math.max(15_000, Math.min(300_000, envTimeout)) : 120_000);
     this.pollIntervalMs = Math.max(50, deps.pollIntervalMs ?? 1_200);
+    this.maxScheduledRetries = Math.max(1, Math.floor(deps.maxScheduledRetries ?? 3));
+    this.scheduledRetryBackoffMs = Math.max(0, deps.scheduledRetryBackoffMs ?? 20 * 60 * 1000);
 
     this.ensureSchema();
   }
@@ -654,13 +682,19 @@ export class BotArbitratorService {
         next_step TEXT NOT NULL DEFAULT '',
         deterministic_gate TEXT NOT NULL DEFAULT '',
         handler_result_json TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        revision_key TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_bot_arb_log_created
         ON opc_bot_arbitration_log(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_bot_arb_log_target
         ON opc_bot_arbitration_log(target_kind, target_id, created_at DESC);
     `);
+
+    const logColumns = this.db.prepare("PRAGMA table_info(opc_bot_arbitration_log)").all();
+    if (!logColumns.some((column) => column.name === "revision_key")) {
+      this.db.exec("ALTER TABLE opc_bot_arbitration_log ADD COLUMN revision_key TEXT");
+    }
 
     const existing = this.db
       .prepare("SELECT 1 FROM opc_bot_arbitrator_policy WHERE singleton = 1")
@@ -853,12 +887,7 @@ export class BotArbitratorService {
 
   private recordLog(
     item: Omit<ArbitrationItemResult, "logId">,
-    meta?: {
-      sourceDomain?: CompanyDepartmentId;
-      mainlineId?: string | null;
-      productId?: string | null;
-      assetId?: string | null;
-    },
+    meta: ArbitrationLogMeta,
   ): ArbitrationItemResult {
     if (item.dryRun) {
       return { ...item, logId: null };
@@ -870,8 +899,8 @@ export class BotArbitratorService {
         `INSERT INTO opc_bot_arbitration_log
          (id, target_kind, target_id, target_sub_id, target_title, item_kind, mode, dry_run,
           actor, bot_id, bot_task_id, verdict, option_id, executed, escalated,
-          reason, next_step, deterministic_gate, handler_result_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          reason, next_step, deterministic_gate, handler_result_json, created_at, revision_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -894,16 +923,17 @@ export class BotArbitratorService {
         item.deterministicGate,
         item.handlerResult ? JSON.stringify(item.handlerResult) : null,
         now,
+        meta.revisionKey,
       );
 
-    const sourceDomain: CompanyDepartmentId = meta?.sourceDomain ?? "strategy";
+    const sourceDomain: CompanyDepartmentId = meta.sourceDomain ?? "strategy";
     if (item.executed) {
       this.events?.emit({
         topic: "arbitrator.item_resolved",
         sourceDomain,
-        mainlineId: meta?.mainlineId ?? null,
-        productId: meta?.productId ?? null,
-        assetId: meta?.assetId ?? null,
+        mainlineId: meta.mainlineId ?? null,
+        productId: meta.productId ?? null,
+        assetId: meta.assetId ?? null,
         payload: {
           logId: id,
           targetKind: item.targetKind,
@@ -924,9 +954,9 @@ export class BotArbitratorService {
       this.events?.emit({
         topic: "arbitrator.item_escalated",
         sourceDomain,
-        mainlineId: meta?.mainlineId ?? null,
-        productId: meta?.productId ?? null,
-        assetId: meta?.assetId ?? null,
+        mainlineId: meta.mainlineId ?? null,
+        productId: meta.productId ?? null,
+        assetId: meta.assetId ?? null,
         payload: {
           logId: id,
           targetKind: item.targetKind,
@@ -988,19 +1018,53 @@ export class BotArbitratorService {
     return { botRole: "super", botId: superBotId, actor: "bot:super-bot" };
   }
 
-  private latestLogForTarget(
-    kind: "decision" | "workflow",
+  private readReviewHistory(
+    kind: BotReviewRequest["targetKind"],
     id: string,
-  ): BotArbitrationLogRecord | null {
-    if (!this.hasTable("opc_bot_arbitration_log")) return null;
-    const row = this.db
+    revisionKey: string,
+    cardId: string | null = null,
+  ): ReviewHistory {
+    if (!this.hasTable("opc_bot_arbitration_log")) {
+      return { latest: null, attemptIndex: 0, consecutiveRetries: 0 };
+    }
+    // Legacy entries identify decision revisions by time and workflow revisions by card ID.
+    // Use .all() (not .iterate()) so both SQLite and PgDatabaseSync work identically.
+    const rows = this.db
       .prepare(
         `SELECT * FROM opc_bot_arbitration_log
          WHERE target_kind = ? AND target_id = ? AND dry_run = 0
-         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+           AND (revision_key = ? OR (revision_key IS NULL AND
+             CASE WHEN target_kind = 'decision' THEN created_at >= ? ELSE target_sub_id = ? END))
+         ORDER BY created_at DESC, rowid DESC`,
       )
-      .get(kind, id) as Record<string, unknown> | undefined;
-    return row ? this.mapLog(row) : null;
+      .all(kind, id, revisionKey, revisionKey, cardId) as Record<string, unknown>[];
+    let latest: BotArbitrationLogRecord | null = null;
+    let attemptIndex = 0;
+    let consecutiveRetries = 0;
+    let consecutive = true;
+    for (const row of rows) {
+      latest ??= this.mapLog(row);
+      if (isRetryableReview(String(row.deterministic_gate), String(row.reason))) {
+        attemptIndex++;
+        if (consecutive) consecutiveRetries++;
+      } else {
+        consecutive = false;
+      }
+    }
+    return { latest, attemptIndex, consecutiveRetries };
+  }
+
+  private scheduledRetryHoldReason(history: ReviewHistory): string | undefined {
+    if (history.attemptIndex >= this.maxScheduledRetries) {
+      return `同一修订已累计 ${history.attemptIndex} 次可重试失败，待证据更新或手动复核`;
+    }
+    if (history.latest && history.consecutiveRetries >= 2) {
+      const retryAt = Date.parse(history.latest.createdAt) + this.scheduledRetryBackoffMs;
+      if (this.nowFn() < retryAt) {
+        return `Bot 评审连续失败，定时重试将在 ${new Date(retryAt).toISOString()} 后恢复`;
+      }
+    }
+    return undefined;
   }
 
   private hasPatrolHandoff(decisionId: string): boolean {
@@ -1028,6 +1092,7 @@ export class BotArbitratorService {
       dryRun: boolean;
     },
     prior: BotArbitrationLogRecord,
+    reason = "同一裁决已升级且没有新证据，定时巡检不再重复派发",
   ): ArbitrationItemResult {
     return {
       logId: null,
@@ -1040,7 +1105,7 @@ export class BotArbitratorService {
       executed: false,
       escalated: false,
       skipped: true,
-      reason: "同一裁决已升级且没有新证据，定时巡检不再重复派发",
+      reason,
       nextStep: prior.nextStep,
       deterministicGate: "scheduled_hold",
       handlerResult: null,
@@ -1177,17 +1242,19 @@ export class BotArbitratorService {
 
   private async maybeScheduledDecisionHold(
     packet: DecisionPacket,
+    history: ReviewHistory,
     options: ArbitrateOptions,
     mode: BotArbitrationMode,
     dryRun: boolean,
     meta: ArbitrationLogMeta,
   ): Promise<ArbitrationItemResult | null> {
     if (options.trigger !== "scheduled") return null;
-    const latest = this.latestLogForTarget("decision", packet.id);
-    if (!latest || packet.updatedAt > latest.createdAt) return null;
+    const { latest } = history;
+    if (!latest) return null;
     const stable = STABLE_DECISION_HOLD_GATES.has(latest.deterministicGate);
     const substantive = isSubstantiveEscalation(latest);
-    if (!stable && !substantive) return null;
+    const retryHoldReason = this.scheduledRetryHoldReason(history);
+    if (!stable && !substantive && !retryHoldReason) return null;
     if (packet.kind === "patrol_alert" && substantive && !dryRun && !this.hasPatrolHandoff(packet.id)) {
       const handed = await this.dispatchPatrolHandoff(packet, latest.reason, mode, meta);
       if (handed) return handed;
@@ -1203,6 +1270,7 @@ export class BotArbitratorService {
         dryRun,
       },
       latest,
+      stable || substantive ? undefined : retryHoldReason,
     );
   }
 
@@ -1241,20 +1309,28 @@ export class BotArbitratorService {
     }
 
     const client = (this.stageHomeClient ??= new StageHomeClient());
-    const idempotencyKey = `opc-arb-${req.targetKind}-${req.targetId.slice(0, 24)}-${randomUUID().slice(0, 8)}`;
-    const boundedPrompt = req.prompt.slice(0, 3400);
+    const suffix = createHash("sha256")
+      .update(`${req.targetKind}|${req.targetId}|${req.revisionKey ?? ""}|${req.attemptIndex ?? 0}`)
+      .digest("hex")
+      .slice(0, 12);
+    const idempotencyKey = `opc-arb-${req.targetKind}-${req.targetId.slice(0, 20)}-${suffix}`;
+    const boundedPrompt = req.prompt.slice(0, AGENT_HOME_PROMPT_CAP);
 
     try {
       const { superBotId } = this.readExecutiveBots();
       const requester = req.botId !== superBotId ? superBotId : undefined;
       let task: HomeTask = await client.send(req.botId, boundedPrompt, idempotencyKey, requester);
       const deadline = Date.now() + this.botTimeoutMs;
-      while (
-        ["queued", "pending", "running", "in_progress"].includes(task.status) &&
-        Date.now() < deadline
-      ) {
-        await sleep(Math.min(this.pollIntervalMs, Math.max(50, deadline - Date.now())));
-        task = await client.read(task.id);
+      try {
+        while (ACTIVE_HOME_TASK_STATUSES.has(task.status) && Date.now() < deadline) {
+          await sleep(Math.min(this.pollIntervalMs, deadline - Date.now()));
+          if (Date.now() >= deadline) break;
+          task = await client.read(task.id);
+        }
+      } finally {
+        if (ACTIVE_HOME_TASK_STATUSES.has(task.status)) {
+          await client.cancel(task.id).catch(() => {});
+        }
       }
 
       if (task.status !== "completed") {
@@ -1721,6 +1797,7 @@ export class BotArbitratorService {
       );
     }
 
+    const backgroundLimit = packet.kind === "patrol_alert" || !packet.diffOrEvidence ? 2200 : 1400;
     const lines = [
       "你是 OPC OS 代理拍板审查 Bot。请审慎评估以下待审批事项，严格只返回单个 JSON 对象（不要额外长文）：",
       '格式：{"verdict":"approve"|"reject"|"changes"|"snooze"|"supersede"|"escalate","optionId":"可选，匹配下列选项 id","reason":"简明中文裁决理由","nextStep":"简明下一步安排"}',
@@ -1730,18 +1807,18 @@ export class BotArbitratorService {
       `类型: ${packet.domain}/${packet.kind} (risk=${packet.riskLevel})`,
       `标题: ${packet.title.slice(0, 180)}`,
       packet.costEstimateUsd != null ? `预估成本: $${packet.costEstimateUsd.toFixed(4)}` : "",
-      `背景摘要:\n${packet.backgroundSummary.slice(0, 800)}`,
+      `背景摘要:\n${packet.backgroundSummary.slice(0, backgroundLimit)}`,
       packet.diffOrEvidence ? `证据/Diff 摘要:\n${packet.diffOrEvidence.slice(0, 800)}` : "",
       packet.rollbackPlan ? `回滚方案:\n${packet.rollbackPlan.slice(0, 260)}` : "",
-      "可选动作:",
-      ...optionsLines,
     ].filter(Boolean);
 
     const prefixLen = arbitrationTagPrefix(packet.title, packet.id).length;
+    const tail = ["可选动作:", ...optionsLines].join("\n");
+    const maxBody = Math.max(0, AGENT_HOME_PROMPT_CAP - prefixLen - tail.length - 1);
     return tagArbitrationPrompt(
       packet.title,
       packet.id,
-      lines.join("\n").slice(0, Math.max(0, AGENT_HOME_PROMPT_CAP - prefixLen)),
+      `${lines.join("\n").slice(0, maxBody)}\n${tail}`,
     );
   }
 
@@ -1871,13 +1948,15 @@ export class BotArbitratorService {
       mainlineId: packet.mainlineId,
       productId: packet.productId,
       assetId: packet.assetId,
+      revisionKey: packet.updatedAt,
     };
 
     try {
       const stalePatrol = this.resolveStalePatrol(packet, effectiveMode, dryRun, canExecute, meta);
       if (stalePatrol) return stalePatrol;
 
-      const held = await this.maybeScheduledDecisionHold(packet, options, effectiveMode, dryRun, meta);
+      const history = this.readReviewHistory("decision", packet.id, meta.revisionKey);
+      const held = await this.maybeScheduledDecisionHold(packet, history, options, effectiveMode, dryRun, meta);
       if (held) return held;
 
       // 1. Hard non-delegable invariants (NEVER auto-resolved in ANY mode)
@@ -1963,7 +2042,9 @@ export class BotArbitratorService {
 
       // 4. Kind-specific handling: production_release
       if (packet.kind === "production_release") {
-        return await this.arbitrateProductionRelease(packet, policy, effectiveMode, dryRun, canExecute, meta);
+        return await this.arbitrateProductionRelease(
+          packet, policy, effectiveMode, dryRun, canExecute, meta, history.attemptIndex,
+        );
       }
 
       // 5. Kind-specific handling: feature_admission (deterministic noise filter FIRST)
@@ -2095,6 +2176,8 @@ export class BotArbitratorService {
       const review = await this.invokeBotReviewer({
         targetKind: "decision",
         targetId: packet.id,
+        revisionKey: meta.revisionKey,
+        attemptIndex: history.attemptIndex,
         itemKind: packet.kind,
         title: packet.title,
         botRole: targetBot.botRole,
@@ -2332,12 +2415,8 @@ export class BotArbitratorService {
     effectiveMode: BotArbitrationMode,
     dryRun: boolean,
     canExecute: boolean,
-    meta: {
-      sourceDomain: CompanyDepartmentId;
-      mainlineId: string | null;
-      productId: string | null;
-      assetId: string | null;
-    },
+    meta: ArbitrationLogMeta,
+    attemptIndex: number,
   ): Promise<ArbitrationItemResult> {
     const { releaseId, release, priorSucceededReleaseId, run } = this.loadReleaseAndRun(packet);
 
@@ -2597,6 +2676,8 @@ export class BotArbitratorService {
     const review = await this.invokeBotReviewer({
       targetKind: "decision",
       targetId: packet.id,
+      revisionKey: meta.revisionKey,
+      attemptIndex,
       itemKind: packet.kind,
       title: packet.title,
       botRole: targetBot.botRole,
@@ -2920,7 +3001,10 @@ export class BotArbitratorService {
     }
 
     this.inFlightTargets.add(lockKey);
-    const meta = { sourceDomain: "factory" as CompanyDepartmentId };
+    const meta: ArbitrationLogMeta = {
+      sourceDomain: "factory",
+      revisionKey: `r${wf.card.revision}:${wf.card.id}`,
+    };
 
     try {
       // 1. Deterministic stale / missing workspace / superseded check
@@ -3033,14 +3117,15 @@ export class BotArbitratorService {
         );
       }
 
-      if (options.trigger === "scheduled") {
-        const latest = this.latestLogForTarget("workflow", wf.run.id);
-        if (
-          latest &&
-          !(wf.lastActivityAt > latest.createdAt) &&
+      const history = this.readReviewHistory("workflow", wf.run.id, meta.revisionKey, wf.card.id);
+      const { latest } = history;
+      if (options.trigger === "scheduled" && latest) {
+        const stable =
+          wf.lastActivityAt <= latest.createdAt &&
           (STABLE_WORKFLOW_HOLD_GATES.has(latest.deterministicGate) ||
-            isSubstantiveEscalation(latest))
-        ) {
+            isSubstantiveEscalation(latest));
+        const retryHoldReason = this.scheduledRetryHoldReason(history);
+        if (stable || retryHoldReason) {
           return this.scheduledHoldSkip(
             {
               targetKind: "workflow",
@@ -3052,6 +3137,7 @@ export class BotArbitratorService {
               dryRun,
             },
             latest,
+            stable ? undefined : retryHoldReason,
           );
         }
       }
@@ -3154,6 +3240,8 @@ export class BotArbitratorService {
       const review = await this.invokeBotReviewer({
         targetKind: "workflow",
         targetId: wf.run.id,
+        revisionKey: meta.revisionKey,
+        attemptIndex: history.attemptIndex,
         itemKind,
         title: targetTitle,
         botRole: targetBot.botRole,

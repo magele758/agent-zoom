@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { Hono } from "hono";
+import { OpportunityStore } from "./server/autonomy.ts";
 import { ExecutiveReceiptTracer, type TraceTask } from "./server/executive-receipt-trace.ts";
+import { HomeRoomBridge } from "./server/home-room.ts";
+import { openStore } from "./server/logic.ts";
+import { patrolAlertFingerprint } from "./server/task-planning.ts";
+import { addZoomRoutes } from "./server/zoom-http.ts";
+import { ZoomStore } from "./server/zoom.ts";
 import type { ZoomMessage } from "./zoom-types.ts";
 
 const day = "2026-11-24";
@@ -164,4 +171,154 @@ test("a room reply follows its actual room turn and stored notice; workflow opti
   db.prepare("UPDATE workflow_runs SET snapshot=?").run(JSON.stringify({cards:[{id:"gate",revision:4,status:"open"}]}));
   assert.equal(trace([card]).room("room",reply,[user,reply],turns)?.decision?.actionable,false);
   db.close();
+});
+
+test("fingerprint patrol event_key resolves scope and decision even alongside other same-day patrol fingerprints", () => {
+  const { db, trace } = fixture();
+  db.exec("ALTER TABLE opc_decision_packets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
+  const alerts1 = [{ taskId: "plan", title: "原始任务", project: "project", status: "failed" as const, updatedAt: observedUpdatedAt, reason: "failed" as const }];
+  const fp1 = patrolAlertFingerprint(alerts1);
+  const alerts2 = [
+    ...alerts1,
+    { taskId: "plan-2", title: "第二项失败任务", project: "project", status: "failed" as const, updatedAt: observedUpdatedAt, reason: "failed" as const },
+  ];
+  const fp2 = patrolAlertFingerprint(alerts2);
+  assert.notEqual(fp1, fp2);
+
+  db.exec("UPDATE opc_planning_tasks SET status='failed' WHERE id='plan'");
+  db.prepare("INSERT INTO opc_planning_tasks VALUES('plan-2','第二项失败任务','project','failed','run-456',?)").run(observedUpdatedAt);
+  db.prepare("UPDATE opc_patrol_runs SET alerts_json=? WHERE id='ptr_abc'").run(JSON.stringify(alerts1));
+  db.prepare("UPDATE zoom_messages SET event_key=? WHERE id=?").run(`patrol-report-${day}-${fp1}`, original.id);
+  db.prepare("UPDATE opc_decision_packets SET options_json=?, tags_json=? WHERE id='dec-123'")
+    .run(options(["plan"], "ptr_abc"), JSON.stringify(["patrol", `fp:${fp1}`, "failed"]));
+
+  // Add a second same-day patrol run with a different fingerprint, a non-notified repeat of fp1, and a second Zoom message + packet.
+  db.prepare("INSERT INTO opc_patrol_runs VALUES('ptr_other',?,?,1)").run(day + "T03:00:00.000Z", JSON.stringify(alerts2));
+  db.prepare("INSERT INTO opc_patrol_runs VALUES('ptr_silent',?,?,0)").run(day + "T04:00:00.000Z", JSON.stringify(alerts1));
+  const secondMsg: ZoomMessage = { ...original, id: "question-2", at: day + "T03:00:01.000Z" };
+  db.prepare("INSERT INTO zoom_messages VALUES(?,?,?,?)").run(secondMsg.id, secondMsg.taskId, `patrol-report-${day}-${fp2}`, "question");
+  db.prepare("INSERT INTO opc_decision_packets VALUES('dec-456','pending',?,'第二轮审批背景','product','patrol_alert',?,?)")
+    .run(options(["plan", "plan-2"], "ptr_other"), "product:patrol:" + day, JSON.stringify(["patrol", `fp:${fp2}`, "failed"]));
+
+  const taskTrace = trace([original, secondMsg]).task(task);
+  assert.equal(taskTrace.origin?.patrolRunId, "ptr_abc");
+  assert.equal(taskTrace.origin?.project, "project");
+  assert.equal(taskTrace.decisionId, "dec-123");
+  assert.equal(taskTrace.decision?.actionable, true);
+  assert.deepEqual(taskTrace.affectedTasks.map(t => [t.id, t.status, t.observedStatus]), [["plan", "failed", "failed"]]);
+
+  const sources = trace([original, secondMsg]).sourceTraces();
+  assert.equal(sources[original.id]?.origin?.patrolRunId, "ptr_abc");
+  assert.equal(sources[original.id]?.decisionId, "dec-123");
+  assert.equal(sources[original.id]?.decision?.actionable, true);
+  assert.equal(sources[secondMsg.id]?.origin?.patrolRunId, "ptr_other");
+  assert.equal(sources[secondMsg.id]?.decisionId, "dec-456");
+  assert.equal(sources[secondMsg.id]?.decision?.actionable, true);
+  assert.deepEqual(sources[secondMsg.id]?.affectedTasks.map(t => t.id), ["plan", "plan-2"]);
+
+  // Task state drift marks decision non-actionable while preserving scope and decision history.
+  db.exec("UPDATE opc_planning_tasks SET status='todo' WHERE id='plan'");
+  const drifted = trace([original, secondMsg]).task(task);
+  assert.equal(drifted.decisionId, "dec-123");
+  assert.equal(drifted.decision?.actionable, false);
+  assert.equal(drifted.affectedTasks[0]?.status, "todo");
+  db.close();
+});
+
+test("fingerprint forceNotify, fp tag matching, ambiguity fail-closed, and 12-digit legacy fallback behave safely", () => {
+  const { db, trace } = fixture();
+  db.exec("ALTER TABLE opc_decision_packets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
+  const alerts1 = [{ taskId: "plan", title: "原始任务", project: "project", status: "failed" as const, updatedAt: observedUpdatedAt, reason: "failed" as const }];
+  const fp1 = patrolAlertFingerprint(alerts1);
+
+  db.exec("UPDATE opc_planning_tasks SET status='failed' WHERE id='plan'");
+  db.prepare("UPDATE opc_patrol_runs SET alerts_json=? WHERE id='ptr_abc'").run(JSON.stringify(alerts1));
+  db.prepare("UPDATE zoom_messages SET event_key=? WHERE id=?").run(`patrol-report-${day}-${fp1}`, original.id);
+  db.prepare("UPDATE opc_decision_packets SET options_json=?, tags_json=? WHERE id='dec-123'")
+    .run(options(["plan"], "ptr_abc"), JSON.stringify(["patrol", `fp:${fp1}`, "failed"]));
+
+  // forceNotify creates a later notified_zoom=1 run with the same fingerprint while the existing packet keeps ptr_abc + fp tag.
+  db.prepare("INSERT INTO opc_patrol_runs VALUES('ptr_forced',?,?,1)").run(day + "T06:00:00.000Z", JSON.stringify(alerts1));
+  const forcedTrace = trace().sourceTraces()[original.id];
+  assert.equal(forcedTrace.origin?.patrolRunId, "ptr_forced");
+  assert.equal(forcedTrace.decisionId, "dec-123");
+  assert.equal(forcedTrace.decision?.actionable, true);
+
+  // If the task changed between ptr_abc and ptr_forced, dec-123 still pins ptr_abc so actionable must be false.
+  const laterUpdatedAt = day + "T05:30:00.000Z";
+  db.prepare("UPDATE opc_planning_tasks SET updated_at=? WHERE id='plan'").run(laterUpdatedAt);
+  db.prepare("UPDATE opc_patrol_runs SET alerts_json=? WHERE id='ptr_forced'")
+    .run(JSON.stringify([{ ...alerts1[0], updatedAt: laterUpdatedAt }]));
+  const staleForced = trace().sourceTraces()[original.id];
+  assert.equal(staleForced.origin?.patrolRunId, "ptr_forced");
+  assert.equal(staleForced.decisionId, "dec-123");
+  assert.equal(staleForced.decision?.actionable, false);
+
+  // Restore consistent updatedAt and verify ambiguous duplicate decision packets fail closed.
+  db.prepare("UPDATE opc_planning_tasks SET updated_at=? WHERE id='plan'").run(observedUpdatedAt);
+  db.prepare("UPDATE opc_patrol_runs SET alerts_json=? WHERE id='ptr_forced'").run(JSON.stringify(alerts1));
+  db.prepare("INSERT INTO opc_decision_packets VALUES('dec-dup','pending',?,'重复审批','product','patrol_alert',?,?)")
+    .run(options(["plan"], "ptr_forced"), "product:patrol:" + day, JSON.stringify(["patrol", `fp:${fp1}`, "failed"]));
+  const dupDecision = trace().sourceTraces()[original.id];
+  assert.equal(dupDecision.origin?.patrolRunId, "ptr_forced");
+  assert.equal(dupDecision.affectedTasks.length, 1);
+  assert.equal(dupDecision.decisionId, undefined);
+  assert.equal(dupDecision.decision, undefined);
+
+  // Unknown non-numeric 12-hex fingerprint fails closed even with a single audit and single packet on that day.
+  db.exec("DELETE FROM opc_patrol_runs WHERE id='ptr_forced'; DELETE FROM opc_decision_packets WHERE id='dec-dup'");
+  db.prepare("UPDATE zoom_messages SET event_key=? WHERE id=?").run(`patrol-report-${day}-deadbeefcafe`, original.id);
+  const missingFp = trace().sourceTraces()[original.id];
+  assert.equal(missingFp.origin?.patrolRunId, undefined);
+  assert.deepEqual(missingFp.affectedTasks, []);
+  assert.equal(missingFp.decisionId, undefined);
+
+  // 12-digit numeric suffix with no matching fingerprint audit falls back cleanly to legacy single-audit behavior.
+  db.prepare("UPDATE opc_decision_packets SET options_json=?, tags_json='[]' WHERE id='dec-123'").run(options(["plan"]));
+  db.prepare("UPDATE zoom_messages SET event_key=? WHERE id=?").run(`patrol-report-${day}-012345678901`, original.id);
+  const legacy12Digit = trace().sourceTraces()[original.id];
+  assert.equal(legacy12Digit.origin?.patrolRunId, "ptr_abc");
+  assert.equal(legacy12Digit.decisionId, "dec-123");
+  assert.equal(legacy12Digit.decision?.actionable, true);
+  db.close();
+});
+
+test("real patrol notification flow integrates zoom-http fingerprint event_key with ExecutiveReceiptTracer", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-11T01:00:00.000Z") });
+  const store = openStore(":memory:", { pgUrl: "" });
+  const { db } = store;
+  t.after(() => db.close());
+  const { taskPlanning, company } = addZoomRoutes(new Hono(), store, {
+    opportunities: new OpportunityStore(db),
+    homeRooms: new HomeRoomBridge(store),
+    user: () => store.localUser(),
+  });
+  const zoom = new ZoomStore(db);
+  const failed1 = taskPlanning.createTask({ project: "构建项目", title: "失败任务 A", status: "failed" });
+  const run1 = taskPlanning.runPatrol({ notifyZoom: true });
+  const [packet1] = company.kernel.decisions.list({ status: "pending" });
+  assert.ok(packet1);
+
+  const trace1 = new ExecutiveReceiptTracer(db, "", store.localUser().id, () => zoom.messages()).sourceTraces();
+  const [msg1Id] = Object.keys(trace1);
+  assert.ok(msg1Id);
+  assert.equal(trace1[msg1Id].origin?.patrolRunId, run1.id);
+  assert.equal(trace1[msg1Id].decisionId, packet1.id);
+  assert.equal(trace1[msg1Id].decision?.actionable, true);
+  assert.deepEqual(trace1[msg1Id].affectedTasks.map(item => item.id), [failed1.id]);
+
+  // Second patrol run with changed scope on the same day produces a second fingerprint message; both messages keep verified affectedTasks.
+  const failed2 = taskPlanning.createTask({ project: "构建项目", title: "失败任务 B", status: "failed" });
+  const run2 = taskPlanning.runPatrol({ notifyZoom: true });
+  const trace2 = new ExecutiveReceiptTracer(db, "", store.localUser().id, () => zoom.messages()).sourceTraces();
+  const msgIds = Object.keys(trace2);
+  assert.equal(msgIds.length, 2);
+  const msg2Id = msgIds.find(id => id !== msg1Id)!;
+  assert.equal(trace2[msg1Id].origin?.patrolRunId, run1.id);
+  assert.deepEqual(trace2[msg1Id].affectedTasks.map(item => item.id), [failed1.id]);
+  assert.equal(trace2[msg1Id].decisionId, undefined);
+  assert.equal(trace2[msg2Id].origin?.patrolRunId, run2.id);
+  assert.deepEqual(trace2[msg2Id].affectedTasks.map(item => item.id).sort(), [failed1.id, failed2.id].sort());
+  assert.equal(trace2[msg2Id].decisionId, packet1.id);
+  assert.equal(trace2[msg2Id].decision?.actionable, true);
 });

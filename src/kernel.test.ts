@@ -585,3 +585,228 @@ test("DecisionGateway bot-delegated resolution: hard redlines, verified release 
 
   db.close();
 });
+
+test("DecisionGateway.propose: identical pending re-proposal is a true no-op, while field changes advance updatedAt", async () => {
+  const db = new DatabaseSync(":memory:");
+  const kernel = new OpcKernel(db);
+
+  const baseInput = {
+    dedupeKey: "ops:noop-guard:1",
+    domain: "ops" as const,
+    kind: "service_down",
+    riskLevel: "high" as const,
+    projectOrAssetRef: "PageLens/pagelens-interpret",
+    title: "伴生服务宕机升级：Ops",
+    backgroundSummary: "服务在过去 15 分钟连续 3 次自动拉起失败。",
+    whyRecommended: "建议排查端口占用后重试。",
+    costEstimateUsd: 0.25,
+    diffOrEvidence: "service=ops · failed_restarts_15m=3",
+    rollbackPlan: "保持退避静默。",
+    tags: ["ops", "self_heal"],
+    recommendedOptionId: "retry_restart",
+    options: [
+      {
+        id: "retry_restart",
+        label: "立即重试拉起",
+        outcome: "approved" as const,
+        handlerKey: "ops.retry_restart",
+        payload: { targetId: "ops", attempt: 1 },
+      },
+      {
+        id: "ack_mute",
+        label: "稍后处理",
+        outcome: "snoozed" as const,
+        handlerKey: "ops.acknowledge_incident",
+        payload: { targetId: "ops" },
+      },
+    ],
+  };
+
+  const pkt1 = await kernel.decisions.propose(baseInput);
+  assert.equal(pkt1.status, "pending");
+  const initialEvents = kernel.events.list({ topic: "decision.proposed" }).length;
+
+  // Backdate updated_at so any unintended UPDATE would strictly change the timestamp
+  const pinnedUpdatedAt = "2026-01-01T00:00:00.000Z";
+  db.prepare("UPDATE opc_decision_packets SET updated_at = ? WHERE id = ?").run(pinnedUpdatedAt, pkt1.id);
+
+  // 1. Exact identical re-proposal (including whitespace-trimmed equivalent strings) must NOT advance updatedAt or emit event
+  const pkt2 = await kernel.decisions.propose({
+    ...baseInput,
+    title: `  ${baseInput.title}  `,
+    backgroundSummary: ` ${baseInput.backgroundSummary} `,
+    whyRecommended: ` ${baseInput.whyRecommended} `,
+  });
+  assert.equal(pkt2.id, pkt1.id);
+  assert.equal(pkt2.updatedAt, pinnedUpdatedAt);
+  assert.equal(kernel.decisions.get(pkt1.id)?.updatedAt, pinnedUpdatedAt);
+  assert.equal(kernel.events.list({ topic: "decision.proposed" }).length, initialEvents);
+
+  // 2. Changing backgroundSummary MUST update the packet, advance updatedAt, and emit decision.proposed
+  const pkt3 = await kernel.decisions.propose({
+    ...baseInput,
+    backgroundSummary: "服务在过去 15 分钟连续 4 次自动拉起失败。",
+  });
+  assert.equal(pkt3.id, pkt1.id);
+  assert.notEqual(pkt3.updatedAt, pinnedUpdatedAt);
+  assert.ok(Date.parse(pkt3.updatedAt) > Date.parse(pinnedUpdatedAt));
+  assert.equal(kernel.events.list({ topic: "decision.proposed" }).length, initialEvents + 1);
+
+  // 3. Changing options (e.g. option payload) MUST advance updatedAt monotonically even within the same millisecond
+  const pkt4 = await kernel.decisions.propose({
+    ...baseInput,
+    backgroundSummary: pkt3.backgroundSummary,
+    options: baseInput.options.map((o, idx) =>
+      idx === 0 ? { ...o, payload: { targetId: "ops", attempt: 2 } } : o,
+    ),
+  });
+  assert.equal(pkt4.id, pkt1.id);
+  assert.notEqual(pkt4.updatedAt, pkt3.updatedAt);
+  assert.ok(Date.parse(pkt4.updatedAt) > Date.parse(pkt3.updatedAt));
+  assert.equal(kernel.events.list({ topic: "decision.proposed" }).length, initialEvents + 2);
+
+  // 4. Changing tags also advances updatedAt
+  const pkt5 = await kernel.decisions.propose({
+    ...baseInput,
+    backgroundSummary: pkt3.backgroundSummary,
+    options: pkt4.options,
+    tags: ["ops", "self_heal", "escalated"],
+  });
+  assert.equal(pkt5.id, pkt1.id);
+  assert.notEqual(pkt5.updatedAt, pkt4.updatedAt);
+  assert.ok(Date.parse(pkt5.updatedAt) > Date.parse(pkt4.updatedAt));
+  assert.equal(kernel.events.list({ topic: "decision.proposed" }).length, initialEvents + 3);
+
+  db.close();
+});
+
+test("DecisionGateway.propose: approved cooldown suppresses cli_auth_expired and custom approvedCooldownMs duplicates", async () => {
+  const db = new DatabaseSync(":memory:");
+  const kernel = new OpcKernel(db);
+  kernel.decisions.registerHandler("ops.acknowledge_incident", () => ({ acknowledged: true }));
+
+  const cliAuthInput = {
+    dedupeKey: "ops:auth_expired:claude",
+    domain: "ops" as const,
+    kind: "cli_auth_expired",
+    riskLevel: "medium" as const,
+    title: "AI CLI 登录态已失效：Claude Code (claude)",
+    backgroundSummary: "探针检测到 Claude Code 未处于已登录状态。",
+    recommendedOptionId: "ack_relogin",
+    options: [
+      {
+        id: "ack_relogin",
+        label: "已完成重新登录",
+        outcome: "approved" as const,
+        handlerKey: "ops.acknowledge_incident",
+        payload: { targetId: "cli:claude", tool: "claude" },
+      },
+    ],
+  };
+
+  // 1. Propose and approve a cli_auth_expired decision
+  const firstAuth = await kernel.decisions.propose(cliAuthInput);
+  assert.equal(firstAuth.status, "pending");
+  const approvedAuth = await kernel.decisions.resolve(firstAuth.id, {
+    optionId: "ack_relogin",
+    actor: "bot:super-bot",
+    note: "已确认重登",
+  });
+  assert.equal(approvedAuth.status, "approved");
+  assert.equal(kernel.decisions.counts().pending, 0);
+
+  const eventsAfterApprove = kernel.events.list({ topic: "decision.proposed" }).length;
+
+  // 2. Re-proposing within default 6h cooldown returns the approved packet instead of creating a duplicate pending packet
+  const suppressedAuth = await kernel.decisions.propose(cliAuthInput);
+  assert.equal(suppressedAuth.id, approvedAuth.id);
+  assert.equal(suppressedAuth.status, "approved");
+  assert.equal(kernel.decisions.counts().pending, 0);
+  assert.equal(kernel.events.list({ topic: "decision.proposed" }).length, eventsAfterApprove);
+
+  // 3. OpsDepartment watchdog flapping auth_expired within 6h also does NOT recreate a pending packet
+  const ops = new OpsDepartment({
+    kernel,
+    readHubFn: () => ({
+      generatedAt: new Date().toISOString(),
+      feesAvailable: false,
+      fees: [],
+      tools: [
+        {
+          tool: "claude",
+          name: "Claude Code",
+          plan: "max",
+          applicable: true,
+          diagnostic: "auth_expired",
+          balances: [],
+          windows: [],
+        },
+      ],
+    }),
+  });
+  const flapCycle = await ops.runWatchdogCycle();
+  assert.deepEqual(flapCycle.expiredAuthTools, ["claude"]);
+  assert.equal(kernel.decisions.counts().pending, 0);
+  assert.equal(flapCycle.escalatedDecisions[0]?.id, approvedAuth.id);
+  assert.equal(flapCycle.escalatedDecisions[0]?.status, "approved");
+
+  // 4. bypassAutoApprove: true overrides the approved cooldown and creates a new pending packet
+  const bypassedAuth = await kernel.decisions.propose({
+    ...cliAuthInput,
+    bypassAutoApprove: true,
+  });
+  assert.notEqual(bypassedAuth.id, approvedAuth.id);
+  assert.equal(bypassedAuth.status, "pending");
+  assert.equal(kernel.decisions.counts().pending, 1);
+
+  // Approve the bypassed packet, then expire all approved decided_at timestamps past 6h
+  await kernel.decisions.resolve(bypassedAuth.id, { optionId: "ack_relogin", actor: "founder" });
+  assert.equal(kernel.decisions.counts().pending, 0);
+  const sevenHoursAgo = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+  db.prepare("UPDATE opc_decision_packets SET decided_at = ? WHERE dedupe_key = ?").run(
+    sevenHoursAgo,
+    cliAuthInput.dedupeKey,
+  );
+
+  // 5. After cooldown expiry, proposing creates a brand-new pending packet
+  const expiredCooldownAuth = await kernel.decisions.propose(cliAuthInput);
+  assert.notEqual(expiredCooldownAuth.id, approvedAuth.id);
+  assert.notEqual(expiredCooldownAuth.id, bypassedAuth.id);
+  assert.equal(expiredCooldownAuth.status, "pending");
+
+  // 6. Custom approvedCooldownMs works for arbitrary decision kinds and allows new packet after expiry
+  const customInput = {
+    dedupeKey: "ops:custom-cooldown:1",
+    domain: "ops" as const,
+    kind: "service_down",
+    riskLevel: "high" as const,
+    title: "自定义冷却告警",
+    backgroundSummary: "测试自定义 approvedCooldownMs 抑制。",
+    approvedCooldownMs: 60_000,
+    options: [
+      {
+        id: "ack",
+        label: "确认恢复",
+        outcome: "approved" as const,
+        handlerKey: "ops.acknowledge_incident",
+      },
+    ],
+  };
+  const customPkt1 = await kernel.decisions.propose(customInput);
+  const customApproved = await kernel.decisions.resolve(customPkt1.id, { optionId: "ack", actor: "founder" });
+  assert.equal(customApproved.status, "approved");
+
+  // Within 60s window -> suppressed
+  const customSuppressed = await kernel.decisions.propose(customInput);
+  assert.equal(customSuppressed.id, customApproved.id);
+  assert.equal(customSuppressed.status, "approved");
+
+  // Expire 60s window -> creates a new pending packet
+  const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+  db.prepare("UPDATE opc_decision_packets SET decided_at = ? WHERE id = ?").run(twoMinutesAgo, customApproved.id);
+  const customAfterExpiry = await kernel.decisions.propose(customInput);
+  assert.notEqual(customAfterExpiry.id, customApproved.id);
+  assert.equal(customAfterExpiry.status, "pending");
+
+  db.close();
+});

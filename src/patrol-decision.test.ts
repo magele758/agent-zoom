@@ -5,8 +5,12 @@ import { Hono } from "hono";
 import { ProductDepartment } from "./domains/product/index.ts";
 import { StrategyDepartment } from "./domains/strategy/index.ts";
 import { OpcKernel } from "./kernel/index.ts";
-import { ApiError } from "./server/logic.ts";
-import { TaskPlanningStore } from "./server/task-planning.ts";
+import { OpportunityStore } from "./server/autonomy.ts";
+import { HomeRoomBridge } from "./server/home-room.ts";
+import { ApiError, openStore } from "./server/logic.ts";
+import { patrolAlertFingerprint, TaskPlanningStore } from "./server/task-planning.ts";
+import { addZoomRoutes } from "./server/zoom-http.ts";
+import { ZoomStore } from "./server/zoom.ts";
 
 function fixture() {
   const db = new DatabaseSync(":memory:");
@@ -47,6 +51,9 @@ test("unique legacy scope can act, while extra reports, crossed ids, extraneous 
   const setOptions = db.prepare("UPDATE opc_decision_packets SET options_json=? WHERE id=?");
   const legacy = packet.options.map(o => ({...o, payload: {taskIds: o.payload?.taskIds}}));
   setOptions.run(JSON.stringify(legacy), packet.id);
+  // Historical packets predate both the exact run ID and the fingerprint.
+  db.prepare("UPDATE opc_decision_packets SET tags_json=? WHERE id=?")
+    .run(JSON.stringify(packet.tags.filter(tag => !tag.startsWith("fp:"))), packet.id);
   assert.equal(kernel.decisions.get(packet.id)?.actionBlockReason, undefined);
   // A new report owns the same daily pending packet. Exact source IDs disambiguate the two runs.
   const secondReport = tasks.runPatrol();
@@ -107,4 +114,126 @@ test("batch actions keep the revision actually selected when a fresh patrol reus
   const current = await kernel.decisions.batchResolve({...request, expectedUpdatedAtById: {[packet.id]: next.updatedAt}});
   assert.equal(current.resolvedCount, 1);
   assert.equal(tasks.getTask(newTask.id).status, "archived");
+});
+
+test("patrol fingerprints ignore alert order and duplicates and reflect task status and reason", () => {
+  const failed = { taskId: "a", status: "failed", reason: "failed" } as const;
+  const stale = { taskId: "b", status: "todo", reason: "stale" } as const;
+  const alerts = [failed, stale];
+  const fp = patrolAlertFingerprint(alerts);
+  assert.match(fp, /^[0-9a-f]{12}$/);
+  assert.equal(patrolAlertFingerprint([stale, failed, stale]), fp);
+  assert.notEqual(patrolAlertFingerprint([failed]), fp);
+  assert.notEqual(patrolAlertFingerprint([failed, { ...stale, status: "in_progress" }]), fp);
+  assert.notEqual(patrolAlertFingerprint([{ ...failed, reason: "stale" }, stale]), fp);
+});
+
+test("same-day patrols record every run and send only changed alert sets to Zoom", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-11T01:00:00.000Z") });
+  const store = openStore(":memory:", { pgUrl: "" });
+  const { db } = store;
+  t.after(() => db.close());
+  const { taskPlanning, company } = addZoomRoutes(new Hono(), store, {
+    opportunities: new OpportunityStore(db),
+    homeRooms: new HomeRoomBridge(store),
+    user: () => store.localUser(),
+  });
+  const registerZoomTask = t.mock.method(ZoomStore.prototype, "register");
+  const questions = db.prepare("SELECT id, event_key, body FROM zoom_messages WHERE kind='question' ORDER BY seq");
+  const ageTask = db.prepare("UPDATE opc_planning_tasks SET updated_at=? WHERE id=?");
+  for (let i = 0; i < 8; i++) {
+    const task = taskPlanning.createTask({ project: "待办项目", title: `滞留任务 ${i + 1}`, status: "todo" });
+    ageTask.run("2026-11-30T05:00:00.000Z", task.id);
+  }
+  const failed = taskPlanning.createTask({ project: "构建项目", title: "构建异常", status: "failed" });
+
+  const first = taskPlanning.runPatrol({ notifyZoom: true });
+  const fp = patrolAlertFingerprint(first.alerts);
+  const [message] = questions.all();
+  const [packet] = company.kernel.decisions.list({ status: "pending" });
+  assert.equal(first.notifiedZoom, true);
+  assert.equal(first.staleCount, 8);
+  assert.equal(message?.event_key, `patrol-report-2026-12-11-${fp}`);
+  assert.match(String(message.body).split("\n")[1], /构建异常/);
+  assert.equal(String(message.body).match(/滞留任务 \d+/g)?.length, 7);
+  assert.ok(packet?.tags.includes(`fp:${fp}`));
+  assert.match(packet.backgroundSummary, /2\s*个项目/);
+  assert.match(packet.backgroundSummary.split("\n")[2], new RegExp(failed.title));
+
+  t.mock.timers.tick(6 * 60 * 60 * 1000);
+  const repeated = taskPlanning.runPatrol({ notifyZoom: true });
+  assert.equal(repeated.notifiedZoom, false);
+  assert.equal(repeated.staleTasks[0].staleDays, first.staleTasks[0].staleDays + 1);
+  assert.equal(patrolAlertFingerprint(repeated.alerts), fp);
+  assert.equal(registerZoomTask.mock.callCount(), 1);
+  assert.deepEqual(questions.all(), [message]);
+  assert.deepEqual(taskPlanning.listPatrolHistory().map(({ id, notifiedZoom }) => [id, notifiedZoom]), [
+    [repeated.id, false],
+    [first.id, true],
+  ]);
+  assert.equal(company.kernel.decisions.get(packet.id)?.updatedAt, packet.updatedAt);
+
+  const forced = taskPlanning.runPatrol({ notifyZoom: true, forceNotify: true });
+  assert.equal(forced.notifiedZoom, true);
+  assert.equal(registerZoomTask.mock.callCount(), 2);
+  assert.deepEqual(questions.all(), [message]);
+
+  const added = taskPlanning.createTask({ project: "构建项目", title: "新增构建异常", status: "failed" });
+  const changed = taskPlanning.runPatrol({ notifyZoom: true });
+  const changedFp = patrolAlertFingerprint(changed.alerts);
+  const next = company.kernel.decisions.get(packet.id);
+  assert.equal(changed.notifiedZoom, true);
+  assert.notEqual(changedFp, fp);
+  assert.equal(questions.all().length, 2);
+  assert.equal(questions.all()[1].event_key, `patrol-report-2026-12-11-${changedFp}`);
+  assert.ok(next && next.tags.includes(`fp:${changedFp}`));
+  assert.notEqual(next.updatedAt, packet.updatedAt);
+  assert.ok((next.options[0].payload?.taskIds as string[]).includes(added.id));
+
+  const stillChanged = taskPlanning.runPatrol({ notifyZoom: true });
+  assert.equal(stillChanged.notifiedZoom, false);
+  assert.equal(registerZoomTask.mock.callCount(), 3);
+
+  taskPlanning.updateStatus(added.id, "archived");
+  const reverted = taskPlanning.runPatrol({ notifyZoom: true });
+  assert.equal(reverted.notifiedZoom, true);
+  assert.equal(patrolAlertFingerprint(reverted.alerts), fp);
+  assert.equal(registerZoomTask.mock.callCount(), 4);
+  assert.equal(questions.all().length, 2);
+  assert.deepEqual(questions.all()[0], message);
+
+  t.mock.timers.tick(24 * 60 * 60 * 1000);
+  const nextDay = taskPlanning.runPatrol({ notifyZoom: true });
+  assert.equal(nextDay.notifiedZoom, true);
+  assert.equal(questions.all()[2]?.event_key, `patrol-report-2026-12-12-${fp}`);
+});
+
+test("identical patrol decisions keep their revision and stay superseded", async t => {
+  const { db, kernel, tasks, packet } = fixture();
+  t.after(() => db.close());
+  tasks.runPatrol();
+  const repeated = kernel.decisions.get(packet.id);
+  assert.equal(repeated?.updatedAt, packet.updatedAt);
+  assert.deepEqual(repeated?.options, packet.options);
+  assert.equal(kernel.events.list({ topic: "decision.proposed" }).length, 1);
+
+  const superseded = kernel.decisions.supersede(packet.id, { expectedUpdatedAt: packet.updatedAt });
+  tasks.runPatrol();
+  assert.deepEqual(kernel.decisions.get(packet.id), superseded);
+  assert.deepEqual(kernel.decisions.list({ status: "all" }).map(({ id }) => id), [packet.id]);
+  assert.equal(kernel.events.list({ topic: "decision.proposed" }).length, 1);
+});
+
+test("new patrol scope opens a decision when the previous scope was snoozed", async t => {
+  const { db, kernel, tasks, packet } = fixture();
+  t.after(() => db.close());
+  await kernel.decisions.resolve(packet.id, { optionId: "snooze" });
+  const added = tasks.createTask({ project: "巡检项目", title: "暂缓后新增失败", status: "failed" });
+  const report = tasks.runPatrol();
+  const [next] = kernel.decisions.list({ status: "pending" });
+  assert.ok(next?.tags.includes(`fp:${patrolAlertFingerprint(report.alerts)}`));
+  assert.notEqual(next.id, packet.id);
+  assert.deepEqual(next.options[0].payload?.taskIds, [added.id]);
+  tasks.runPatrol();
+  assert.equal(kernel.decisions.get(next.id)?.updatedAt, next.updatedAt);
 });

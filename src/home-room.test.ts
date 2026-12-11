@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { createApp } from "./server/http.ts";
+import { HomeRoomBridge, noticeBackoffDelayMs, noticeDedupeKey } from "./server/home-room.ts";
 import { openStore } from "./server/logic.ts";
+import type { StageHomeClient } from "./server/stage-home-client.ts";
 import type { HomeRoomBinding, HomeRoomPost } from "./home-room-types.ts";
 import type { ZoomMessage } from "./zoom-types.ts";
 
@@ -597,4 +599,141 @@ test("StageHomeClient separates real Agent Home Web Console origin from Daemon A
   assert.equal(overview.webOrigin, webOrigin);
   assert.equal(overview.origin, webOrigin);
   assert.equal(overview.webAvailable, true);
+});
+
+function recoveryNotice(
+  id: string,
+  attemptId: string,
+  action: "recover" | "retry",
+  recoveryAction?: "recover" | "retry",
+): ZoomMessage {
+  return {
+    origin: "workflow",
+    id,
+    taskId: "run-1",
+    taskTitle: "对账丢失回执",
+    source: "herdr",
+    folder: "",
+    kind: "recovery",
+    body: "未找到启动回执，等待对账",
+    at: "2026-12-11T00:00:00.000Z",
+    pending: true,
+    revision: 3,
+    attemptId,
+    ...(recoveryAction ? { recoveryAction } : {}),
+    action: { kind: action, attemptId, revision: 3 },
+  };
+}
+
+function noticeBridge(t: TestContext, timing?: { now: () => number; baseMs?: number; maxMs?: number }) {
+  const root = mkdtempSync(join(tmpdir(), "opc-home-notice-"));
+  const store = openStore(join(root, "opc.db"));
+  const calls: Array<{ text: string; idempotencyKey: string }> = [];
+  let fail = false;
+  const client = {
+    identity: "notice-test",
+    async call(_path: string, _schema: unknown, body: { text: string; idempotencyKey: string }) {
+      calls.push(body);
+      if (fail) throw new Error("Agent Home timeout");
+      return { message: { id: "remote-" + calls.length }, turn: { id: "turn-" + calls.length } };
+    },
+  };
+  const bridge = new HomeRoomBridge(store, client as unknown as StageHomeClient, timing);
+  store.db
+    .prepare(
+      `INSERT INTO opc_home_chat_links(scope_key,connection,remote_room,room_title,updated_at) VALUES(?,?,?,?,?)`,
+    )
+    .run("default", client.identity, "room-1", "总控", "2026-12-11T00:00:00.000Z");
+  t.after(() => {
+    store.db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const noticeKeys = () =>
+    store.db
+      .prepare("SELECT notice_key FROM opc_home_chat_notices WHERE connection=? ORDER BY notice_key")
+      .all(client.identity)
+      .map((row) => (row as { notice_key: string }).notice_key);
+  return { store, bridge, calls, noticeKeys, setFail: (next: boolean) => { fail = next; } };
+}
+
+test("workflow recovery notices fold by attempt, and a new attempt or action sends again", async (t) => {
+  const { bridge, calls, noticeKeys } = noticeBridge(t);
+  const first = recoveryNotice("workflow:run1:10", "attempt-a", "recover", "recover");
+  const second = recoveryNotice("workflow:run1:11", "attempt-a", "recover", "recover");
+  const folded = "workflow-recovery:run-1:3:attempt-a:recover";
+  assert.equal(noticeDedupeKey(first), folded);
+  assert.equal(noticeDedupeKey(second), folded);
+  assert.equal(noticeDedupeKey({ ...first, kind: "decision", id: "workflow:card:c1" }), "workflow:card:c1");
+
+  const pending = [first, second];
+  bridge.attachPendingSource(() => pending);
+  const pushed = await bridge.notifyPendingDecisions();
+  assert.equal(pushed.sent, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].idempotencyKey, "opc-notice/" + folded);
+  assert.deepEqual(noticeKeys(), [folded]);
+
+  const again = await bridge.notifyPendingDecisions();
+  assert.equal(again.sent, 0);
+  assert.equal(calls.length, 1);
+
+  const nextAttempt = recoveryNotice("workflow:run1:12", "attempt-b", "recover", "recover");
+  assert.notEqual(noticeDedupeKey(nextAttempt), folded);
+  pending.push(nextAttempt);
+  const attemptPush = await bridge.notifyPendingDecisions();
+  assert.equal(attemptPush.sent, 1);
+  assert.equal(calls.at(-1)?.idempotencyKey, "opc-notice/workflow-recovery:run-1:3:attempt-b:recover");
+
+  const retried = recoveryNotice("workflow:run1:13", "attempt-a", "retry");
+  assert.equal(noticeDedupeKey(retried), "workflow-recovery:run-1:3:attempt-a:retry");
+  pending.push(retried);
+  const retryPush = await bridge.notifyPendingDecisions();
+  assert.equal(retryPush.sent, 1);
+  assert.equal(calls.at(-1)?.idempotencyKey, "opc-notice/workflow-recovery:run-1:3:attempt-a:retry");
+  assert.equal(calls.length, 3);
+});
+
+test("failed home-room notice delivery backs off and skips the next tick", async (t) => {
+  assert.equal(noticeBackoffDelayMs(1), 30_000);
+  assert.equal(noticeBackoffDelayMs(2), 60_000);
+  assert.equal(noticeBackoffDelayMs(3), 120_000);
+  assert.equal(noticeBackoffDelayMs(20), 10 * 60_000);
+
+  let now = 1_700_000_000_000;
+  const { bridge, calls, store, setFail } = noticeBridge(t, { now: () => now });
+  bridge.attachPendingSource(() => [recoveryNotice("workflow:run1:10", "attempt-a", "recover", "recover")]);
+  setFail(true);
+
+  assert.equal((await bridge.notifyPendingDecisions()).sent, 0);
+  assert.equal(calls.length, 1);
+  assert.equal((await bridge.notifyPendingDecisions()).sent, 0);
+  assert.equal(calls.length, 1, "backoff skips the immediate next tick");
+
+  now += 29_999;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 1);
+
+  now += 1;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 2, "30s backoff elapsed");
+
+  now += 59_999;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 2);
+
+  now += 1;
+  setFail(false);
+  assert.equal((await bridge.notifyPendingDecisions()).sent, 1);
+  assert.equal(calls.length, 3);
+
+  store.db.prepare("DELETE FROM opc_home_chat_notices").run();
+  setFail(true);
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 4, "success clears backoff");
+  now += 29_999;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 4, "the next failure starts again at 30s");
+  now += 1;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 5);
 });

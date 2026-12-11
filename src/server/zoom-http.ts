@@ -38,7 +38,7 @@ import { addStageWorkRoutes } from "./stage-work.ts";
 import { addStageHomeRoutes } from "./stage-home.ts";
 import { cosineSimilarity, localSemanticVector, registerProvidersRoutes } from "./providers.ts";
 import { registerDarkFactoryRoutes } from "./dark-factory.ts";
-import { registerTaskPlanningRoutes } from "./task-planning.ts";
+import { patrolAlertFingerprint, registerTaskPlanningRoutes } from "./task-planning.ts";
 import { registerKnowledgeCanvasRoutes } from "./knowledge-canvas.ts";
 import { registerMetabolismRoutes, toUsd } from "./metabolism.ts";
 import { registerCliLedgerRoutes } from "./cli-ledger.ts";
@@ -596,7 +596,16 @@ export function addZoomRoutes(app: Hono, store: Store, options: {
         title: `后台巡检卫士每日汇总（${day}）`,
         context: "OPC OS 定时巡检滞留与失败任务告警汇总，具体清单见下方每轮报告。",
       });
-      const listed = alerts.slice(0, 8);
+      const eventId = `patrol-report-${day}-${patrolAlertFingerprint(alerts)}`;
+      const previousReport = store.db.prepare(
+        "SELECT 1 FROM zoom_messages WHERE task_id=? AND event_key=? AND kind='question'",
+      );
+      // Display fields such as the task's age can change while the alert fingerprint stays the same.
+      if (previousReport.get(task.id, eventId)) return;
+
+      const listed = [...alerts]
+        .sort((a, b) => Number(b.reason === "failed") - Number(a.reason === "failed"))
+        .slice(0, 8);
       const extra =
         alerts.length > listed.length ? `\n另有 ${alerts.length - listed.length} 项未展开。` : "";
       const body = (
@@ -607,12 +616,20 @@ export function addZoomRoutes(app: Hono, store: Store, options: {
         extra +
         `\n请前往 #planning?tab=patrol 处置或重新指派。`
       ).slice(0, 16000);
-      zoom.report(task.id, {
-        eventId: `patrol-report-${day}-${report.id}`,
-        kind: "question",
-        body,
-        choices: ["前往任务看板处理", "暂缓一周"],
-      });
+      try {
+        zoom.report(task.id, {
+          eventId,
+          kind: "question",
+          body,
+          choices: ["前往任务看板处理", "暂缓一周"],
+        });
+      } catch (error) {
+        // Another writer can post this event between the lookup and the report.
+        if (error instanceof Error && "code" in error &&
+            (error.code === "zoom_conflict" || error.code === "23505") &&
+            previousReport.get(task.id, eventId)) return;
+        throw error;
+      }
     },
   });
 

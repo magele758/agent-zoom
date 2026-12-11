@@ -222,6 +222,10 @@ export class StageHomeClient {
     return (await this.call("/api/bot-work/tasks/" + encodeURIComponent(id), z.object({ task }))).task;
   }
 
+  async cancel(id: string): Promise<HomeTask> {
+    return (await this.call(`/api/bot-work/tasks/${encodeURIComponent(id)}/cancel`, z.object({ task }), undefined, "POST")).task;
+  }
+
   // Bot Work provides a paged, principal-scoped ledger. Match our complete, immutable
   // brief and target. Other tasks never leave this method.
   async locate(botId: string, input: string): Promise<HomeTask | null> {

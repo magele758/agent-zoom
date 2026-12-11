@@ -16,7 +16,7 @@ import type {
   DomainEventRecord,
 } from "../../kernel/types.ts";
 import { ApiError } from "../../server/logic.ts";
-import type { TaskPlanningStore } from "../../server/task-planning.ts";
+import { patrolAlertFingerprint, type TaskPlanningStore } from "../../server/task-planning.ts";
 import { patrolActionBlockReason } from "./patrol-decision.ts";
 import type {
   CreateEpicSubtaskInput,
@@ -682,8 +682,23 @@ export class ProductDepartment implements DepartmentModule {
     if (!report.alerts || report.alerts.length === 0) return null;
 
     const day = (report.createdAt || new Date().toISOString()).slice(0, 10);
+    const dedupeKey = `product:patrol:${day}`;
+    const fingerprintTag = `fp:${patrolAlertFingerprint(report.alerts)}`;
+    const existing = this.kernel.db.prepare(
+      `SELECT id, tags_json FROM opc_decision_packets WHERE dedupe_key = ?
+       ORDER BY updated_at DESC, rowid DESC LIMIT 1`,
+    ).get(dedupeKey) as { id: string; tags_json: string } | undefined;
+    const storedTags = safeJson<unknown>(existing?.tags_json, null);
+    const existingTags: unknown[] = Array.isArray(storedTags) ? storedTags : [];
+    if (existing && existingTags.includes(fingerprintTag)) {
+      return this.kernel.decisions.get(existing.id);
+    }
+    const hasPreviousFingerprint = existingTags.some((tag) => typeof tag === "string" && /^fp:[a-f0-9]{12}$/.test(tag));
+
     const taskIds = dedupeStrings(report.alerts.map((a) => a.taskId));
-    const lines = report.alerts.map((alert) => {
+    const projectCount = new Set(report.alerts.map((alert) => alert.project)).size;
+    const orderedAlerts = report.alerts.toSorted((a, b) => Number(b.reason === "failed") - Number(a.reason === "failed"));
+    const lines = orderedAlerts.map((alert) => {
       const badge =
         alert.reason === "failed" ? `[构筑/执行失败]` : `[滞留 ${alert.staleDays} 天 · ${alert.status}]`;
       return `- ${badge} [${alert.project}] ${alert.title} (${alert.taskId})`;
@@ -691,21 +706,24 @@ export class ProductDepartment implements DepartmentModule {
 
     const summary = [
       `日常巡检发现 ${report.staleCount} 项滞留任务与 ${report.failedCount} 项失败任务：`,
+      `告警覆盖 ${projectCount} 个项目。`,
       ...lines,
     ].join("\n");
 
     return this.kernel.decisions.propose({
-      dedupeKey: `product:patrol:${day}`,
+      dedupeKey,
       domain: "product",
       kind: "patrol_alert",
       riskLevel: "medium",
+      // A changed alert scope needs review even when the previous packet is in its snooze cooldown.
+      bypassAutoApprove: hasPreviousFingerprint,
       title: `任务巡检告警：${report.staleCount} 项滞留 · ${report.failedCount} 项失败`,
       backgroundSummary: summary,
       whyRecommended:
         report.failedCount > 0
           ? "存在暗工厂执行失败任务，建议重置为 todo 触发配额调度器重试，或对暂缓事项执行 7 天免打扰。"
           : "存在长期未推进任务，建议延后 7 天免打扰、重新入队派工或直接归档清理。",
-      tags: ["patrol", ...(report.failedCount > 0 ? ["failed"] : []), ...(report.staleCount > 0 ? ["stale"] : [])],
+      tags: ["patrol", fingerprintTag, ...(report.failedCount > 0 ? ["failed"] : []), ...(report.staleCount > 0 ? ["stale"] : [])],
       recommendedOptionId: report.failedCount > 0 ? "requeue" : "snooze",
       options: [
         {

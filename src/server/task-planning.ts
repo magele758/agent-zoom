@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Context, Hono } from "hono";
 import { registerPlanningConversation } from "./planning-conversation.ts";
@@ -25,7 +25,6 @@ import {
   type EpicRoiEntry,
   type KanbanBoardResponse,
   type PatrolReport,
-  type PatrolRunOptions,
   type PlanningAgentOption,
   type PlanningEnergyLevel,
   type PlanningTask,
@@ -186,7 +185,10 @@ const dispatchSchema = z.object({
 const patrolSchema = z.object({
   staleDays: z.number().int().min(1).max(365).optional(),
   notifyZoom: z.boolean().optional(),
+  forceNotify: z.boolean().default(false),
 });
+
+export type PatrolRunOptions = z.input<typeof patrolSchema>;
 
 const snoozeSchema = z.object({
   days: z.number().positive().max(365).default(7),
@@ -404,6 +406,13 @@ function mapPatrolRow(row: PatrolRow): PatrolReport {
     notifiedZoom: Boolean(row.notified_zoom),
     createdAt: row.created_at,
   };
+}
+
+export function patrolAlertFingerprint(
+  alerts: readonly Pick<StaleTaskAlert, "taskId" | "status" | "reason">[],
+): string {
+  const entries = new Set(alerts.map((alert) => `${alert.taskId}|${alert.status}|${alert.reason}`));
+  return createHash("sha256").update([...entries].sort().join("\n")).digest("hex").slice(0, 12);
 }
 
 function utcDateKey(date: Date): string {
@@ -1830,8 +1839,27 @@ export class TaskPlanningStore {
     const reportId = `ptr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     let notifiedZoom = false;
     if (notifyZoomRequested && alerts.length > 0 && this.hooks.notifyPatrolToZoom) {
-      this.hooks.notifyPatrolToZoom(alerts, { id: reportId, createdAt: now });
-      notifiedZoom = true;
+      let duplicateNotification = false;
+      if (!parsed.data.forceNotify) {
+        const dayStart = `${now.slice(0, 10)}T00:00:00.000Z`;
+        const nextDayStart = new Date(Date.parse(dayStart) + MS_PER_DAY).toISOString();
+        const previous = this.db.prepare(
+          `SELECT alerts_json FROM opc_patrol_runs
+           WHERE notified_zoom = 1 AND created_at >= ? AND created_at < ?
+           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        ).get(dayStart, nextDayStart) as Pick<PatrolRow, "alerts_json"> | undefined;
+        if (previous) {
+          const previousAlerts = parseJsonArray<StaleTaskAlert>(previous.alerts_json);
+          duplicateNotification = previousAlerts.every((alert) =>
+            typeof alert?.taskId === "string" && typeof alert.status === "string" &&
+            (alert.reason === "stale" || alert.reason === "failed"),
+          ) && patrolAlertFingerprint(previousAlerts) === patrolAlertFingerprint(alerts);
+        }
+      }
+      if (!duplicateNotification) {
+        this.hooks.notifyPatrolToZoom(alerts, { id: reportId, createdAt: now });
+        notifiedZoom = true;
+      }
     }
 
     this.db

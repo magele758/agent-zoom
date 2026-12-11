@@ -23,6 +23,14 @@ import type {
   GovernancePolicy,
 } from "./types.ts";
 
+declare module "./types.ts" {
+  interface DecisionProposeInput {
+    approvedCooldownMs?: number;
+  }
+}
+
+const DEFAULT_CLI_AUTH_APPROVED_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
 export const NON_DELEGABLE_DECISION_KINDS = new Set<string>([
   "pricing_change",
   "security_override",
@@ -400,7 +408,7 @@ export class DecisionGateway {
     const dedupeKey = (input.dedupeKey ?? "").trim() || `${input.domain}:${input.kind}:${randomUUID()}`;
     const now = new Date().toISOString();
 
-    // Respect 24-hour snooze cooldown so snoozed alerts do not re-fire on the next 5m watchdog tick
+    // Respect 24-hour snooze cooldown and optional approved cooldown so resolved alerts do not re-fire on the next 5m watchdog tick
     if (!input.bypassAutoApprove) {
       const snoozeCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
       const recentSnoozed = this.db
@@ -413,7 +421,34 @@ export class DecisionGateway {
       if (recentSnoozed) {
         return this.mapPacket(recentSnoozed);
       }
+
+      const effectiveApprovedCooldownMs =
+        input.approvedCooldownMs ?? (input.kind === "cli_auth_expired" ? DEFAULT_CLI_AUTH_APPROVED_COOLDOWN_MS : 0);
+      if (Number.isFinite(effectiveApprovedCooldownMs) && effectiveApprovedCooldownMs > 0) {
+        const approvedCutoff = new Date(Date.now() - effectiveApprovedCooldownMs).toISOString();
+        const recentApproved = this.db
+          .prepare(
+            `SELECT * FROM opc_decision_packets
+             WHERE dedupe_key = ? AND status = 'approved' AND decided_at > ?
+             ORDER BY decided_at DESC LIMIT 1`,
+          )
+          .get(dedupeKey, approvedCutoff) as Record<string, unknown> | undefined;
+        if (recentApproved) {
+          return this.mapPacket(recentApproved);
+        }
+      }
     }
+
+    const nextRiskLevel = input.riskLevel;
+    const nextTitle = input.title.trim();
+    const nextBackgroundSummary = input.backgroundSummary.trim();
+    const nextWhyRecommended = (input.whyRecommended ?? "").trim();
+    const nextCostEstimateUsd = input.costEstimateUsd ?? null;
+    const nextDiffOrEvidence = input.diffOrEvidence ?? "";
+    const nextRollbackPlan = input.rollbackPlan ?? "";
+    const nextOptionsJson = JSON.stringify(input.options);
+    const nextRecommendedOptionId = input.recommendedOptionId ?? input.options[0]?.id ?? null;
+    const nextTagsJson = JSON.stringify(input.tags ?? []);
 
     const existingRow = this.db
       .prepare("SELECT * FROM opc_decision_packets WHERE dedupe_key = ? AND status = 'pending' LIMIT 1")
@@ -421,6 +456,29 @@ export class DecisionGateway {
 
     let id: string;
     if (existingRow) {
+      const existingCost =
+        existingRow.cost_estimate_usd !== null && existingRow.cost_estimate_usd !== undefined
+          ? Number(existingRow.cost_estimate_usd)
+          : null;
+      const isIdentical =
+        String(existingRow.risk_level ?? "") === nextRiskLevel &&
+        (existingRow.mainline_id ?? null) === mainlineId &&
+        (existingRow.product_id ?? null) === productId &&
+        (existingRow.asset_id ?? null) === assetId &&
+        String(existingRow.title ?? "") === nextTitle &&
+        String(existingRow.background_summary ?? "") === nextBackgroundSummary &&
+        String(existingRow.why_recommended ?? "") === nextWhyRecommended &&
+        existingCost === nextCostEstimateUsd &&
+        String(existingRow.diff_or_evidence ?? "") === nextDiffOrEvidence &&
+        String(existingRow.rollback_plan ?? "") === nextRollbackPlan &&
+        String(existingRow.options_json ?? "") === nextOptionsJson &&
+        (existingRow.recommended_option_id ?? null) === nextRecommendedOptionId &&
+        String(existingRow.tags_json ?? "[]") === nextTagsJson;
+
+      if (isIdentical) {
+        return this.mapPacket(existingRow);
+      }
+
       id = String(existingRow.id);
       // updatedAt identifies the exact revision shown on the founder's screen, including same-millisecond proposals.
       const previousMs = Date.parse(String(existingRow.updated_at));
@@ -435,19 +493,19 @@ export class DecisionGateway {
            WHERE id = ?`,
         )
         .run(
-          input.riskLevel,
+          nextRiskLevel,
           mainlineId,
           productId,
           assetId,
-          input.title.trim(),
-          input.backgroundSummary.trim(),
-          (input.whyRecommended ?? "").trim(),
-          input.costEstimateUsd ?? null,
-          input.diffOrEvidence ?? "",
-          input.rollbackPlan ?? "",
-          JSON.stringify(input.options),
-          input.recommendedOptionId ?? input.options[0]?.id ?? null,
-          JSON.stringify(input.tags ?? []),
+          nextTitle,
+          nextBackgroundSummary,
+          nextWhyRecommended,
+          nextCostEstimateUsd,
+          nextDiffOrEvidence,
+          nextRollbackPlan,
+          nextOptionsJson,
+          nextRecommendedOptionId,
+          nextTagsJson,
           revision,
           id,
         );
@@ -466,19 +524,19 @@ export class DecisionGateway {
           dedupeKey,
           input.domain,
           input.kind,
-          input.riskLevel,
+          nextRiskLevel,
           mainlineId,
           productId,
           assetId,
-          input.title.trim(),
-          input.backgroundSummary.trim(),
-          (input.whyRecommended ?? "").trim(),
-          input.costEstimateUsd ?? null,
-          input.diffOrEvidence ?? "",
-          input.rollbackPlan ?? "",
-          JSON.stringify(input.options),
-          input.recommendedOptionId ?? input.options[0]?.id ?? null,
-          JSON.stringify(input.tags ?? []),
+          nextTitle,
+          nextBackgroundSummary,
+          nextWhyRecommended,
+          nextCostEstimateUsd,
+          nextDiffOrEvidence,
+          nextRollbackPlan,
+          nextOptionsJson,
+          nextRecommendedOptionId,
+          nextTagsJson,
           now,
           now,
         );

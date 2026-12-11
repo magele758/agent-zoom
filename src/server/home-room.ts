@@ -163,16 +163,50 @@ function noticeScopeCandidates(item: ZoomMessage): string[] {
   return keys;
 }
 
+// Same fold as delegation.ts recoveryIdentity: one lost receipt is one notice,
+// even when each poll mints a new timeline event id.
+export function noticeDedupeKey(item: ZoomMessage): string {
+  if (item.origin !== "workflow" || item.kind !== "recovery" || item.requiresApproval || item.choices?.length) {
+    return item.id;
+  }
+  const action = item.recoveryAction ?? item.action?.kind;
+  if (item.attemptId && (action === "recover" || action === "retry")) {
+    return `workflow-recovery:${item.taskId}:${item.revision ?? 0}:${item.attemptId}:${action}`;
+  }
+  return item.id;
+}
+
+export const NOTICE_BACKOFF_BASE_MS = 30_000;
+export const NOTICE_BACKOFF_MAX_MS = 10 * 60_000;
+
+export function noticeBackoffDelayMs(
+  failures: number,
+  baseMs = NOTICE_BACKOFF_BASE_MS,
+  maxMs = NOTICE_BACKOFF_MAX_MS,
+): number {
+  if (failures < 1) return 0;
+  const exponent = Math.min(failures - 1, 16);
+  return Math.min(maxMs, baseMs * 2 ** exponent);
+}
+
+type NoticeDeliveryTiming = {
+  baseMs?: number;
+  maxMs?: number;
+  now?: () => number;
+};
+
 export class HomeRoomBridge {
   private db;
   private pending = new Map<string, Promise<void>>();
   private sending = new Set<string>();
   private notifying = false;
   private pendingSource?: () => ZoomMessage[];
+  private noticeRetries = new Map<string, { failures: number; until: number }>();
 
   constructor(
     private store: Store,
     private client = new StageHomeClient(),
+    private noticeDelivery: NoticeDeliveryTiming = {},
   ) {
     this.db = store.db;
     this.db.exec(`
@@ -855,10 +889,17 @@ export class HomeRoomBridge {
         (item) => item.pending && !item.roomBinding && !item.id.startsWith("home-room:"),
       );
       for (const item of items) {
+        const dedupeKey = noticeDedupeKey(item);
+        const noticeKeys = dedupeKey === item.id ? [item.id] : [item.id, dedupeKey];
         const already = this.db
-          .prepare("SELECT 1 FROM opc_home_chat_notices WHERE notice_key=? AND connection=?")
-          .get(item.id, this.client.identity);
+          .prepare(
+            `SELECT 1 FROM opc_home_chat_notices WHERE connection=? AND notice_key IN (${noticeKeys.map(() => "?").join(",")})`,
+          )
+          .get(this.client.identity, ...noticeKeys);
         if (already) continue;
+        const pendingRetry = this.noticeRetries.get(dedupeKey);
+        const now = this.noticeDelivery.now?.() ?? Date.now();
+        if (pendingRetry && pendingRetry.until > now) continue;
         const targetRoom = noticeScopeCandidates(item)
           .map((key) => linkMap.get(key))
           .find((roomId): roomId is string => Boolean(roomId));
@@ -869,7 +910,7 @@ export class HomeRoomBridge {
             receipt,
             {
               text: formatPendingNotice(item),
-              idempotencyKey: "opc-notice/" + item.id,
+              idempotencyKey: "opc-notice/" + dedupeKey,
             },
             "POST",
           );
@@ -878,10 +919,18 @@ export class HomeRoomBridge {
               `INSERT OR IGNORE INTO opc_home_chat_notices(notice_key,connection,remote_room,remote_message_id,created_at)
                VALUES(?,?,?,?,?)`,
             )
-            .run(item.id, this.client.identity, targetRoom, result.message.id, epoch());
+            .run(dedupeKey, this.client.identity, targetRoom, result.message.id, epoch());
+          this.noticeRetries.delete(dedupeKey);
           sent++;
         } catch {
-          // Agent Home may be offline or room deleted; retry cleanly on the next tick.
+          // Agent Home hiccups must not become an unthrottled 5s retry storm.
+          const failures = (pendingRetry?.failures ?? 0) + 1;
+          const delay = noticeBackoffDelayMs(
+            failures,
+            this.noticeDelivery.baseMs ?? NOTICE_BACKOFF_BASE_MS,
+            this.noticeDelivery.maxMs ?? NOTICE_BACKOFF_MAX_MS,
+          );
+          this.noticeRetries.set(dedupeKey, { failures, until: now + delay });
         }
       }
       return { sent };

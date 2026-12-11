@@ -1,7 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { ExecutiveReceiptTrace } from "../executive-bots-types.ts";
+import type { PlanningTaskStatus, StaleTaskAlert } from "../task-planning-types.ts";
 import type { ZoomMessage } from "../zoom-types.ts";
+import { patrolAlertFingerprint } from "./task-planning.ts";
 import { ZoomStore } from "./zoom.ts";
 
 export type TraceTask = {
@@ -15,7 +17,14 @@ export type TraceTask = {
 type RoomMessage = { id: string; roomId?: string; text: string; createdAt: string; sender: { type: string }; turnId?: string };
 type RoomTurn = { id: string; roomId?: string; messageId?: string };
 const stringList = z.array(z.string());
-const alertList = z.array(z.object({ taskId: z.string().min(1), title: z.string(), status: z.string(), project: z.string(), updatedAt: z.string().optional() })).min(1);
+const alertList = z.array(z.object({
+  taskId: z.string().min(1),
+  title: z.string(),
+  status: z.string(),
+  project: z.string(),
+  updatedAt: z.string().optional(),
+  reason: z.string().optional(),
+})).min(1);
 const packetOptions = z.array(z.object({
   id: z.string(), label: z.string(), handlerKey: z.enum(["product.patrol_requeue", "product.patrol_snooze", "product.patrol_archive"]),
   payload: z.object({ taskIds: stringList, patrolRunId: z.string().optional() }),
@@ -32,11 +41,30 @@ const inbox = (id: string) => "#inbox?" + new URLSearchParams({ message: id });
 const ownsScope = (a: string[], b: string[]) =>
   a.length === b.length && new Set(a).size === a.length && new Set(b).size === b.length && a.every(id => b.includes(id));
 
+function auditFingerprint(alerts: z.infer<typeof alertList> | undefined): string | undefined {
+  if (!alerts) return undefined;
+  const typed: Pick<StaleTaskAlert, "taskId" | "status" | "reason">[] = [];
+  for (const alert of alerts) {
+    if (alert.reason !== "stale" && alert.reason !== "failed") return undefined;
+    typed.push({ taskId: alert.taskId, status: alert.status as PlanningTaskStatus, reason: alert.reason });
+  }
+  return patrolAlertFingerprint(typed);
+}
+
 export class ExecutiveReceiptTracer {
   private tables: Set<string>;
   private messages?: Map<string, ZoomMessage>;
+  private hasDecisionTags?: boolean;
   constructor(private db: DatabaseSync, private connection: string, private userId: string, private rawMessages?: () => ZoomMessage[]) {
     this.tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => String(r.name)));
+  }
+
+  private decisionHasTags(): boolean {
+    if (this.hasDecisionTags === undefined) {
+      this.hasDecisionTags = this.tables.has("opc_decision_packets") &&
+        this.db.prepare("PRAGMA table_info(opc_decision_packets)").all().some(col => String(col.name) === "tags_json");
+    }
+    return this.hasDecisionTags;
   }
 
   private source(id: string, taskId?: string) {
@@ -58,14 +86,43 @@ export class ExecutiveReceiptTracer {
     if (!origin) return false;
     // A patrol notification has navigation/acknowledgement choices, not authority to run the kernel's action.
     if (!this.tables.has("opc_patrol_runs")) return true;
-    const event = /^patrol-report-(\d{4}-\d{2}-\d{2})-(ptr_[a-z\d]+|\d+)$/.exec(String(origin.event_key));
+    const event = /^patrol-report-(\d{4}-\d{2}-\d{2})-(ptr_[a-z\d]+|[a-f0-9]{12}|\d+)$/.exec(String(origin.event_key));
     if (!event || origin.external_id !== "patrol-" + event[1]) return true;
-    const day = event[1];
-    const audits = this.db.prepare("SELECT id,alerts_json,created_at,notified_zoom FROM opc_patrol_runs WHERE substr(created_at,1,10)=?").all(day);
-    const exactEvent = event[2].startsWith("ptr_");
-    const audit = exactEvent ? audits.find(a => a.id === event[2]) : audits.length === 1 ? audits[0] : undefined;
+    const [, day, suffix] = event;
+    const audits = this.db.prepare(
+      "SELECT id,alerts_json,created_at,notified_zoom FROM opc_patrol_runs WHERE substr(created_at,1,10)=? ORDER BY created_at ASC, rowid ASC",
+    ).all(day);
+    const exactEvent = suffix.startsWith("ptr_");
+    const hexCandidate = !exactEvent && /^[a-f0-9]{12}$/.test(suffix);
+    const numericSuffix = /^\d+$/.test(suffix);
+
+    let audit: (typeof audits)[number] | undefined;
+    let fingerprint: string | undefined;
+    let legacyEvent = false;
+    if (exactEvent) {
+      audit = audits.find(a => a.id === suffix);
+    } else {
+      const fpMatches = hexCandidate
+        ? audits.flatMap(a => {
+            if (!a.notified_zoom) return [];
+            const rowAlerts = parsed(alertList, a.alerts_json);
+            if (!rowAlerts || auditFingerprint(rowAlerts) !== suffix) return [];
+            return [{ row: a, alerts: rowAlerts }];
+          })
+        : [];
+      if (fpMatches.length > 0) {
+        const latest = fpMatches[fpMatches.length - 1];
+        const latestTaskIds = latest.alerts.map(a => a.taskId);
+        if (fpMatches.some(m => !ownsScope(m.alerts.map(a => a.taskId), latestTaskIds))) return true;
+        audit = latest.row;
+        fingerprint = suffix;
+      } else if (numericSuffix) {
+        legacyEvent = true;
+        audit = audits.length === 1 ? audits[0] : undefined;
+      }
+    }
     if (!audit || !audit.notified_zoom) return true;
-    if (!exactEvent) {
+    if (legacyEvent) {
       if (question.at.slice(0, 10) !== day) return true;
       const count = this.db.prepare("SELECT COUNT(*) AS n FROM zoom_messages WHERE task_id=? AND kind='question' AND event_key LIKE ?")
         .get(question.taskId, "patrol-report-" + day + "-%");
@@ -96,21 +153,50 @@ export class ExecutiveReceiptTracer {
     }
     trace.createdAt = String(audit.created_at);
     if (!this.tables.has("opc_decision_packets")) return true;
-    const packets = this.db.prepare(`SELECT id,status,options_json,background_summary FROM opc_decision_packets
-      WHERE kind='patrol_alert' AND domain='product' AND dedupe_key=?`).all("product:patrol:" + day);
+    const packetSql = this.decisionHasTags()
+      ? `SELECT id,status,options_json,background_summary,tags_json FROM opc_decision_packets
+         WHERE kind='patrol_alert' AND domain='product' AND dedupe_key=?`
+      : `SELECT id,status,options_json,background_summary FROM opc_decision_packets
+         WHERE kind='patrol_alert' AND domain='product' AND dedupe_key=?`;
+    const packets = this.db.prepare(packetSql).all("product:patrol:" + day);
     const matches = packets.flatMap(packet => {
       const options = parsed(packetOptions, packet.options_json);
       if (!options || !options.every(o => ownsScope(o.payload.taskIds, taskIds))) return [];
       const exact = options.every(o => o.payload.patrolRunId === audit.id);
-      const historical = !exactEvent && options.every(o => o.payload.patrolRunId === undefined) && audits.length === 1 && packets.length === 1;
-      return exact || historical ? [{ packet, options }] : [];
+      const tagged = Boolean(fingerprint) && Boolean(parsed(stringList, packet.tags_json)?.includes("fp:" + fingerprint));
+      const historical = legacyEvent && options.every(o => o.payload.patrolRunId === undefined) && audits.length === 1 && packets.length === 1;
+      return exact || tagged || historical ? [{ packet, options }] : [];
     });
     if (matches.length !== 1) return true;
     const { packet, options } = matches[0];
+    let decisionScopeUnchanged = scopeUnchanged;
+    if (decisionScopeUnchanged && fingerprint && !options.every(o => o.payload.patrolRunId === audit.id)) {
+      const runIds = new Set(options.map(o => o.payload.patrolRunId));
+      if (runIds.size !== 1) {
+        decisionScopeUnchanged = false;
+      } else {
+        const [packetRunId] = runIds;
+        if (packetRunId !== undefined) {
+          const packetAudit = audits.find(a => a.id === packetRunId);
+          const packetAlerts = packetAudit ? parsed(alertList, packetAudit.alerts_json) : undefined;
+          if (!packetAlerts || !ownsScope(packetAlerts.map(a => a.taskId), taskIds)) {
+            decisionScopeUnchanged = false;
+          } else {
+            for (const a of packetAlerts) {
+              const task = rows.get(a.taskId);
+              if (!task || !a.updatedAt || task.updated_at !== a.updatedAt || task.status !== a.status || task.project !== a.project) {
+                decisionScopeUnchanged = false;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
     const id = String(packet.id);
     trace.decisionId = id;
     trace.decision = { kind: "kernel", id, status: String(packet.status), href: "#mailbox?" + new URLSearchParams({ decision: id }),
-      actionable: packet.status === "pending" && scopeUnchanged,
+      actionable: packet.status === "pending" && decisionScopeUnchanged,
       options: options.map(({ id, label }) => ({ id, label })) };
     trace.background = String(packet.background_summary || trace.background);
     return true;

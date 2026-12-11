@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -597,6 +598,49 @@ test("BotArbitratorService: stale workflow cards auto-close, fresh cards Bot-rev
   assert.equal(service.getStatus().pendingWorkflows.length, 0);
 });
 
+test("BotArbitratorService: a replacement workflow card starts a new retry budget", async (t) => {
+  const { db, workflow } = createWorkflowFixture(t);
+  const kernel = new OpcKernel(db);
+  const run = workflow.submit({
+    version: 1,
+    requestId: "req_workflow_retry",
+    source: "agent-cli",
+    context: "补齐当前工作流的单元测试",
+    goal: "验证工作流仲裁重试",
+    constraints: [],
+  });
+  const requests: BotReviewRequest[] = [];
+  const service = new BotArbitratorService(db, {
+    decisions: kernel.decisions,
+    events: kernel.events,
+    workflow,
+    maxScheduledRetries: 2,
+    botReviewer: async (request) => {
+      requests.push(request);
+      return { verdict: "escalate", reason: "Bot 评审超时", nextStep: "稍后重试" };
+    },
+  });
+  service.updatePolicy({ arbitrationMode: "advisory" });
+  const scheduled = () => service.arbitrateWorkflow(run.id, { trigger: "scheduled" });
+  assert.equal((await scheduled()).deterministicGate, "bot_escalated");
+  assert.equal((await scheduled()).deterministicGate, "bot_escalated");
+  assert.equal((await scheduled()).skipped, true);
+
+  const revised = workflow.revise(run.id, {
+    baseRevision: 1,
+    reason: "补充验收说明",
+    plan: run.revisions[0].plan,
+  });
+  const newCard = revised.cards.find((card) => card.status === "open");
+  assert.ok(newCard);
+  assert.equal((await scheduled()).deterministicGate, "bot_escalated");
+  assert.deepEqual(requests.map((request) => [request.revisionKey, request.attemptIndex]), [
+    [`r1:${run.cards[0].id}`, 0],
+    [`r1:${run.cards[0].id}`, 1],
+    [`r2:${newCard.id}`, 0],
+  ]);
+});
+
 test("BotArbitratorService: StageHomeClient polling integration and graceful fallback when offline", async (t) => {
   const db = new DatabaseSync(":memory:");
   const kernel = new OpcKernel(db);
@@ -956,14 +1000,20 @@ test("BotArbitratorService: release prompt caps cleanly <= 3400 chars even with 
 const SCHEDULED_HOLD_REASON = "同一裁决已升级且没有新证据，定时巡检不再重复派发";
 const SUBSTANTIVE_PATROL_REASON = "6 项失败，缺少逐项运行日志";
 
-function proposePatrolPacket(kernel: OpcKernel, dedupeKey: string) {
+function proposePatrolPacket(
+  kernel: OpcKernel,
+  dedupeKey: string,
+  backgroundSummary = "六项任务标记失败，审查仍缺逐项运行日志",
+  diffOrEvidence?: string,
+) {
   return kernel.decisions.propose({
     dedupeKey,
     domain: "product",
     kind: "patrol_alert",
     riskLevel: "medium",
     title: "任务巡检告警：0 项滞留 · 6 项失败",
-    backgroundSummary: "六项任务标记失败，审查仍缺逐项运行日志",
+    backgroundSummary,
+    diffOrEvidence,
     options: [
       { id: "requeue", label: "整包重排队", outcome: "approved", handlerKey: "product.patrol_requeue" },
       { id: "snooze", label: "统一延后 7 天", outcome: "snoozed", handlerKey: "product.patrol_snooze" },
@@ -971,6 +1021,49 @@ function proposePatrolPacket(kernel: OpcKernel, dedupeKey: string) {
     ],
   });
 }
+
+function decisionReviewKey(id: string, revision: string, attempt: number): string {
+  const hash = createHash("sha256").update(`decision|${id}|${revision}|${attempt}`).digest("hex");
+  return `opc-arb-decision-${id.slice(0, 20)}-${hash.slice(0, 12)}`;
+}
+
+test("BotArbitratorService: the same patrol revision and attempt use a stable key and retain long evidence", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const kernel = new OpcKernel(db);
+  const stageHomeClient = new StageHomeClient({ PPENG_BASE_URL: "http://127.0.0.1" });
+  const send = t.mock.method(stageHomeClient, "send", async (botId: string, input: string) => ({
+    id: "ah_patrol_review",
+    targetBotId: botId,
+    input,
+    status: "completed",
+    attempt: 1,
+    updatedAt: new Date().toISOString(),
+    result: '{"verdict":"approve","optionId":"requeue","reason":"已逐项核对","nextStep":"重排队"}',
+  }));
+  const service = new BotArbitratorService(db, { decisions: kernel.decisions, events: kernel.events, stageHomeClient });
+  service.updatePolicy({ arbitrationMode: "advisory" });
+
+  const backgroundSummary = `${"巡检".repeat(750)}第六项失败证据${"详情".repeat(600)}`;
+  const evidence = "逐项证据".repeat(300);
+  const packet = await proposePatrolPacket(kernel, "arb:patrol:stable-key", backgroundSummary, evidence);
+  const first = await service.arbitrateDecision(packet.id, { dryRun: true });
+  const second = await service.arbitrateDecision(packet.id, { dryRun: true });
+  assert.equal(first.verdict, "approve");
+  assert.equal(second.verdict, "approve");
+  const key = decisionReviewKey(packet.id, packet.updatedAt, 0);
+  assert.deepEqual(send.mock.calls.map(({ arguments: args }) => args[2]), [key, key]);
+  const prompt = send.mock.calls[0].arguments[1];
+  assert.ok(prompt.startsWith("[仲裁]"));
+  assert.ok(prompt.includes(backgroundSummary.slice(0, 1550)));
+  assert.ok(prompt.length <= 3400, `prompt length ${prompt.length} must stay <= 3400`);
+
+  const revised = await proposePatrolPacket(kernel, "arb:patrol:stable-key", `新证据：${backgroundSummary}`, evidence);
+  assert.equal(revised.id, packet.id);
+  assert.ok(revised.updatedAt > packet.updatedAt);
+  await service.arbitrateDecision(revised.id, { dryRun: true });
+  assert.equal(send.mock.calls[2].arguments[2], decisionReviewKey(revised.id, revised.updatedAt, 0));
+});
 
 test("BotArbitratorService: scheduled patrol escalate is held until evidence changes, manual review still runs", async () => {
   const db = new DatabaseSync(":memory:");
@@ -1045,9 +1138,12 @@ test("BotArbitratorService: retryable patrol escalations are reviewed again on t
     { reason: SUBSTANTIVE_PATROL_REASON, botTaskId: "btask_substantive" },
   ];
   let botCallCount = 0;
+  let nowMs = Date.now();
   const service = new BotArbitratorService(db, {
     decisions: kernel.decisions,
     events: kernel.events,
+    nowFn: () => nowMs,
+    maxScheduledRetries: reasons.length,
     botReviewer: async () => {
       const step = reasons[botCallCount];
       botCallCount++;
@@ -1061,9 +1157,11 @@ test("BotArbitratorService: retryable patrol escalations are reviewed again on t
   });
   service.updatePolicy({ arbitrationMode: "full_delegated" });
   const packet = await proposePatrolPacket(kernel, "arb:patrol:retry");
+  nowMs = Date.parse(packet.updatedAt);
 
   const results = [];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < reasons.length; i++) {
+    if (i >= 2) nowMs += 20 * 60_000;
     results.push(await service.arbitrateDecision(packet.id, { trigger: "scheduled" }));
   }
   assert.equal(botCallCount, 4);
@@ -1079,6 +1177,153 @@ test("BotArbitratorService: retryable patrol escalations are reviewed again on t
   assert.equal(botCallCount, 4);
 
   db.close();
+});
+
+test("BotArbitratorService: timed-out tasks are cancelled and scheduled retries back off and stop", { timeout: 5_000 }, async (t) => {
+  const db = new DatabaseSync(":memory:");
+  const kernel = new OpcKernel(db);
+  const packet = await proposePatrolPacket(kernel, "arb:patrol:timeout");
+  let nowMs = Date.parse(packet.updatedAt);
+  const taskId = "ah_task/timeout";
+  const cancelPath = `/api/bot-work/tasks/${encodeURIComponent(taskId)}/cancel`;
+  const requests: string[] = [];
+  const sentKeys: string[] = [];
+  const server = createServer(async (req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    const sending = req.method === "POST" && req.url === "/api/bot-work/tasks";
+    const cancelling = req.method === "POST" && req.url === cancelPath;
+    if (!sending && !cancelling) {
+      res.writeHead(404).end();
+      return;
+    }
+    if (sending) {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      sentKeys.push(JSON.parse(body).idempotencyKey);
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      task: {
+        id: taskId,
+        targetBotId: "super-bot",
+        input: "巡检评审",
+        status: cancelling ? "cancelled" : "in_progress",
+        attempt: 1,
+        updatedAt: packet.updatedAt,
+      },
+    }));
+  });
+  t.after(() => {
+    server.close();
+    db.close();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const service = new BotArbitratorService(db, {
+    decisions: kernel.decisions,
+    events: kernel.events,
+    stageHomeClient: new StageHomeClient({ PPENG_BASE_URL: `http://127.0.0.1:${port}` }),
+    nowFn: () => nowMs,
+    botTimeoutMs: 0,
+  });
+  service.updatePolicy({ arbitrationMode: "full_delegated" });
+  const reviewScheduled = () => service.arbitrateDecision(packet.id, { trigger: "scheduled" });
+
+  const first = await reviewScheduled();
+  assert.equal(first.deterministicGate, "bot_escalated");
+  assert.equal(first.botTaskId, taskId);
+  assert.match(first.reason, /评审超时/);
+  assert.deepEqual(requests, ["POST /api/bot-work/tasks", `POST ${cancelPath}`]);
+
+  assert.equal((await reviewScheduled()).deterministicGate, "bot_escalated");
+  assert.equal(sentKeys.length, 2);
+  nowMs += 20 * 60_000 - 1;
+  assert.equal((await reviewScheduled()).skipped, true);
+  assert.equal(sentKeys.length, 2);
+
+  nowMs += 1;
+  assert.equal((await reviewScheduled()).deterministicGate, "bot_escalated");
+  assert.deepEqual(sentKeys, [0, 1, 2].map((attempt) => decisionReviewKey(packet.id, packet.updatedAt, attempt)));
+
+  nowMs += 24 * 60 * 60_000;
+  assert.equal((await reviewScheduled()).skipped, true);
+  assert.equal(sentKeys.length, 3);
+
+  const manual = await service.arbitrateDecision(packet.id, { trigger: "manual" });
+  assert.equal(manual.deterministicGate, "bot_escalated");
+  assert.equal(sentKeys[3], decisionReviewKey(packet.id, packet.updatedAt, 3));
+
+  nowMs += 1;
+  const updatedAt = new Date(nowMs).toISOString();
+  db.prepare("UPDATE opc_decision_packets SET updated_at = ? WHERE id = ?").run(updatedAt, packet.id);
+  assert.equal((await reviewScheduled()).deterministicGate, "bot_escalated");
+  assert.equal(sentKeys[4], decisionReviewKey(packet.id, updatedAt, 0));
+  assert.equal(requests.filter((request) => request === `POST ${cancelPath}`).length, 5);
+  assert.equal(kernel.decisions.get(packet.id)?.status, "pending");
+});
+
+test("BotArbitratorService: decision execution errors consume the scheduled retry budget", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const kernel = new OpcKernel(db);
+  const packet = await proposePatrolPacket(kernel, "arb:patrol:execution-error");
+  let executions = 0;
+  kernel.decisions.registerHandler("product.patrol_requeue", () => {
+    executions++;
+    throw new Error("排队服务暂时失败");
+  });
+  const service = new BotArbitratorService(db, {
+    decisions: kernel.decisions,
+    events: kernel.events,
+    maxScheduledRetries: 3,
+    scheduledRetryBackoffMs: 0,
+    botReviewer: async () => ({ verdict: "approve", optionId: "requeue", reason: "已核对失败日志", nextStep: "重排队" }),
+  });
+  service.updatePolicy({ arbitrationMode: "full_delegated" });
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await service.arbitrateDecision(packet.id, { trigger: "scheduled" });
+    assert.equal(result.deterministicGate, "execution_error");
+  }
+  assert.equal((await service.arbitrateDecision(packet.id, { trigger: "scheduled" })).skipped, true);
+  assert.equal(executions, 3);
+  assert.equal(kernel.decisions.get(packet.id)?.status, "pending");
+});
+
+test("BotArbitratorService: a late result from an older decision revision does not count against new evidence", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const kernel = new OpcKernel(db);
+  const dedupeKey = "arb:patrol:revised-in-flight";
+  const original = await proposePatrolPacket(kernel, dedupeKey);
+  let revised = original;
+  let nowMs = Date.parse(original.updatedAt);
+  const requests: BotReviewRequest[] = [];
+  const service = new BotArbitratorService(db, {
+    decisions: kernel.decisions,
+    events: kernel.events,
+    nowFn: () => nowMs,
+    maxScheduledRetries: 1,
+    botReviewer: async (request) => {
+      requests.push(request);
+      if (requests.length === 1) {
+        revised = await proposePatrolPacket(kernel, dedupeKey, "追加了逐项失败日志");
+        nowMs = Date.parse(revised.updatedAt) + 1;
+      }
+      return { verdict: "escalate", reason: "Bot 评审超时", nextStep: "稍后重试" };
+    },
+  });
+  service.updatePolicy({ arbitrationMode: "full_delegated" });
+  const scheduled = () => service.arbitrateDecision(original.id, { trigger: "scheduled" });
+
+  assert.equal((await scheduled()).deterministicGate, "bot_escalated");
+  assert.equal(revised.id, original.id);
+  assert.ok(revised.updatedAt > original.updatedAt);
+  assert.equal((await scheduled()).deterministicGate, "bot_escalated");
+  assert.deepEqual(requests.map((request) => [request.revisionKey, request.attemptIndex]), [
+    [original.updatedAt, 0],
+    [revised.updatedAt, 0],
+  ]);
+  assert.equal((await scheduled()).skipped, true);
 });
 
 test("BotArbitratorService: substantive patrol escalate hands off to R&D once and then holds", async () => {
