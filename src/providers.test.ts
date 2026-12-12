@@ -14,7 +14,7 @@ test("ProvidersStore persists updates, masks secrets, and preserves secrets on m
   const store = new ProvidersStore(db);
 
   const initial = store.getRedacted();
-  assert.equal(initial.system.maxConcurrentAgents, 3);
+  assert.equal(initial.system.maxConcurrentAgents, 6);
   assert.ok(initial.system.protectedPaths.length >= 2);
 
   const updated = store.update({

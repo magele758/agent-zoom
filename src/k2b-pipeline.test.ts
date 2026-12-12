@@ -44,7 +44,7 @@ test("Full Knowledge-to-Business end-to-end wired pipeline across all 5 modules 
     // 1. Provider config & health check
     const provGet = await jsonReq<{ system: { maxConcurrentAgents: number } }>(app, cookie, "GET", "/api/opc/providers");
     assert.equal(provGet.status, 200);
-    assert.equal(provGet.data.system.maxConcurrentAgents, 3);
+    assert.equal(provGet.data.system.maxConcurrentAgents, 6);
 
     const provHealth = await jsonReq<{ overall: string; entries: unknown[] }>(
       app,

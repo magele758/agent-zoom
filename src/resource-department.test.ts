@@ -15,6 +15,7 @@ import { ProvidersStore } from "./server/providers.ts";
 import { TaskPlanningStore } from "./server/task-planning.ts";
 import {
   applyLiveCliAuthOverrides,
+  parseCursorAgentStatusOutput,
   readHubResources,
   registerResourceDepartmentRoutes,
   ResourcePlanStore,
@@ -364,4 +365,18 @@ test("ResourcesDepartment excludes cooled-down grok-cli (falls back to agy) and 
   });
   const scanned = resources.queryPlanningReadyTasks();
   assert.equal(scanned.some((r) => r.id === laterVerified.id), true);
+});
+
+test("parseCursorAgentStatusOutput accepts current cursor-agent status text and rejects logged-out output", () => {
+  assert.equal(
+    parseCursorAgentStatusOutput("✓ Login successful!\nLogged in (unable to fetch user details)"),
+    true,
+  );
+  assert.equal(parseCursorAgentStatusOutput("Logged in as user@example.com"), true);
+  assert.equal(parseCursorAgentStatusOutput("Not logged in"), false);
+  assert.equal(parseCursorAgentStatusOutput("Login failed"), false);
+  assert.equal(parseCursorAgentStatusOutput("session expired"), false);
+  assert.equal(parseCursorAgentStatusOutput("Authentication required"), false);
+  assert.equal(parseCursorAgentStatusOutput(""), false);
+  assert.equal(parseCursorAgentStatusOutput("cursor-agent 2026.12.10-878bda3\nready"), false);
 });

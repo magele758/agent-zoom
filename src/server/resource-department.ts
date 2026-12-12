@@ -330,8 +330,15 @@ export function clearLiveCliAuthCache(): void {
   cliAuthInFlight.clear();
 }
 
-function parseCursorAgentStatusOutput(output: string): boolean {
-  return /\blogged\s+in\s+as\b/i.test(output) && !/\bnot\s+logged\s+in\b/i.test(output);
+export function parseCursorAgentStatusOutput(output: string): boolean {
+  if (
+    /\bnot\s+logged\s+in\b|\blogin\s+failed\b|\bunauthenticated\b|\bsession\s+expired\b|\bauth(?:entication)?\s+(?:failed|expired|required)\b/i.test(
+      output,
+    )
+  ) {
+    return false;
+  }
+  return /\blogged\s+in(?:\s+as\b|\s*\(|\b)|\blogin\s+successful\b/i.test(output);
 }
 
 /**

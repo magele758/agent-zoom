@@ -116,8 +116,8 @@ test("CLI receives the highest-priority scope, timeout, live flag and run revisi
   assert.deepEqual(calls.map((call) => call.args), [
     ["graph", "--run", "run-1", "--format", "json"],
     ["graph", "--run", "run-1", "--format", "json", "--live", "--if-revision", run.revision],
-    ["graph", "-C", fx.dir, "--batch", "batch-1", "--format", "json", "--live"],
-    ["graph", "-C", fx.dir, "--format", "json"],
+    ["graph", "--repo", fx.dir, "--batch", "batch-1", "--format", "json", "--live"],
+    ["graph", "--repo", fx.dir, "--format", "json"],
   ]);
   assert.ok(calls.every((call) => call.bin === "/fixture/hflow" && call.timeoutMs === 4000));
 });
@@ -225,6 +225,6 @@ test("task and generic graph routes authenticate, disable caching and serve read
   assert.equal(unavailable.status, 200);
   assert.equal(unavailable.headers.get("cache-control"), "no-store");
   assert.equal((await unavailable.json() as { available: boolean }).available, false);
-  assert.deepEqual(seen[2], ["graph", "-C", fx.dir, "--batch", "batch-http", "--format", "json", "--live"]);
+  assert.deepEqual(seen[2], ["graph", "--repo", fx.dir, "--batch", "batch-http", "--format", "json", "--live"]);
   assert.equal((await app.request(taskRoute, { method: "POST", headers })).status, 404);
 });

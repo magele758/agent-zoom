@@ -888,6 +888,10 @@ export class HomeRoomBridge {
       const items = this.pendingSource().filter(
         (item) => item.pending && !item.roomBinding && !item.id.startsWith("home-room:"),
       );
+      const activeNoticeKeys = new Set(items.map((item) => noticeDedupeKey(item)));
+      for (const key of this.noticeRetries.keys()) {
+        if (!activeNoticeKeys.has(key)) this.noticeRetries.delete(key);
+      }
       for (const item of items) {
         const dedupeKey = noticeDedupeKey(item);
         const noticeKeys = dedupeKey === item.id ? [item.id] : [item.id, dedupeKey];

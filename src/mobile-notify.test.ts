@@ -188,7 +188,7 @@ describe("mobile notify", { concurrency: false }, () => {
     const linked = buildFeishuTaskCard(payload({ detailHash: null, prUrl: null, verifyPassed: false }), base);
     const linkedActions = linked.card.elements.find((element) => element.tag === "action");
     assert.ok(linkedActions && linkedActions.tag === "action");
-    assert.equal(linkedActions.actions[0]?.url, "https://mac.tailnet.ts.net:52443/#pipeline?task=task%201");
+    assert.equal(linkedActions.actions[0]?.url, "https://mac.tailnet.ts.net:52443/#dispatch-hub?task=task%201&focus=intervention");
     assert.match(linked.card.elements.find((element) => element.tag === "markdown")?.content ?? "", /未通过/);
 
     const plain = buildFeishuTaskCard(payload({ taskId: null, detailHash: null, prUrl: null }), base);

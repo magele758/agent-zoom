@@ -349,12 +349,27 @@ async function readGitReleaseDiffSummary(
 const AGENT_HOME_PROMPT_CAP = 3400;
 const ACTIVE_HOME_TASK_STATUSES = new Set(["queued", "pending", "running", "in_progress"]);
 
-const STABLE_DECISION_HOLD_GATES = new Set([
+const RELEASE_HARD_FAIL_GATES = [
+  "missing_release_record",
+  "release_status_invalid",
+  "missing_run_record",
+  "run_status_not_releasable",
+  "protected_path_violation",
+  "verification_not_passed",
+  "project_blocked",
+  "auto_release_disabled",
+  "project_not_allowlisted",
+  "cost_cap_exceeded",
+  "missing_merge_only_option",
+  "no_matching_option",
+] as const;
+
+const STABLE_DECISION_HOLD_GATES = new Set<string>([
   "non_delegable_redline",
   "redline_requires_human",
-  "cost_cap_exceeded",
   "action_blocked",
   "patrol_handed_to_rd",
+  ...RELEASE_HARD_FAIL_GATES,
 ]);
 
 const STABLE_WORKFLOW_HOLD_GATES = new Set([
@@ -381,6 +396,17 @@ function tagArbitrationPrompt(title: string, id: string, body: string): string {
 
 function isRetryableEscalationReason(reason: string): boolean {
   return RETRYABLE_ESCALATION_MARKERS.some((marker) => reason.includes(marker));
+}
+
+function releasePolicyFingerprint(policy: BotArbitratorPolicy): string {
+  const fields = {
+    autoApproveVerifiedReleases: policy.autoApproveVerifiedReleases,
+    releaseMergeMode: policy.releaseMergeMode,
+    allowedReleaseProjects: [...policy.allowedReleaseProjects].sort(),
+    blockedReleaseProjects: [...policy.blockedReleaseProjects].sort(),
+    maxAutoApproveCostUsd: policy.maxAutoApproveCostUsd,
+  };
+  return createHash("sha256").update(JSON.stringify(fields)).digest("hex").slice(0, 16);
 }
 
 function isRetryableReview(gate: string, reason: string): boolean {
@@ -1022,12 +1048,14 @@ export class BotArbitratorService {
     kind: BotReviewRequest["targetKind"],
     id: string,
     revisionKey: string,
+    legacyDecisionUpdatedAt: string | null,
     cardId: string | null = null,
   ): ReviewHistory {
     if (!this.hasTable("opc_bot_arbitration_log")) {
       return { latest: null, attemptIndex: 0, consecutiveRetries: 0 };
     }
     // Legacy entries identify decision revisions by time and workflow revisions by card ID.
+    // Release history needs an exact key because older entries lack the policy fingerprint.
     // Use .all() (not .iterate()) so both SQLite and PgDatabaseSync work identically.
     const rows = this.db
       .prepare(
@@ -1037,7 +1065,7 @@ export class BotArbitratorService {
              CASE WHEN target_kind = 'decision' THEN created_at >= ? ELSE target_sub_id = ? END))
          ORDER BY created_at DESC, rowid DESC`,
       )
-      .all(kind, id, revisionKey, revisionKey, cardId) as Record<string, unknown>[];
+      .all(kind, id, revisionKey, legacyDecisionUpdatedAt, cardId) as Record<string, unknown>[];
     let latest: BotArbitrationLogRecord | null = null;
     let attemptIndex = 0;
     let consecutiveRetries = 0;
@@ -1251,7 +1279,9 @@ export class BotArbitratorService {
     if (options.trigger !== "scheduled") return null;
     const { latest } = history;
     if (!latest) return null;
-    const stable = STABLE_DECISION_HOLD_GATES.has(latest.deterministicGate);
+    const stable =
+      STABLE_DECISION_HOLD_GATES.has(latest.deterministicGate) ||
+      (latest.deterministicGate === "bot_did_not_approve" && !isRetryableEscalationReason(latest.reason));
     const substantive = isSubstantiveEscalation(latest);
     const retryHoldReason = this.scheduledRetryHoldReason(history);
     if (!stable && !substantive && !retryHoldReason) return null;
@@ -1324,7 +1354,14 @@ export class BotArbitratorService {
       try {
         while (ACTIVE_HOME_TASK_STATUSES.has(task.status) && Date.now() < deadline) {
           await sleep(Math.min(this.pollIntervalMs, deadline - Date.now()));
-          if (Date.now() >= deadline) break;
+          if (Date.now() >= deadline) {
+            try {
+              task = await client.read(task.id);
+            } catch {
+              // Keep the last known status so cleanup can still cancel an active task.
+            }
+            break;
+          }
           task = await client.read(task.id);
         }
       } finally {
@@ -1942,20 +1979,25 @@ export class BotArbitratorService {
       };
     }
 
-    this.inFlightTargets.add(lockKey);
+    const isProductionRelease = packet.kind === "production_release";
     const meta = {
       sourceDomain: packet.domain,
       mainlineId: packet.mainlineId,
       productId: packet.productId,
       assetId: packet.assetId,
-      revisionKey: packet.updatedAt,
+      revisionKey: isProductionRelease
+        ? `${packet.updatedAt}|pol:${releasePolicyFingerprint(policy)}`
+        : packet.updatedAt,
     };
 
+    this.inFlightTargets.add(lockKey);
     try {
       const stalePatrol = this.resolveStalePatrol(packet, effectiveMode, dryRun, canExecute, meta);
       if (stalePatrol) return stalePatrol;
 
-      const history = this.readReviewHistory("decision", packet.id, meta.revisionKey);
+      const history = this.readReviewHistory(
+        "decision", packet.id, meta.revisionKey, isProductionRelease ? null : packet.updatedAt,
+      );
       const held = await this.maybeScheduledDecisionHold(packet, history, options, effectiveMode, dryRun, meta);
       if (held) return held;
 
@@ -2041,7 +2083,7 @@ export class BotArbitratorService {
       }
 
       // 4. Kind-specific handling: production_release
-      if (packet.kind === "production_release") {
+      if (isProductionRelease) {
         return await this.arbitrateProductionRelease(
           packet, policy, effectiveMode, dryRun, canExecute, meta, history.attemptIndex,
         );
@@ -2558,7 +2600,11 @@ export class BotArbitratorService {
     }
 
     // Hard safety gates: MUST pass before Bot can even consider approving
-    const failHardGate = (gate: string, reason: string, nextStep: string): ArbitrationItemResult =>
+    const failHardGate = (
+      gate: (typeof RELEASE_HARD_FAIL_GATES)[number],
+      reason: string,
+      nextStep: string,
+    ): ArbitrationItemResult =>
       this.recordLog(
         {
           targetKind: "decision",
@@ -3117,7 +3163,7 @@ export class BotArbitratorService {
         );
       }
 
-      const history = this.readReviewHistory("workflow", wf.run.id, meta.revisionKey, wf.card.id);
+      const history = this.readReviewHistory("workflow", wf.run.id, meta.revisionKey, null, wf.card.id);
       const { latest } = history;
       if (options.trigger === "scheduled" && latest) {
         const stable =

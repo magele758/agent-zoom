@@ -1,5 +1,6 @@
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
+import type { Context } from "hono";
 import { existsSync } from "node:fs";
 import { startDemo } from "./demo.ts";
 import { createApp } from "./http.ts";
@@ -50,6 +51,12 @@ store.hooks = {
   onInbox: poke,
   onRoom: nudge,
 };
+
+// Return structured JSON 404 for unmatched /api routes before SPA static fallback.
+const apiNotFound = (c: Context) =>
+  c.json({ error: "not_found", message: "接口不存在" }, 404);
+app.all("/api", apiNotFound);
+app.all("/api/*", apiNotFound);
 
 if (existsSync("web/dist")) {
   app.use("/*", serveStatic({ root: "./web/dist" }));

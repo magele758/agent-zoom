@@ -1179,6 +1179,74 @@ test("BotArbitratorService: retryable patrol escalations are reviewed again on t
   db.close();
 });
 
+test("BotArbitratorService: the final poll accepts completion and still cancels if the read fails", { timeout: 5_000 }, async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const kernel = new OpcKernel(db);
+  const packet = await proposePatrolPacket(kernel, "arb:patrol:final-poll");
+  kernel.decisions.registerHandler("product.patrol_requeue", () => ({ ok: true }));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: new Date(packet.updatedAt) });
+
+  const stageHomeClient = new StageHomeClient({ PPENG_BASE_URL: "http://127.0.0.1" });
+  const runningTask = {
+    id: "ah_task_final_poll",
+    targetBotId: "super-bot",
+    input: "巡检评审",
+    status: "running",
+    attempt: 1,
+    updatedAt: packet.updatedAt,
+  };
+  const completedTask = {
+    ...runningTask,
+    status: "completed",
+    result: '{"verdict":"approve","optionId":"requeue","reason":"已逐项核对","nextStep":"重排队"}',
+  };
+  let currentTask = runningTask;
+  const send = t.mock.method(stageHomeClient, "send", async () => runningTask);
+  const read = t.mock.method(stageHomeClient, "read", async () => currentTask);
+  const cancel = t.mock.method(stageHomeClient, "cancel", async () => ({ ...runningTask, status: "cancelled" }));
+  const service = new BotArbitratorService(db, {
+    decisions: kernel.decisions,
+    events: kernel.events,
+    stageHomeClient,
+    pollIntervalMs: 100,
+    botTimeoutMs: 100,
+  });
+  service.updatePolicy({ arbitrationMode: "full_delegated" });
+
+  const review = service.arbitrateDecision(packet.id, { trigger: "scheduled" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(75);
+  currentTask = completedTask;
+  assert.equal(read.mock.callCount(), 0);
+  t.mock.timers.tick(25);
+
+  const result = await review;
+  assert.deepEqual(read.mock.calls.map(({ arguments: args }) => args), [[runningTask.id]]);
+  assert.equal(cancel.mock.callCount(), 0);
+  assert.equal(result.botTaskId, runningTask.id);
+  assert.equal(result.verdict, "approve");
+  assert.equal(result.reason, "已逐项核对");
+  assert.equal(result.executed, true);
+  assert.equal(kernel.decisions.get(packet.id)?.status, "approved");
+
+  const unreadable = await proposePatrolPacket(kernel, "arb:patrol:final-poll-read-error");
+  const unreadableTaskId = "ah_task_final_poll_read_error";
+  send.mock.mockImplementationOnce(async () => ({ ...runningTask, id: unreadableTaskId }));
+  read.mock.mockImplementationOnce(async () => { throw new Error("Agent Home read failed"); });
+
+  const timedOutReview = service.arbitrateDecision(unreadable.id, { trigger: "scheduled" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(100);
+  const timedOut = await timedOutReview;
+  assert.deepEqual(read.mock.calls.map(({ arguments: args }) => args), [[runningTask.id], [unreadableTaskId]]);
+  assert.deepEqual(cancel.mock.calls.map(({ arguments: args }) => args), [[unreadableTaskId]]);
+  assert.equal(timedOut.botTaskId, unreadableTaskId);
+  assert.equal(timedOut.escalated, true);
+  assert.match(timedOut.reason, /评审超时/);
+  assert.equal(kernel.decisions.get(unreadable.id)?.status, "pending");
+});
+
 test("BotArbitratorService: timed-out tasks are cancelled and scheduled retries back off and stop", { timeout: 5_000 }, async (t) => {
   const db = new DatabaseSync(":memory:");
   const kernel = new OpcKernel(db);
@@ -1259,6 +1327,121 @@ test("BotArbitratorService: timed-out tasks are cancelled and scheduled retries 
   assert.equal(sentKeys[4], decisionReviewKey(packet.id, updatedAt, 0));
   assert.equal(requests.filter((request) => request === `POST ${cancelPath}`).length, 5);
   assert.equal(kernel.decisions.get(packet.id)?.status, "pending");
+});
+
+test("BotArbitratorService: scheduled release hard-fails hold until release policy changes", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const kernel = new OpcKernel(db);
+  setupReleaseTables(db);
+  kernel.decisions.registerHandler("factory.release_merge_only", () => ({ status: "succeeded" }));
+  const project = "opc-scheduled-release";
+  seedRelease(db, { releaseId: "rel_scheduled_policy", runId: "run_scheduled_policy", project });
+  const packet = await proposeReleasePacket(kernel, "rel_scheduled_policy", project);
+  let botCalls = 0;
+  const service = new BotArbitratorService(db, {
+    decisions: kernel.decisions,
+    events: kernel.events,
+    botReviewer: async () => {
+      botCalls++;
+      return { verdict: "approve", reason: "外部校验已通过", nextStep: "合入 main" };
+    },
+  });
+  service.updatePolicy({
+    arbitrationMode: "full_delegated",
+    autoApproveVerifiedReleases: false,
+    allowedReleaseProjects: ["opc-first", "opc-second"],
+    blockedReleaseProjects: ["opc-blocked-first", "opc-blocked-second"],
+  });
+  const scheduled = () => service.arbitratePending({ trigger: "scheduled", scope: "decisions" });
+  const writeCounts = () => [service.listLogs().length, kernel.events.list({ topic: "arbitrator.item_escalated" }).length];
+
+  assert.equal((await scheduled()).items[0].deterministicGate, "auto_release_disabled");
+  assert.deepEqual(writeCounts(), [1, 1]);
+  const held = (await scheduled()).items[0];
+  assert.equal(held.deterministicGate, "scheduled_hold");
+  assert.equal(held.logId, null);
+  assert.deepEqual(writeCounts(), [1, 1]);
+
+  service.updatePolicy({
+    allowedReleaseProjects: ["opc-second", "opc-first"],
+    blockedReleaseProjects: ["opc-blocked-second", "opc-blocked-first"],
+    autoCloseStaleWorkflowHours: 48,
+  });
+  assert.equal((await scheduled()).items[0].deterministicGate, "scheduled_hold");
+  assert.deepEqual(writeCounts(), [1, 1]);
+
+  service.updatePolicy({ autoApproveVerifiedReleases: true });
+  assert.equal((await scheduled()).items[0].deterministicGate, "project_not_allowlisted");
+  assert.equal((await scheduled()).items[0].deterministicGate, "scheduled_hold");
+  assert.deepEqual(writeCounts(), [2, 2]);
+  assert.equal(kernel.decisions.get(packet.id)?.updatedAt, packet.updatedAt);
+  assert.equal(botCalls, 0);
+
+  service.updatePolicy({ allowedReleaseProjects: ["opc-second", "opc-first", project] });
+  assert.equal((await scheduled()).items[0].executed, true);
+  assert.equal(kernel.decisions.get(packet.id)?.status, "approved");
+  assert.deepEqual((await scheduled()).items, []);
+  assert.deepEqual(writeCounts(), [3, 2]);
+  assert.equal(botCalls, 1);
+});
+
+test("BotArbitratorService: scheduled unmatched options and substantive release reviews hold while retryable reviews run", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const kernel = new OpcKernel(db);
+  setupReleaseTables(db);
+  const project = "opc-release-review-hold";
+  seedRelease(db, { releaseId: "rel_review_hold", runId: "run_review_hold", project });
+  const release = await proposeReleasePacket(kernel, "rel_review_hold", project);
+  const auth = await kernel.decisions.propose({
+    dedupeKey: "arb:auth:no-reject-option",
+    domain: "ops",
+    kind: "cli_auth_expired",
+    riskLevel: "medium",
+    title: "CLI 登录续期",
+    backgroundSummary: "确认是否完成登录续期",
+    options: [{ id: "ok", label: "确认", outcome: "approved", handlerKey: "test.approve" }],
+  });
+  let releaseReason = "变更涉及关键状态，需创始人复核";
+  const reviews: BotReviewRequest[] = [];
+  const service = new BotArbitratorService(db, {
+    decisions: kernel.decisions,
+    events: kernel.events,
+    botReviewer: async (request) => {
+      reviews.push(request);
+      return request.targetId === release.id
+        ? { verdict: "escalate", reason: releaseReason, nextStep: "复核变更证据" }
+        : { verdict: "reject", reason: "缺少续期后的状态验证", nextStep: "补充验证" };
+    },
+  });
+  service.updatePolicy({
+    arbitrationMode: "full_delegated",
+    autoApproveVerifiedReleases: true,
+    allowedReleaseProjects: [project],
+  });
+  const scheduled = (id: string) => service.arbitrateDecision(id, { trigger: "scheduled" });
+
+  for (const [id, gate] of [[release.id, "bot_did_not_approve"], [auth.id, "no_matching_option"]]) {
+    assert.equal((await scheduled(id)).deterministicGate, gate);
+    const held = await scheduled(id);
+    assert.equal(held.deterministicGate, "scheduled_hold");
+    assert.equal(held.logId, null);
+    assert.equal(kernel.decisions.get(id)?.status, "pending");
+  }
+  assert.equal(service.listLogs().length, 2);
+  assert.equal(kernel.events.list({ topic: "arbitrator.item_escalated" }).length, 2);
+  assert.equal(reviews.length, 2);
+
+  releaseReason = "Bot 评审超时";
+  const manual = await service.arbitrateDecision(release.id, { trigger: "manual" });
+  assert.equal(manual.deterministicGate, "bot_did_not_approve");
+  assert.equal(manual.reason, releaseReason);
+  assert.equal((await scheduled(release.id)).deterministicGate, "bot_did_not_approve");
+  assert.deepEqual(reviews.slice(2).map(({ targetId, attemptIndex }) => [targetId, attemptIndex]), [
+    [release.id, 0],
+    [release.id, 1],
+  ]);
 });
 
 test("BotArbitratorService: decision execution errors consume the scheduled retry budget", async (t) => {

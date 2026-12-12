@@ -117,6 +117,45 @@ function safeJson<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+const COST_ESTIMATE_EPSILON = 1e-9;
+
+function cleanDecisionTags(tags: unknown): string[] {
+  if (!Array.isArray(tags)) return [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const tag of tags) {
+    if (typeof tag !== "string") continue;
+    const trimmed = tag.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    cleaned.push(trimmed);
+  }
+  return cleaned;
+}
+
+function sameDecisionTagSet(storedJson: unknown, incoming: string[]): boolean {
+  const raw = typeof storedJson === "string" ? storedJson : "[]";
+  const stored = cleanDecisionTags(safeJson<unknown>(raw, []));
+  if (stored.length !== incoming.length) return false;
+  const left = [...stored].sort();
+  const right = [...incoming].sort();
+  return left.every((tag, index) => tag === right[index]);
+}
+
+function normalizeCostEstimateUsd(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const amount = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(amount)) return null;
+  return amount;
+}
+
+function sameCostEstimateUsd(existing: unknown, next: number | null): boolean {
+  const left = normalizeCostEstimateUsd(existing);
+  const right = normalizeCostEstimateUsd(next);
+  if (left === null || right === null) return left === right;
+  return Math.abs(left - right) <= COST_ESTIMATE_EPSILON;
+}
+
 export class DecisionGateway {
   private db: DatabaseSync;
   private events: DomainEventBus;
@@ -443,12 +482,13 @@ export class DecisionGateway {
     const nextTitle = input.title.trim();
     const nextBackgroundSummary = input.backgroundSummary.trim();
     const nextWhyRecommended = (input.whyRecommended ?? "").trim();
-    const nextCostEstimateUsd = input.costEstimateUsd ?? null;
+    const nextCostEstimateUsd = normalizeCostEstimateUsd(input.costEstimateUsd);
     const nextDiffOrEvidence = input.diffOrEvidence ?? "";
     const nextRollbackPlan = input.rollbackPlan ?? "";
     const nextOptionsJson = JSON.stringify(input.options);
     const nextRecommendedOptionId = input.recommendedOptionId ?? input.options[0]?.id ?? null;
-    const nextTagsJson = JSON.stringify(input.tags ?? []);
+    const nextTags = cleanDecisionTags(input.tags ?? []);
+    const nextTagsJson = JSON.stringify(nextTags);
 
     const existingRow = this.db
       .prepare("SELECT * FROM opc_decision_packets WHERE dedupe_key = ? AND status = 'pending' LIMIT 1")
@@ -456,10 +496,6 @@ export class DecisionGateway {
 
     let id: string;
     if (existingRow) {
-      const existingCost =
-        existingRow.cost_estimate_usd !== null && existingRow.cost_estimate_usd !== undefined
-          ? Number(existingRow.cost_estimate_usd)
-          : null;
       const isIdentical =
         String(existingRow.risk_level ?? "") === nextRiskLevel &&
         (existingRow.mainline_id ?? null) === mainlineId &&
@@ -468,12 +504,12 @@ export class DecisionGateway {
         String(existingRow.title ?? "") === nextTitle &&
         String(existingRow.background_summary ?? "") === nextBackgroundSummary &&
         String(existingRow.why_recommended ?? "") === nextWhyRecommended &&
-        existingCost === nextCostEstimateUsd &&
+        sameCostEstimateUsd(existingRow.cost_estimate_usd, nextCostEstimateUsd) &&
         String(existingRow.diff_or_evidence ?? "") === nextDiffOrEvidence &&
         String(existingRow.rollback_plan ?? "") === nextRollbackPlan &&
         String(existingRow.options_json ?? "") === nextOptionsJson &&
         (existingRow.recommended_option_id ?? null) === nextRecommendedOptionId &&
-        String(existingRow.tags_json ?? "[]") === nextTagsJson;
+        sameDecisionTagSet(existingRow.tags_json, nextTags);
 
       if (isIdentical) {
         return this.mapPacket(existingRow);

@@ -680,6 +680,126 @@ test("DecisionGateway.propose: identical pending re-proposal is a true no-op, wh
   db.close();
 });
 
+test("DecisionGateway.propose: reordered tags and tiny cost round-trips do not bump updatedAt", async () => {
+  const db = new DatabaseSync(":memory:");
+  const kernel = new OpcKernel(db);
+  const input = {
+    dedupeKey: "ops:normalize-guard:1",
+    domain: "ops" as const,
+    kind: "service_down",
+    riskLevel: "high" as const,
+    title: "伴生服务宕机",
+    backgroundSummary: "连续拉起失败。",
+    whyRecommended: "先看端口。",
+    costEstimateUsd: 0.3,
+    tags: ["  zeta ", "alpha", "zeta"],
+    options: [
+      {
+        id: "ack_mute",
+        label: "稍后处理",
+        outcome: "snoozed" as const,
+        handlerKey: "ops.acknowledge_incident",
+      },
+    ],
+  };
+
+  const first = await kernel.decisions.propose(input);
+  assert.equal(first.status, "pending");
+  assert.deepEqual(first.tags, ["zeta", "alpha"]);
+  const pinnedUpdatedAt = "2026-01-01T00:00:00.000Z";
+  const pin = (id: string) => {
+    db.prepare("UPDATE opc_decision_packets SET updated_at = ? WHERE id = ?").run(pinnedUpdatedAt, id);
+  };
+  pin(first.id);
+
+  const reordered = await kernel.decisions.propose({
+    ...input,
+    tags: ["alpha", "zeta"],
+    costEstimateUsd: 0.3 + 1e-12,
+  });
+  assert.equal(reordered.id, first.id);
+  assert.equal(reordered.updatedAt, pinnedUpdatedAt);
+  assert.deepEqual(reordered.tags, ["zeta", "alpha"]);
+  assert.equal(kernel.events.list({ topic: "decision.proposed" }).length, 1);
+
+  db.prepare("UPDATE opc_decision_packets SET cost_estimate_usd = ?, updated_at = ? WHERE id = ?").run(
+    0.1 + 0.2,
+    pinnedUpdatedAt,
+    first.id,
+  );
+  const roundTrip = await kernel.decisions.propose({
+    ...input,
+    tags: ["zeta", "alpha"],
+    costEstimateUsd: 0.3,
+  });
+  assert.equal(roundTrip.updatedAt, pinnedUpdatedAt);
+
+  const differentTags = await kernel.decisions.propose({
+    ...input,
+    tags: ["alpha", "beta"],
+    costEstimateUsd: 0.3,
+  });
+  assert.equal(differentTags.id, first.id);
+  assert.notEqual(differentTags.updatedAt, pinnedUpdatedAt);
+  assert.deepEqual(differentTags.tags, ["alpha", "beta"]);
+
+  pin(first.id);
+  const differentCost = await kernel.decisions.propose({
+    ...input,
+    tags: ["alpha", "beta"],
+    costEstimateUsd: 0.3 + 1e-6,
+  });
+  assert.notEqual(differentCost.updatedAt, pinnedUpdatedAt);
+  assert.ok(Math.abs((differentCost.costEstimateUsd ?? 0) - (0.3 + 1e-6)) < 1e-12);
+
+  const quiet = await kernel.decisions.propose({
+    ...input,
+    dedupeKey: "ops:normalize-guard:nan",
+    tags: ["alpha"],
+    costEstimateUsd: undefined,
+  });
+  assert.equal(quiet.costEstimateUsd, null);
+  pin(quiet.id);
+  const nanCost = await kernel.decisions.propose({
+    ...input,
+    dedupeKey: "ops:normalize-guard:nan",
+    tags: ["alpha"],
+    costEstimateUsd: Number.NaN,
+  });
+  assert.equal(nanCost.costEstimateUsd, null);
+  assert.equal(nanCost.updatedAt, pinnedUpdatedAt);
+  const stillNull = await kernel.decisions.propose({
+    ...input,
+    dedupeKey: "ops:normalize-guard:nan",
+    tags: ["alpha"],
+    costEstimateUsd: undefined,
+  });
+  assert.equal(stillNull.updatedAt, pinnedUpdatedAt);
+  const zeroCost = await kernel.decisions.propose({
+    ...input,
+    dedupeKey: "ops:normalize-guard:nan",
+    tags: ["alpha"],
+    costEstimateUsd: 0,
+  });
+  assert.notEqual(zeroCost.updatedAt, pinnedUpdatedAt);
+  assert.equal(zeroCost.costEstimateUsd, 0);
+
+  db.prepare("UPDATE opc_decision_packets SET tags_json = ?, updated_at = ? WHERE id = ?").run(
+    "{",
+    pinnedUpdatedAt,
+    first.id,
+  );
+  const repaired = await kernel.decisions.propose({
+    ...input,
+    tags: ["alpha", "beta"],
+    costEstimateUsd: 0.3 + 1e-6,
+  });
+  assert.notEqual(repaired.updatedAt, pinnedUpdatedAt);
+  assert.deepEqual(repaired.tags, ["alpha", "beta"]);
+
+  db.close();
+});
+
 test("DecisionGateway.propose: approved cooldown suppresses cli_auth_expired and custom approvedCooldownMs duplicates", async () => {
   const db = new DatabaseSync(":memory:");
   const kernel = new OpcKernel(db);

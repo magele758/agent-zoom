@@ -737,3 +737,48 @@ test("failed home-room notice delivery backs off and skips the next tick", async
   await bridge.notifyPendingDecisions();
   assert.equal(calls.length, 5);
 });
+
+test("a pending notice that disappears drops its retry entry so the same key starts clean", async (t) => {
+  let now = 1_700_000_000_000;
+  const { bridge, calls, setFail } = noticeBridge(t, { now: () => now, baseMs: 1_000, maxMs: 4_000 });
+  const item = recoveryNotice("workflow:run1:10", "attempt-a", "recover", "recover");
+  const pending: ZoomMessage[] = [item];
+  bridge.attachPendingSource(() => pending);
+  setFail(true);
+
+  assert.equal((await bridge.notifyPendingDecisions()).sent, 0);
+  assert.equal(calls.length, 1);
+
+  now += 999;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 1, "backoff still suppresses the same pending item");
+
+  pending.length = 0;
+  await bridge.notifyPendingDecisions();
+  pending.push(item);
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 2, "leaving the pending set evicts the retry and the same key can send again");
+
+  now += 1_000;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 3);
+  now += 2_000;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 4);
+  now += 4_000;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 5, "failures can reach the capped delay");
+
+  pending.length = 0;
+  await bridge.notifyPendingDecisions();
+  pending.push(item);
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 6, "reappearance after the cap does not keep the old backoff");
+
+  now += 999;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 6, "the fresh failure uses the base delay");
+  now += 1;
+  await bridge.notifyPendingDecisions();
+  assert.equal(calls.length, 7);
+});
