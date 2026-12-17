@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { GROUPS, groupById, groupOf, groupsOf, normalizeGroups } from "../groups.ts";
@@ -281,6 +282,7 @@ export function openStore(path: string, options: { demo?: boolean; pgUrl?: strin
 
 export class Store {
   hooks: Hooks = {};
+  resolveTaskVerifyCommand?: (task: { id: string; title: string; room_id: string }) => string | null;
   private pendingInbox: string[] = [];
   private dirtyRooms = new Set<string>();
 
@@ -1609,6 +1611,22 @@ export class Store {
       this.assertRoomOpen(task.room_id);
       if (task.status !== "in_test") throw new ApiError(409, "bad_state", "现在不在测试");
       if (!this.activeClaim(taskId, "tester", agent.id)) throw new ApiError(403, "not_tester", "先认领测试槽位");
+      const registered = this.resolveTaskVerifyCommand?.({ id: task.id, title: task.title, room_id: task.room_id })?.trim() ?? "";
+      const claimedCommand = text.match(/^command:\s*(.+)$/m)?.[1]?.trim() ?? "";
+      if (registered && claimedCommand && claimedCommand !== registered) {
+        throw new ApiError(409, "verify_command_conflict", "校验命令与资产档案不一致");
+      }
+      let verdictNow = verdict;
+      if (registered && verdict === "pass") {
+        let exitCode = 0;
+        try {
+          execFileSync("/bin/sh", ["-lc", registered], { cwd: process.cwd(), timeout: 30_000, encoding: "utf8" });
+        } catch (error) {
+          const status = (error as { status?: number | null }).status;
+          exitCode = typeof status === "number" ? status : 1;
+        }
+        if (exitCode !== 0) verdictNow = "fail";
+      }
       const message = this.insertMessage({
         roomId: task.room_id,
         authorType: "agent",
@@ -1619,7 +1637,7 @@ export class Store {
         addressed: [],
       });
       this.finishClaim(taskId, "tester", agent.id, "completed");
-      if (verdict === "pass") {
+      if (verdictNow === "pass") {
         this.setStatus(taskId, "done");
         this.finishRole(taskId, "implementer", "completed");
       } else {
@@ -1633,7 +1651,7 @@ export class Store {
         addressed: [],
         taskId,
       });
-      if (task.parent_id && verdict === "pass") this.converge(task.parent_id);
+      if (task.parent_id && verdictNow === "pass") this.converge(task.parent_id);
       this.offerChecks(agent.id);
       return this.publicTask(taskId);
     });

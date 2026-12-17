@@ -11,6 +11,7 @@ import {
   type AgentExecutionHost,
   type AgentRecord,
   type AgentRegistryStatus,
+  type AgentRunCostSource,
   type AgentRunRecord,
   type ReferenceRepoContext,
   type AgentRunStatus,
@@ -41,6 +42,7 @@ export { AGENT_PRESETS };
 
 const execFileAsync = promisify(execFile);
 
+// Kept so existing imports still resolve. The run path does not multiply tokens by this rate.
 export const DEFAULT_COST_PER_MILLION_TOKENS = 5.0;
 
 export const SENSITIVE_ENV_KEYS = [
@@ -77,10 +79,23 @@ const TERMINAL_RUN_STATUSES = new Set<AgentRunStatus>([
 const DEAD_LOOP_STDERR_RE = /(?:error|exception|traceback)/i;
 const SANDBOX_RC_NAME = ".sandboxrc";
 
+export interface LedgerUsage {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costUsd: number | null;
+}
+
 export interface DarkFactoryHooks {
   onRunStatusChanged?: (run: AgentRunRecord) => void;
   resolveRepoPath?: (project: string) => string | null;
   resolveVerifyCommand?: (project: string) => string | null;
+  resolveLedgerUsage?: (run: {
+    id: string;
+    taskId: string;
+    project: string;
+    worktreePath: string | null;
+  }) => LedgerUsage | null;
 }
 
 export interface AgentCooldownStatus {
@@ -111,6 +126,7 @@ export interface DarkFactoryOptions {
   hooks?: DarkFactoryHooks;
   worktreeBase?: string;
   defaultRepoRoot?: string;
+  // Accepted so existing constructors still typecheck. Runs never price tokens with this rate.
   defaultCostPerMillionTokens?: number;
   durationUnitMs?: number;
   cooldownFailureThreshold?: number;
@@ -200,6 +216,11 @@ function nowIso(): string {
 
 function roundUsd(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+function readTokenCount(value: number): number {
+  if (!Number.isFinite(value) || value < 0) return 0;
+  return Math.floor(value);
 }
 
 function slugify(value: string): string {
@@ -624,8 +645,11 @@ interface ActiveRunRuntime {
   finalized: boolean;
   seq: number;
   tokenUsed: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
   costUsd: number;
-  hasExplicitCost: boolean;
+  costSource: AgentRunCostSource;
   retryCount: number;
   lastStderr: string;
   baseCommit: string | null;
@@ -633,6 +657,17 @@ interface ActiveRunRuntime {
   logFilePath: string;
   donePromise: Promise<void>;
   resolveDone: () => void;
+}
+
+interface RunFinalizeUpdate {
+  status: AgentRunStatus;
+  errorSummary?: string | null;
+  prUrl?: string | null;
+  changedFiles?: string[];
+  protectedViolations?: string[];
+  circuitBreakerReason?: CircuitBreakerReason | null;
+  verification?: AgentRunVerification | null;
+  systemMessage?: string;
 }
 
 function rowToAgent(row: Record<string, unknown>): AgentRecord {
@@ -686,7 +721,11 @@ function rowToRun(row: Record<string, unknown>): AgentRunRecord {
     herdrTerminal: row.herdr_terminal == null ? null : String(row.herdr_terminal),
     herdrSpace: row.herdr_space == null ? null : String(row.herdr_space),
     tokenUsed: Number(row.token_used ?? 0),
+    inputTokens: readTokenCount(Number(row.input_tokens ?? 0)),
+    cachedInputTokens: readTokenCount(Number(row.cached_input_tokens ?? 0)),
+    outputTokens: readTokenCount(Number(row.output_tokens ?? 0)),
     costUsd: Number(row.cost_usd ?? 0),
+    costSource: row.cost_source === "ledger" ? "ledger" : "unknown",
     retryCount: Number(row.retry_count ?? 0),
     logFilePath: row.log_file_path == null ? null : String(row.log_file_path),
     errorSummary: errText,
@@ -732,7 +771,6 @@ export class DarkFactoryStore {
   hooks: DarkFactoryHooks;
   private worktreeBase: string;
   private defaultRepoRoot: string;
-  private defaultCostPerMillionTokens: number;
   private durationUnitMs: number;
   private cooldownFailureThreshold: number;
   private cooldownWindowMs: number;
@@ -753,7 +791,6 @@ export class DarkFactoryStore {
     this.hooks = options.hooks ?? {};
     this.worktreeBase = resolve(options.worktreeBase ?? "data/factory-worktrees");
     this.defaultRepoRoot = resolve(options.defaultRepoRoot ?? process.cwd());
-    this.defaultCostPerMillionTokens = options.defaultCostPerMillionTokens ?? DEFAULT_COST_PER_MILLION_TOKENS;
     this.durationUnitMs = options.durationUnitMs ?? 1000;
     this.cooldownFailureThreshold = Math.max(
       1,
@@ -799,7 +836,11 @@ export class DarkFactoryStore {
         herdr_terminal TEXT,
         herdr_space TEXT,
         token_used INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
         cost_usd REAL NOT NULL DEFAULT 0,
+        cost_source TEXT NOT NULL DEFAULT 'unknown',
         retry_count INTEGER NOT NULL DEFAULT 0,
         log_file_path TEXT,
         error_summary TEXT,
@@ -867,6 +908,18 @@ export class DarkFactoryStore {
       this.db.exec(
         "ALTER TABLE opc_agent_runs ADD COLUMN reference_repos_json TEXT NOT NULL DEFAULT '[]'",
       );
+    }
+    if (!cols.has("input_tokens")) {
+      this.db.exec("ALTER TABLE opc_agent_runs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!cols.has("cached_input_tokens")) {
+      this.db.exec("ALTER TABLE opc_agent_runs ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!cols.has("output_tokens")) {
+      this.db.exec("ALTER TABLE opc_agent_runs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!cols.has("cost_source")) {
+      this.db.exec("ALTER TABLE opc_agent_runs ADD COLUMN cost_source TEXT NOT NULL DEFAULT 'unknown'");
     }
 
     const auditCols = new Set(
@@ -1366,12 +1419,12 @@ export class DarkFactoryStore {
         `INSERT INTO opc_agent_runs (
           id, task_id, task_title, task_description, project, agent_id, agent_name,
           repo_path, worktree_path, branch_name, status, pid, execution_host, herdr_terminal, herdr_space,
-          token_used, cost_usd,
+          token_used, input_tokens, cached_input_tokens, output_tokens, cost_usd, cost_source,
           retry_count, log_file_path, error_summary, error_message, pr_url, changed_files,
           protected_violations, circuit_breaker_reason, auto_create_pr, verify_command, verification_json,
           reference_repos_json,
           started_at, completed_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'queued', NULL, ?, NULL, NULL, 0, 0, 0, NULL, NULL, NULL, NULL, '[]', '[]', NULL, ?, ?, NULL, ?, NULL, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'queued', NULL, ?, NULL, NULL, 0, 0, 0, 0, 0, 'unknown', 0, NULL, NULL, NULL, NULL, '[]', '[]', NULL, ?, ?, NULL, ?, NULL, NULL, ?, ?)
         ON CONFLICT(id) DO NOTHING`,
       )
       .run(
@@ -1457,8 +1510,11 @@ export class DarkFactoryStore {
         finalized: false,
         seq: 0,
         tokenUsed: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
         costUsd: 0,
-        hasExplicitCost: false,
+        costSource: "unknown",
         retryCount: 0,
         lastStderr: "",
         baseCommit: null,
@@ -1659,19 +1715,59 @@ export class DarkFactoryStore {
     return { command, args, renderedPrompt };
   }
 
-  private finalizeRun(
-    runtime: ActiveRunRuntime,
-    update: {
-      status: AgentRunStatus;
-      errorSummary?: string | null;
-      prUrl?: string | null;
-      changedFiles?: string[];
-      protectedViolations?: string[];
-      circuitBreakerReason?: CircuitBreakerReason | null;
-      verification?: AgentRunVerification | null;
-      systemMessage?: string;
-    },
-  ): AgentRunRecord {
+  private applyLedgerUsage(runtime: ActiveRunRuntime): void {
+    const resolve = this.hooks.resolveLedgerUsage;
+    if (!resolve) return;
+    let matched: LedgerUsage | null | undefined;
+    try {
+      const run = this.getRun(runtime.runId);
+      matched = resolve({
+        id: run.id,
+        taskId: run.taskId,
+        project: run.project,
+        worktreePath: run.worktreePath,
+      });
+    } catch {
+      return;
+    }
+    if (!matched) return;
+
+    const inputTokens = readTokenCount(matched.inputTokens);
+    const cachedInputTokens = readTokenCount(matched.cachedInputTokens);
+    const outputTokens = readTokenCount(matched.outputTokens);
+    runtime.inputTokens = inputTokens;
+    runtime.cachedInputTokens = cachedInputTokens;
+    runtime.outputTokens = outputTokens;
+    const totalTokens = inputTokens + cachedInputTokens + outputTokens;
+    if (totalTokens > 0) runtime.tokenUsed = totalTokens;
+    const costUsd = matched.costUsd;
+    if (typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0) {
+      runtime.costUsd = costUsd;
+    }
+    runtime.costSource = "ledger";
+  }
+
+  private failSuccessWhenLedgerCostExceeds(runtime: ActiveRunRuntime, update: RunFinalizeUpdate): RunFinalizeUpdate {
+    if (runtime.costSource !== "ledger") return update;
+    if (update.status !== "completed" && update.status !== "pr_open") return update;
+    let maxCost: number;
+    try {
+      maxCost = this.getAgent(runtime.agentId).maxCostPerTask;
+    } catch {
+      return update;
+    }
+    if (!(runtime.costUsd > maxCost)) return update;
+    const errorSummary = `费用熔断：当前 $${runtime.costUsd.toFixed(4)}（${runtime.tokenUsed} tokens）超过上限 $${maxCost.toFixed(4)}`;
+    return {
+      ...update,
+      status: "failed",
+      circuitBreakerReason: "cost_limit_exceeded",
+      errorSummary,
+      systemMessage: `[CIRCUIT_BREAKER:cost_limit_exceeded] ${errorSummary}`,
+    };
+  }
+
+  private finalizeRun(runtime: ActiveRunRuntime, update: RunFinalizeUpdate): AgentRunRecord {
     if (runtime.finalized) {
       return this.getRun(runtime.runId);
     }
@@ -1686,18 +1782,25 @@ export class DarkFactoryStore {
       runtime.herdrPollHandle = null;
     }
 
-    if (update.systemMessage) {
-      this.appendLog(runtime, "system", update.systemMessage);
+    this.applyLedgerUsage(runtime);
+    const settled = this.failSuccessWhenLedgerCostExceeds(runtime, update);
+
+    if (settled.systemMessage) {
+      this.appendLog(runtime, "system", settled.systemMessage);
     }
 
     const ts = nowIso();
-    const errText = update.errorSummary ?? null;
+    const errText = settled.errorSummary ?? null;
     this.db
       .prepare(
         `UPDATE opc_agent_runs SET
           status = ?,
           token_used = ?,
+          input_tokens = ?,
+          cached_input_tokens = ?,
+          output_tokens = ?,
           cost_usd = ?,
+          cost_source = ?,
           retry_count = ?,
           error_summary = ?,
           error_message = ?,
@@ -1711,17 +1814,21 @@ export class DarkFactoryStore {
          WHERE id = ?`,
       )
       .run(
-        update.status,
+        settled.status,
         runtime.tokenUsed,
+        runtime.inputTokens,
+        runtime.cachedInputTokens,
+        runtime.outputTokens,
         roundUsd(runtime.costUsd),
+        runtime.costSource,
         runtime.retryCount,
         errText,
         errText,
-        update.prUrl ?? null,
-        JSON.stringify(update.changedFiles ?? []),
-        JSON.stringify(update.protectedViolations ?? []),
-        update.circuitBreakerReason ?? null,
-        update.verification ? JSON.stringify(update.verification) : null,
+        settled.prUrl ?? null,
+        JSON.stringify(settled.changedFiles ?? []),
+        JSON.stringify(settled.protectedViolations ?? []),
+        settled.circuitBreakerReason ?? null,
+        settled.verification ? JSON.stringify(settled.verification) : null,
         ts,
         ts,
         runtime.runId,
@@ -1730,7 +1837,7 @@ export class DarkFactoryStore {
     this.activeRuns.delete(runtime.runId);
     this.cancelRequested.delete(runtime.runId);
 
-    this.syncAgentStatus(runtime.agentId, update.status === "failed" ? "error" : "idle");
+    this.syncAgentStatus(runtime.agentId, settled.status === "failed" ? "error" : "idle");
     this.getAgentCooldown(runtime.agentId);
 
     const finished = this.getRun(runtime.runId);
@@ -1783,17 +1890,27 @@ export class DarkFactoryStore {
     }
 
     if (usage.costUsd !== undefined) {
-      runtime.hasExplicitCost = true;
       runtime.costUsd = Math.max(runtime.costUsd, usage.costUsd);
       usageChanged = true;
-    } else if (usageChanged && !runtime.hasExplicitCost) {
-      runtime.costUsd = roundUsd((runtime.tokenUsed / 1_000_000) * this.defaultCostPerMillionTokens);
     }
 
     if (usageChanged) {
       this.db
-        .prepare("UPDATE opc_agent_runs SET token_used = ?, cost_usd = ?, updated_at = ? WHERE id = ?")
-        .run(runtime.tokenUsed, roundUsd(runtime.costUsd), nowIso(), runtime.runId);
+        .prepare(
+          `UPDATE opc_agent_runs
+           SET token_used = ?, input_tokens = ?, cached_input_tokens = ?, output_tokens = ?, cost_usd = ?, cost_source = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          runtime.tokenUsed,
+          runtime.inputTokens,
+          runtime.cachedInputTokens,
+          runtime.outputTokens,
+          roundUsd(runtime.costUsd),
+          runtime.costSource,
+          nowIso(),
+          runtime.runId,
+        );
 
       if (runtime.costUsd > agent.maxCostPerTask) {
         this.triggerCircuitBreaker(

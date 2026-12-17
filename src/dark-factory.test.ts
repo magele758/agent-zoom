@@ -16,12 +16,13 @@ import {
   registerDarkFactoryRoutes,
   renderPromptTemplate,
   splitCommandArgs,
+  type DarkFactoryHooks,
 } from "./server/dark-factory.ts";
 import { ApiError } from "./server/logic.ts";
 import { ProvidersStore } from "./server/providers.ts";
 import { TaskPlanningStore } from "./server/task-planning.ts";
 
-function createTestEnv(prefix = "opc-df-") {
+function createTestEnv(prefix = "opc-df-", hooks?: DarkFactoryHooks) {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const logDir = join(root, "logs");
   const worktreeBase = join(root, "worktrees");
@@ -41,6 +42,7 @@ function createTestEnv(prefix = "opc-df-") {
   const store = new DarkFactoryStore(db, providers, {
     worktreeBase,
     defaultRepoRoot: root,
+    hooks,
   });
 
   const cleanup = async () => {
@@ -377,26 +379,101 @@ test("5. Token & cost circuit breaker kills runaway spending (cost_limit_exceede
     assert.equal(resA.circuitBreakerReason, "cost_limit_exceeded");
     assert.equal(resA.tokenUsed, 80000);
     assert.equal(resA.costUsd, 0.45);
+    assert.equal(resA.costSource, "unknown");
 
-    // 5B. Estimated cost from tokens alone without cost_usd
-    const tokenOnlyScript = `console.log('tokens: 50000'); setTimeout(() => {}, 10000);`;
+    // 5B. Tokens alone do not invent a dollar cost or trip the cost breaker.
+    const tokenOnlyScript = `console.log('tokens: 50000');`;
     const tokenAgent = env.store.createAgent({
       name: "token-estimator-bot",
       cliCommand: `node -e ${JSON.stringify(tokenOnlyScript)}`,
-      maxCostPerTask: 0.05, // 50k tokens @ $5/1M = $0.25 > $0.05
+      maxCostPerTask: 0.05,
       maxDurationSecs: 30,
     });
 
     const runB = env.store.dispatch({
       taskId: "COST-2",
-      taskTitle: "Estimated cost overrun",
+      taskTitle: "Token line without a ledger cost",
       agentId: tokenAgent.id,
     });
     const resB = await env.store.waitForRun(runB.id, 5_000);
-    assert.equal(resB.status, "failed");
-    assert.equal(resB.circuitBreakerReason, "cost_limit_exceeded");
+    assert.equal(resB.status, "completed");
+    assert.equal(resB.circuitBreakerReason, null);
     assert.equal(resB.tokenUsed, 50000);
-    assert.ok(resB.costUsd > 0.05);
+    assert.equal(resB.costUsd, 0);
+    assert.equal(resB.costSource, "unknown");
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("5C. Ledger usage is the only dollar source besides an explicit stdout cost", async () => {
+  let ledger: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    costUsd: number | null;
+  } | null = { inputTokens: 100, cachedInputTokens: 40, outputTokens: 10, costUsd: 0.2 };
+  const env = createTestEnv("opc-df-ledger-", {
+    resolveLedgerUsage: () => ledger,
+  });
+  try {
+    const agent = env.store.createAgent({
+      name: "ledger-bot",
+      cliCommand: `node -e "process.exit(0)"`,
+      maxCostPerTask: 10,
+    });
+    const matched = await env.store.waitForRun(
+      env.store.dispatch({
+        taskId: "LEDGER-1",
+        taskTitle: "Ledger match",
+        agentId: agent.id,
+      }).id,
+      5_000,
+    );
+    assert.equal(matched.status, "completed");
+    assert.equal(matched.costSource, "ledger");
+    assert.equal(matched.inputTokens, 100);
+    assert.equal(matched.cachedInputTokens, 40);
+    assert.equal(matched.outputTokens, 10);
+    assert.equal(matched.tokenUsed, 150);
+    assert.equal(matched.costUsd, 0.2);
+    assert.equal(matched.circuitBreakerReason, null);
+
+    ledger = null;
+    const unmatched = await env.store.waitForRun(
+      env.store.dispatch({
+        taskId: "LEDGER-2",
+        taskTitle: "Ledger miss",
+        agentId: agent.id,
+      }).id,
+      5_000,
+    );
+    assert.equal(unmatched.costSource, "unknown");
+    assert.equal(unmatched.costUsd, 0);
+    assert.equal(unmatched.inputTokens, 0);
+    assert.equal(unmatched.cachedInputTokens, 0);
+    assert.equal(unmatched.outputTokens, 0);
+    assert.equal(unmatched.circuitBreakerReason, null);
+
+    ledger = { inputTokens: 10, cachedInputTokens: 0, outputTokens: 0, costUsd: 0.2 };
+    const tight = env.store.createAgent({
+      name: "ledger-tight",
+      cliCommand: `node -e "process.exit(0)"`,
+      maxCostPerTask: 0.05,
+    });
+    const over = await env.store.waitForRun(
+      env.store.dispatch({
+        taskId: "LEDGER-3",
+        taskTitle: "Ledger cost over the cap",
+        agentId: tight.id,
+      }).id,
+      5_000,
+    );
+    assert.equal(over.status, "failed");
+    assert.equal(over.circuitBreakerReason, "cost_limit_exceeded");
+    assert.equal(over.costSource, "ledger");
+    assert.equal(over.costUsd, 0.2);
+    assert.equal(over.inputTokens, 10);
   } finally {
     await env.cleanup();
   }

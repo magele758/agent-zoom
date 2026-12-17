@@ -4,13 +4,13 @@ import { existsSync, rmSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import type { WorkflowAttempt, WorkflowCard, WorkflowDetail, WorkflowEvent, WorkflowPlan, WorkflowRequest, WorkflowRun, WorkflowSummary } from "../../workflow-types.ts";
+import type { WorkflowAttempt, WorkflowCard, WorkflowDetail, WorkflowEvent, WorkflowEvidence, WorkflowNode, WorkflowPlan, WorkflowRequest, WorkflowRun, WorkflowSummary } from "../../workflow-types.ts";
 import { acquireClaim, finishClaim, LEASE_MS, renewClaim } from "../claims.ts";
 import { composeHandoff } from "../pipeline.ts";
 import { ApiError } from "../logic.ts";
 import { ReuseAdmission } from "../reuse-admission.ts";
 import {
-  activeNodes, conflict, currentRevision, decisionSchema, evidenceSchema, gateDecision, latestAttempt,
+  activeNodes, conflict, currentRevision, decisionSchema, evidenceSchema, gateDecision, isSideEffectNode, latestAttempt,
   parse, opportunitySubmission, planGoal, recoverySchema, requestSchema, revisionSchema, runnerSchema, succeeded, validatePlan,
 } from "./contract.ts";
 import { fenceAttempt, prepareAttempt, readReceipt, type WorkflowExecutor, type WorkerPayload } from "./executor.ts";
@@ -28,6 +28,11 @@ type Config = {
   review: string[];
   capabilities?: Record<string, string[]>;
   planner?: "local" | "coordinator";
+  ledgerSpendUsd?: (projectKey: string | undefined) => { ledgerUsd: number; unknown: boolean };
+  resolveLedgerUsage?: (attemptId: string) => {
+    inputTokens: number; cachedInputTokens: number; outputTokens: number; costUsd: number | null;
+  } | null;
+  resolveAssetVerifyCommand?: (projectKey: string | undefined) => string | null;
 };
 
 const exec = promisify(execFile);
@@ -48,6 +53,43 @@ function runnerLabel(argv: string[]) {
   return /\.(?:js|mjs|ts|py|sh)$/.test(script) ? script : basename(argv[0]);
 }
 const inFlight = (attempt: WorkflowAttempt) => ["dispatching", "running", "unknown"].includes(attempt.state);
+
+function budgetBlockNote(node: WorkflowNode, spend: { ledgerUsd: number; unknown: boolean } | undefined) {
+  if (!spend) return;
+  if (node.budgetUsd !== undefined && spend.ledgerUsd > node.budgetUsd) return "预算已超出，未派发";
+  if (spend.unknown && isSideEffectNode(node)) return "成本未知，未派发副作用节点";
+}
+
+// A missing worktree is exit 127. Do not run in the shared workspace, or a success claim would be checked against the wrong tree.
+function externalVerifyExit(command: string, worktree: string) {
+  if (!existsSync(worktree)) return 127;
+  try {
+    execFileSync("/bin/sh", ["-lc", command], { cwd: worktree, timeout: 60_000, encoding: "utf8" });
+    return 0;
+  } catch (error) {
+    const status = (error as { status?: number | null }).status;
+    return typeof status === "number" ? status : 1;
+  }
+}
+
+function claimedSuccess(evidence: WorkflowEvidence) {
+  return evidence.outcome === "succeeded" ||
+    (evidence.checks.length > 0 && evidence.checks.every(check => check.exitCode === 0));
+}
+
+function applyLedgerUsage(attempt: WorkflowAttempt, usage: {
+  inputTokens: number; cachedInputTokens: number; outputTokens: number; costUsd: number | null;
+} | null | undefined, verified: boolean) {
+  if (usage) {
+    attempt.inputTokens = usage.inputTokens;
+    attempt.cachedInputTokens = usage.cachedInputTokens;
+    attempt.outputTokens = usage.outputTokens;
+    if (typeof usage.costUsd === "number") attempt.costUsd = usage.costUsd;
+    attempt.costSource = "ledger";
+    return;
+  }
+  if (verified) attempt.costSource = "unknown";
+}
 
 function event(run: WorkflowRun, kind: string, note: string, data: Partial<WorkflowEvent> = {}) {
   run.events.push({ at: new Date().toISOString(), kind, revision: currentRevision(run).number, note, ...data });
@@ -555,10 +597,18 @@ export class WorkflowService {
       }
       if (json(attempt.evidence) === json(evidence)) return false;
       if (!inFlight(attempt)) conflict("尝试已有终态");
+      const registered = this.config.resolveAssetVerifyCommand?.(run.request.projectKey)?.trim() ?? "";
+      const claimedCommand = evidence.command?.trim() ?? "";
+      if (registered && claimedCommand && claimedCommand !== registered) conflict("校验命令与资产档案不一致");
+      const verified = registered !== "";
+      const exitCode = verified ? externalVerifyExit(registered, attempt.worktree) : 0;
+      const rejected = verified && exitCode !== 0 && claimedSuccess(evidence);
+      const stored = rejected ? { ...evidence, outcome: "failed" as const } : evidence;
       attempt.terminal = terminal ?? attempt.terminal;
-      attempt.state = evidence.outcome;
-      attempt.problem = undefined;
-      attempt.evidence = evidence;
+      attempt.state = stored.outcome;
+      attempt.problem = rejected ? `进程外复核未通过（退出码 ${exitCode}）` : undefined;
+      attempt.evidence = stored;
+      applyLedgerUsage(attempt, this.config.resolveLedgerUsage?.(attempt.id), verified);
       this.finishLease(run, attempt);
       event(run, "receipt", evidence.summary, { nodeId: attempt.nodeId, attemptId: attempt.id, revision: attempt.revision });
       return true;
@@ -646,11 +696,20 @@ export class WorkflowService {
       const revision = currentRevision(run);
       const approved = run.cards.findLast(card => card.kind === "plan" && card.status === "approve");
       if (!approved) return false;
+      let blocked = false;
       for (const node of revision.plan.nodes) {
         if (node.kind === "gate" || !run.released.includes(node.id) || !node.dependsOn.every(id => succeeded(run, id))) continue;
         const earlier = latestAttempt(run, node.id);
         if (earlier && (earlier.state !== "failed" ||
-          !run.events.some(event => event.kind === "retry" && event.attemptId === earlier.id))) continue;
+          !run.events.some(item => item.kind === "retry" && item.attemptId === earlier.id))) continue;
+        const block = budgetBlockNote(node, this.config.ledgerSpendUsd?.(run.request.projectKey));
+        if (block) {
+          if (!run.events.some(item => item.kind === "budget_blocked" && item.nodeId === node.id && item.revision === revision.number)) {
+            event(run, "budget_blocked", block, { nodeId: node.id });
+            blocked = true;
+          }
+          continue;
+        }
         const id = randomUUID();
         const leaseUntil = acquireClaim(this.db, "workflow_claims", id, `${run.id}/${node.id}`,
           node.kind === "review" ? "reviewer" : "implementer", run.backendKey);
@@ -660,7 +719,7 @@ export class WorkflowService {
         event(run, "dispatching", "", { nodeId: node.id, attemptId: id, revision: approved.revision });
         return true;
       }
-      return false;
+      return blocked;
     });
     return reserved;
   }

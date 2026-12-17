@@ -106,8 +106,8 @@ test("buildHerdrTaskPrompt stays clean when optional herdr-flow params are empty
   assert.doesNotMatch(minimal, /队形（mode）/);
   assert.doesNotMatch(minimal, /隔离（isolation）/);
   assert.doesNotMatch(minimal, /能力不降级硬门禁|agent-eval\/runner\.mjs/);
-  assert.match(minimal, /--apply/);
-  assert.match(minimal, /不要停在 `plan_only`/);
+  assert.match(minimal, /人工确认（`plan_only`）/);
+  assert.doesNotMatch(minimal, /--apply/);
 
   const protectedPrompt = buildHerdrTaskPrompt(task, "/tmp/context-graph", sanitizeHerdrFlowParams({}), null, {
     protectedRepo: true,
@@ -576,7 +576,7 @@ test("ExecutionPipelineService persists global delivery settings, per-repo overr
   const pipeline = new ExecutionPipelineService({ db, taskPlanning });
 
   const defaults = pipeline.getDeliverySettings();
-  assert.equal(defaults.defaultCloseoutMode, "auto_merge");
+  assert.equal(defaults.defaultCloseoutMode, "manual");
   assert.equal(defaults.qualityGate, "verify_and_audit");
   assert.equal(defaults.autoSyncFinish, true);
 
@@ -1127,6 +1127,19 @@ function makeCapabilityFixture(t: TestContext, opts: {
     execFn,
     hflowBin: "/fixture/bin/hflow",
     tabCleanupGraceMs: 0,
+    getDeliveryPolicy: () => ({
+      closeoutMode: "auto_merge",
+      qualityGate: "verify_and_audit",
+      protectedRepo: false,
+      autoPush: false,
+      defaultHost: "auto",
+      defaultVerifyCommand: null,
+      autoSyncFinish: true,
+      autoFallbackApply: true,
+      fallbackAuditOnError: true,
+      autoCleanupHerdrTab: true,
+      source: "global",
+    }),
     resolveRepoPath: () => repoPath,
     evaluatePpengGate: opts.evaluator === null ? undefined : async (options) => {
       evaluated.push(options);

@@ -19,6 +19,7 @@ import {
   readHubResources,
   registerResourceDepartmentRoutes,
   ResourcePlanStore,
+  splitRunCosts,
 } from "./server/resource-department.ts";
 
 test("套餐的零余额、未知值、不同单位和费用在重开后可核对；重复请求与冲突受控", t => {
@@ -365,6 +366,94 @@ test("ResourcesDepartment excludes cooled-down grok-cli (falls back to agy) and 
   });
   const scanned = resources.queryPlanningReadyTasks();
   assert.equal(scanned.some((r) => r.id === laterVerified.id), true);
+});
+
+test("账本已验收计入 acceptedUsd，失败计入 sunkUsd，未知来源为零且标成本未知", () => {
+  assert.deepEqual(splitRunCosts([{
+    project: "alpha", status: "completed", costUsd: 1.5, costSource: "ledger", verificationPassed: true,
+  }]), [{ project: "alpha", acceptedUsd: 1.5, sunkUsd: 0, costLabel: null }]);
+
+  assert.deepEqual(splitRunCosts([{
+    project: "alpha", status: "failed", costUsd: 2, costSource: "ledger",
+  }]), [{ project: "alpha", acceptedUsd: 0, sunkUsd: 2, costLabel: null }]);
+
+  const unknown = splitRunCosts([
+    { project: "ghost", status: "completed", costUsd: 9, costSource: "unknown", verificationPassed: true },
+    { project: "ghost", status: "completed", costUsd: 1_000_000, verificationPassed: true },
+  ]);
+  assert.deepEqual(unknown, [{ project: "ghost", acceptedUsd: 0, sunkUsd: 0, costLabel: "成本未知" }]);
+  assert.equal(unknown[0].acceptedUsd + unknown[0].sunkUsd, 0);
+
+  assert.deepEqual(splitRunCosts([
+    { project: "beta", status: "pr_open", costUsd: 1, costSource: "ledger", verificationPassed: true },
+    { project: "beta", status: "completed", costUsd: 9, costSource: "unknown", verificationPassed: true },
+  ]), [{ project: "beta", acceptedUsd: 1, sunkUsd: 0, costLabel: null }]);
+
+  assert.deepEqual(splitRunCosts([
+    { project: "zeta", status: "completed", costUsd: 4, costSource: "ledger", verificationPassed: false },
+    { project: "zeta", status: "queued", costUsd: 0.1, costSource: "ledger" },
+    { project: "zeta", status: "running", costUsd: 0.2, costSource: "ledger", verificationPassed: true },
+    { project: "zeta", status: "cancelled", costUsd: 0.3, costSource: "ledger" },
+    { project: "zeta", status: "no_output", costUsd: 0.4, costSource: "ledger" },
+    { project: "m", status: "completed", costUsd: 0.00006, costSource: "ledger", verificationPassed: true },
+    { project: "m", status: "completed", costUsd: 0.00006, costSource: "ledger", verificationPassed: true },
+  ]), [
+    { project: "m", acceptedUsd: 0.0001, sunkUsd: 0, costLabel: null },
+    { project: "zeta", acceptedUsd: 0, sunkUsd: 5, costLabel: null },
+  ]);
+});
+
+test("资源索引附上项目成本；没有 runs 表或缺少 cost_source 时不报错", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "opc-cost-split-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const base = "/api/opc/departments/resources";
+
+  const missing = new DatabaseSync(":memory:");
+  t.after(() => missing.close());
+  const missingApp = new Hono();
+  registerResourceDepartmentRoutes(missingApp, missing, () => {}, dir);
+  const missingBody = await (await missingApp.request(base)).json();
+  assert.equal(missingBody.projectCosts, undefined);
+  assert.equal(missingBody.canCollect, false);
+  assert.deepEqual(missingBody.plans, []);
+
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE opc_agent_runs (
+    id TEXT PRIMARY KEY, project TEXT, status TEXT, cost_usd REAL, cost_source TEXT, verification_json TEXT
+  )`);
+  const insert = db.prepare(
+    "INSERT INTO opc_agent_runs (id, project, status, cost_usd, cost_source, verification_json) VALUES (?,?,?,?,?,?)",
+  );
+  insert.run("1", "alpha", "completed", 1.5, "ledger", JSON.stringify({ passed: true }));
+  insert.run("2", "alpha", "failed", 2, "ledger", null);
+  insert.run("3", "ghost", "completed", 9, "unknown", JSON.stringify({ passed: true, stdout: "total_tokens: 1000000" }));
+  insert.run("4", "beta", "pr_open", 1, "ledger", JSON.stringify({ passed: true }));
+  insert.run("5", "beta", "completed", 9, null, null);
+  const app = new Hono();
+  app.onError((e, c) => c.json({ error: "unexpected", message: e instanceof Error ? e.message : "error" }, 500));
+  registerResourceDepartmentRoutes(app, db, () => {}, dir);
+  const body = await (await app.request(base)).json();
+  assert.equal(body.canCollect, false);
+  assert.deepEqual(body.projectCosts, [
+    { project: "alpha", acceptedUsd: 1.5, sunkUsd: 2, costLabel: null },
+    { project: "beta", acceptedUsd: 1, sunkUsd: 0, costLabel: null },
+    { project: "ghost", acceptedUsd: 0, sunkUsd: 0, costLabel: "成本未知" },
+  ]);
+
+  const bare = new DatabaseSync(":memory:");
+  t.after(() => bare.close());
+  bare.exec("CREATE TABLE opc_agent_runs (id TEXT PRIMARY KEY, project TEXT, status TEXT, cost_usd REAL, verification_json TEXT)");
+  bare.prepare("INSERT INTO opc_agent_runs (id, project, status, cost_usd, verification_json) VALUES (?,?,?,?,?)")
+    .run("1", "alpha", "completed", 9, JSON.stringify({ passed: true }));
+  const bareApp = new Hono();
+  bareApp.onError((e, c) => c.json({ error: "unexpected", message: e instanceof Error ? e.message : "error" }, 500));
+  registerResourceDepartmentRoutes(bareApp, bare, () => {}, dir);
+  const bareRes = await bareApp.request(base);
+  assert.equal(bareRes.status, 200);
+  const bareBody = await bareRes.json();
+  assert.equal(bareBody.projectCosts, undefined);
+  assert.equal(bareBody.plans.length, 0);
 });
 
 test("parseCursorAgentStatusOutput accepts current cursor-agent status text and rejects logged-out output", () => {

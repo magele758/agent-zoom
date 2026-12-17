@@ -243,7 +243,7 @@ export interface RepoCloseoutPolicyRecord {
 }
 
 export const DEFAULT_PIPELINE_DELIVERY_SETTINGS: PipelineDeliverySettings = {
-  defaultCloseoutMode: "auto_merge",
+  defaultCloseoutMode: "manual",
   qualityGate: "verify_and_audit",
   defaultExecutorId: null,
   autoSyncFinish: true,

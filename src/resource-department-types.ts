@@ -58,6 +58,13 @@ export type CollectionReceipt = {
   recentReadings: number;
 };
 
+export type ProjectRunCostSplit = {
+  project: string;
+  acceptedUsd: number;
+  sunkUsd: number;
+  costLabel: string | null; // "成本未知" or null
+};
+
 export type ResourceDepartmentIndex = {
   canCollect: boolean;
   plans: ManualPlan[];
@@ -67,6 +74,7 @@ export type ResourceDepartmentIndex = {
     fees: SubscriptionFee[];
     feesAvailable: boolean;
   };
+  projectCosts?: ProjectRunCostSplit[];
 };
 
 export function currentReading(reading: QuotaReading, now = Date.now(), fromHub = false) {

@@ -23,7 +23,7 @@ import { addZoomRoutes } from "./zoom-http.ts";
 import { createPgPool, isPgDatabase, resolvePgUrl } from "./pg-db.ts";
 import { createKnowledgeCanvasProjector } from "./repo-architecture.ts";
 import { addRepoEvolutionRoutes, RepoEvolutionService, type PgPoolLike } from "./repo-evolution.ts";
-import { registerUnifiedDispatchRoutes, UnifiedDispatchService } from "./unified-dispatch.ts";
+import { registerUnifiedDispatchRoutes, sumLedgerCostUsd, UnifiedDispatchService } from "./unified-dispatch.ts";
 import { DesignStageService, registerDesignStageRoutes } from "./design-stage.ts";
 import { ExecutionPipelineService, registerExecutionPipelineRoutes } from "./execution-pipeline.ts";
 import { GtmDiscoveryService, registerGtmDiscoveryRoutes } from "./gtm-discovery.ts";
@@ -544,12 +544,40 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
         defaultHost: policy?.defaultHost ?? "auto",
       };
     },
+    resolveAssetVerifyCommand: (project) =>
+      company.kernel.registry.resolveCanonicalRef(project).asset?.verifyCommand?.trim() || null,
+    checkAdmission: (project, opts) => company.kernel.registry.checkAdmission(project, opts),
+    ledgerSpendUsd: (project) => ({
+      ledgerUsd: sumLedgerCostUsd(store.db, project),
+      capUsd: company.kernel.decisions.getPolicy().autoApproveMaxCostUsd,
+    }),
+    onBudgetExceeded: ({ project, title, ledgerUsd, capUsd }) => {
+      const reason = `累计真实账本费用 $${ledgerUsd.toFixed(4)} 超过上限 $${capUsd.toFixed(4)}`;
+      void company.kernel.decisions.propose({
+        dedupeKey: `herdr-budget:${project}:${title}`.slice(0, 180),
+        domain: "factory",
+        kind: "budget_cap",
+        riskLevel: "high",
+        projectOrAssetRef: project,
+        title: `超出预算，拒绝派发「${title.slice(0, 80)}」`,
+        backgroundSummary: reason,
+        costEstimateUsd: ledgerUsd,
+        costSource: "ledger",
+        options: [{
+          id: "hold",
+          label: "暂缓派发，转总裁信箱",
+          outcome: "rejected",
+          handlerKey: "factory.budget_hold",
+        }],
+        recommendedOptionId: "hold",
+      }).catch(() => {});
+    },
     getDeliveryPolicy: (project, taskCloseout) => {
       if (executionPipelineRef) {
         return executionPipelineRef.resolveEffectiveDeliveryPolicy(project, taskCloseout);
       }
       return {
-        closeoutMode: "auto_merge",
+        closeoutMode: "manual",
         qualityGate: "verify_and_audit",
         protectedRepo: false,
         autoPush: false,

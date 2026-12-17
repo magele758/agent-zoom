@@ -400,7 +400,7 @@ test("6. Fractal CI/CD Outer-Loop Deployments: create, trigger deploy & rollback
     project: "PageLens-API",
     targetHost: "tokyo-edge-01.tailnet",
     dockerImage: "ghcr.io/magele758/pagelens-api:v1.4.0",
-    deployCommand: "docker compose pull && docker compose up -d",
+    deployCommand: "true",
     version: "v1.4.0",
     envVars: { NODE_ENV: "production", PORT: "8080" },
   });

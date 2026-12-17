@@ -306,6 +306,8 @@ export interface DecisionProposeInput {
   backgroundSummary: string;
   whyRecommended?: string;
   costEstimateUsd?: number | null;
+  /** Real cli-ledger match is "ledger". Missing or unmatched spend is "unknown" and cannot auto-approve. */
+  costSource?: "ledger" | "unknown";
   diffOrEvidence?: string;
   rollbackPlan?: string;
   options: DecisionOption[];

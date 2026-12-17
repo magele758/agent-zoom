@@ -385,7 +385,7 @@ export function resolveCloseoutRules(
   repo: { closeoutMode?: RepoCloseoutOverride; qualityGate?: RepoQualityGateOverride; protectedRepo: boolean; autoPush: boolean } | null | undefined,
   taskMode?: HerdrCloseoutMode | null,
 ) {
-  let closeoutMode = settings?.defaultCloseoutMode ?? "auto_merge";
+  let closeoutMode = settings?.defaultCloseoutMode ?? "manual";
   let source: EffectiveDeliveryPolicy["source"] = "global";
   if (repo?.closeoutMode && repo.closeoutMode !== "inherit") {
     closeoutMode = repo.closeoutMode;

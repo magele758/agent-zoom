@@ -584,6 +584,7 @@ export class DecisionGateway {
     const policy = this.getPolicy();
     const isRedline = policy.redlineKinds.includes(packet.kind);
     const withinBudget = (packet.costEstimateUsd ?? 0) <= policy.autoApproveMaxCostUsd;
+    const ledgerBacked = input.costSource === "ledger";
     const recOption = packet.options.find((o) => o.id === packet.recommendedOptionId) ?? packet.options[0];
 
     if (
@@ -591,6 +592,7 @@ export class DecisionGateway {
       policy.autoApproveLowRisk &&
       packet.riskLevel === "low" &&
       !isRedline &&
+      ledgerBacked &&
       withinBudget &&
       recOption &&
       recOption.outcome === "approved" &&

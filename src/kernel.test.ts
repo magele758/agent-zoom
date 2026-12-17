@@ -61,6 +61,28 @@ test("OpcKernel: canonical Mainline -> Product -> Asset registry, admission free
   db.close();
 });
 
+test("low-risk auto-approve requires a ledger cost source", async () => {
+  const db = new DatabaseSync(":memory:");
+  const kernel = new OpcKernel(db);
+  kernel.decisions.registerHandler("test.low_risk_run", () => ({ dispatchedRun: "should-not-run" }));
+  const unknownCost = await kernel.decisions.propose({
+    dedupeKey: "product:lint-fix:unknown-cost",
+    domain: "product",
+    kind: "minor_maintenance",
+    riskLevel: "low",
+    projectOrAssetRef: "opc-os",
+    title: "没有账本来源的低风险改动",
+    backgroundSummary: "只有估算，没有 cli-ledger 对账。",
+    costEstimateUsd: 0.1,
+    costSource: "unknown",
+    options: [{ id: "go", label: "自动派发修复", outcome: "approved", handlerKey: "test.low_risk_run" }],
+    recommendedOptionId: "go",
+  });
+  assert.equal(unknownCost.status, "pending");
+  assert.equal(unknownCost.autoApproved, false);
+  db.close();
+});
+
 test("DecisionGateway: deduplication, markViewed preserves pending, low-risk auto-approve, redline gate, and deterministic callbacks", async () => {
   const db = new DatabaseSync(":memory:");
   const kernel = new OpcKernel(db);
@@ -85,6 +107,7 @@ test("DecisionGateway: deduplication, markViewed preserves pending, low-risk aut
     title: "自动修复类型导出警告",
     backgroundSummary: "静态检查发现未使用类型导入，风险极低。",
     costEstimateUsd: 0.5,
+    costSource: "ledger",
     options: [
       {
         id: "go",

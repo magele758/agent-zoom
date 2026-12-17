@@ -21,6 +21,8 @@ export type CircuitBreakerReason =
   | "dead_loop_detected"
   | "protected_path_violation";
 
+export type AgentRunCostSource = "ledger" | "unknown";
+
 export type LogStreamKind = "stdout" | "stderr" | "system";
 
 export type AuditStatus = "passed" | "warning" | "blocked";
@@ -101,7 +103,11 @@ export interface AgentRunRecord {
   herdrTerminal?: string | null;
   herdrSpace?: string | null;
   tokenUsed: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
   costUsd: number;
+  costSource: AgentRunCostSource;
   retryCount: number;
   logFilePath: string | null;
   errorSummary: string | null;

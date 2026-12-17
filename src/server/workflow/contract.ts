@@ -7,6 +7,14 @@ import { ApiError } from "../logic.ts";
 const label = z.string().trim().min(1).max(120);
 const prose = z.string().trim().min(1).max(4000);
 const nodeId = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/);
+const sideEffectName = /^(send|pay|distribute|notify)$/i;
+const sideEffectText = /发信|支付|分发/;
+
+export function isSideEffectNode(node: { id: string; title?: string; capability?: string }) {
+  return [node.id, node.capability, node.title].some(value =>
+    Boolean(value && (sideEffectName.test(value) || sideEffectText.test(value))));
+}
+
 const node = z.strictObject({
   id: nodeId,
   kind: z.enum(["implement", "review", "gate"]),
@@ -14,7 +22,10 @@ const node = z.strictObject({
   instruction: prose,
   capability: nodeId.optional(),
   dependsOn: z.array(nodeId).max(12).default([]).transform(ids => [...ids].sort()),
-});
+  budgetUsd: z.number().finite().nonnegative().max(1_000_000).optional(),
+  maxRetries: z.number().int().min(0).max(20).optional(),
+  artifactHash: z.string().trim().min(1).max(128).optional(),
+}).transform(node => node.maxRetries === undefined && isSideEffectNode(node) ? { ...node, maxRetries: 0 } : node);
 export const planSchema = z.strictObject({
   nodes: z.array(node).min(2).max(12),
   acceptance: z.array(nodeId).min(1).max(12),
@@ -57,6 +68,7 @@ export const evidenceSchema = z.strictObject({
   checks: z.array(check).max(12),
   artifacts: z.array(artifact).max(12),
   patch: z.string().max(256_000),
+  command: z.string().trim().max(2000).optional(),
 }).refine(evidence => evidence.outcome === "failed" ||
   (evidence.checks.length > 0 && evidence.checks.every(check => check.exitCode === 0)),
 "成功回执需要通过的检查");
