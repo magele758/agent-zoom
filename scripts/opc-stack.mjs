@@ -4,52 +4,86 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseEnv } from "node:util";
+import { checkPgDependency, formatPgDiagnostic, inspectLocalDockerPostgres } from "./lib/pg-preflight.mjs";
+import { isMainModule } from "./local-services.mjs";
 
 const root = resolve(import.meta.dirname, "..");
-const zoomLocalDir = resolve(process.env.KUNLUN_LOCAL_DIR || join(root, "data", "zoom-local"));
-const serviceFile = join(zoomLocalDir, "service.env");
+const defaultZoomLocalDir = join(root, "data", "zoom-local");
+const zoomLocalDir = resolve(process.env.KUNLUN_LOCAL_DIR || defaultZoomLocalDir);
 const submitFile = join(zoomLocalDir, "submit.env");
 const pidsFile = join(root, "data", "companion-runtime", "pids.json");
+const stderrLimit = 8 * 1024;
 
-function resolveConfiguredPgUrl() {
-  if (process.env.OPC_PG_URL) return process.env.OPC_PG_URL.trim();
-  if (process.env.DATABASE_URL) return process.env.DATABASE_URL.trim();
-  if (existsSync(serviceFile)) {
-    try {
-      const env = parseEnv(readFileSync(serviceFile, "utf8"));
-      return (env.OPC_PG_URL || env.DATABASE_URL || "").trim();
-    } catch {
-      return "";
-    }
+export function resolveConfiguredPgUrl({
+  env = process.env,
+  serviceFile = join(resolve(env.KUNLUN_LOCAL_DIR || defaultZoomLocalDir), "service.env"),
+} = {}) {
+  if (env.OPC_PG_URL) return env.OPC_PG_URL.trim();
+  if (env.DATABASE_URL) return env.DATABASE_URL.trim();
+  try {
+    const serviceEnv = parseEnv(readFileSync(serviceFile, "utf8"));
+    return (serviceEnv.OPC_PG_URL || serviceEnv.DATABASE_URL || "").trim();
+  } catch {
+    return "";
   }
-  return "";
 }
 
-function checkOrStartPostgres(ensureRunning = false) {
-  const pgUrl = resolveConfiguredPgUrl();
-  const container = (process.env.OPC_PG_CONTAINER || "opc-postgres").trim();
+export async function checkOrStartPostgres(ensureRunning = false, {
+  env = process.env,
+  serviceFile,
+  pgUrl = resolveConfiguredPgUrl({ env, serviceFile }),
+  container = (env.OPC_PG_CONTAINER || "opc-postgres").trim(),
+  execFn = spawnSync,
+  timeoutMs = 1500,
+  waitReadyTimeoutMs = 10_000,
+  pollIntervalMs = 250,
+  probeTcp,
+  inspectDockerFn = (options) => inspectLocalDockerPostgres({ ...options, execFn }),
+} = {}) {
   if (!pgUrl) return { enabled: false, container, ready: false };
 
-  const inspect = spawnSync("docker", ["inspect", "-f", "{{.State.Running}}", container], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-  let running = inspect.status === 0 && inspect.stdout.trim() === "true";
+  const checkOptions = { pgUrl, container, timeoutMs, inspectDocker: true, probeTcp, inspectDockerFn };
+  let check = await checkPgDependency(checkOptions);
+  if (!check.configured) return { enabled: false, container, ready: false };
 
-  if (ensureRunning && inspect.status === 0 && !running) {
-    const start = spawnSync("docker", ["start", container], { encoding: "utf8", stdio: "ignore" });
-    running = start.status === 0;
-  }
-
-  let ready = false;
-  if (running) {
-    const readyCheck = spawnSync("docker", ["exec", container, "pg_isready", "-U", "opc", "-d", "opc_os"], {
-      encoding: "utf8",
+  if (!check.ok && ensureRunning && check.docker?.dockerAvailable
+    && check.docker.containerExists && !check.docker.containerRunning) {
+    const deadline = performance.now() + waitReadyTimeoutMs;
+    const started = execFn("docker", ["start", "--", container], {
       stdio: "ignore",
+      timeout: Math.max(1, Math.floor(waitReadyTimeoutMs)),
     });
-    ready = readyCheck.status === 0;
+    if (started.status === 0) {
+      // Docker confirmed the start. Refresh TCP readiness without repeating Docker checks.
+      const runningDocker = { ...check.docker, containerRunning: true, pgReady: undefined };
+      do {
+        check = await checkPgDependency({
+          ...checkOptions,
+          timeoutMs: Math.max(1, Math.min(timeoutMs, deadline - performance.now())),
+          inspectDockerFn: () => runningDocker,
+        });
+        const remainingMs = deadline - performance.now();
+        if (check.ok || remainingMs <= 0) break;
+        await delay(Math.min(pollIntervalMs, remainingMs));
+      } while (performance.now() < deadline);
+      if (!check.ok) {
+        check = { ...check, message: "PostgreSQL 容器已启动，但等待目标 TCP 端口就绪超时。" };
+      }
+    } else {
+      check = { ...check, message: "PostgreSQL 容器启动失败，请检查 Docker 容器状态。" };
+    }
   }
-  return { enabled: true, container, running, ready };
+
+  return {
+    enabled: true,
+    container,
+    endpoint: check.endpoint,
+    running: check.ok || Boolean(check.docker?.containerRunning),
+    ready: check.ok,
+    dockerAvailable: check.ok ? (check.docker?.dockerAvailable ?? true) : Boolean(check.docker?.dockerAvailable),
+    ...(check.ok ? {} : { cause: check.cause, message: check.message, hints: check.hints }),
+    check,
+  };
 }
 
 const usage = `用法: node scripts/opc-stack.mjs <up|status|verify|stop>
@@ -58,9 +92,14 @@ const usage = `用法: node scripts/opc-stack.mjs <up|status|verify|stop>
   verify  执行一次端到端首单商业闭环自检（UTM获客 -> 激活 -> 离线License发码验签 -> DuckDB漏斗）
   stop    停止由 stack 自动拉起的附属后台服务`;
 
-function readSubmit() {
-  if (!existsSync(submitFile)) return null;
-  const env = parseEnv(readFileSync(submitFile, "utf8"));
+function readSubmit(file) {
+  let env;
+  try {
+    env = parseEnv(readFileSync(file, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
   if (!env.WORKFLOW_SUBMIT_TOKEN) return null;
   return {
     origin: env.OPC_URL || env.KUNLUN_URL || "http://127.0.0.1:52328",
@@ -83,38 +122,124 @@ async function api(conn, path, payload) {
   return body;
 }
 
-async function ensureOpcOsRunning() {
-  const existing = readSubmit();
-  if (existing) {
+export async function ensureOpcOsRunning({
+  postgres,
+  zoomLocalDirPath = zoomLocalDir,
+  submitFilePath = join(zoomLocalDirPath, "submit.env"),
+  spawnFn = spawn,
+  fetchFn = fetch,
+  timeoutMs = 25_000,
+  pollIntervalMs = 400,
+  scriptPath = "scripts/zoom-local.mjs",
+} = {}) {
+  async function readHealthyConnection(startupSignal) {
+    const conn = readSubmit(submitFilePath);
+    if (!conn) return null;
+    const healthTimeout = AbortSignal.timeout(1500);
+    const signal = startupSignal ? AbortSignal.any([startupSignal, healthTimeout]) : healthTimeout;
     try {
-      const h = await fetch(new URL("/api/health", existing.origin), { signal: AbortSignal.timeout(1500) });
-      if (h.ok) return existing;
+      const response = await fetchFn(new URL("/api/health", conn.origin), { signal });
+      return response.ok ? conn : null;
     } catch {
-      // Not running yet
+      return null;
     }
   }
-  mkdirSync(zoomLocalDir, { mode: 0o700, recursive: true });
-  const child = spawn(process.execPath, ["scripts/zoom-local.mjs"], {
+
+  const existing = await readHealthyConnection();
+  if (existing) return existing;
+  if (postgres?.enabled && !postgres.ready) {
+    throw new Error(formatPgDiagnostic(postgres.check) || "PostgreSQL 前置探活失败");
+  }
+
+  mkdirSync(zoomLocalDirPath, { mode: 0o700, recursive: true });
+  const child = spawnFn(process.execPath, [scriptPath], {
     cwd: root,
+    env: { ...process.env, KUNLUN_LOCAL_DIR: resolve(zoomLocalDirPath) },
     detached: true,
-    stdio: "ignore",
+    stdio: ["ignore", "ignore", "pipe"],
   });
   child.unref();
 
-  const deadline = Date.now() + 25_000;
-  while (Date.now() < deadline) {
-    const conn = readSubmit();
-    if (conn) {
-      try {
-        const h = await fetch(new URL("/api/health", conn.origin), { signal: AbortSignal.timeout(1500) });
-        if (h.ok) return conn;
-      } catch {
-        // wait
+  const startup = new AbortController();
+  const { signal } = startup;
+  const stderr = child.stderr;
+  let stderrTail = Buffer.alloc(0);
+  function captureStderr(chunk) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    stderrTail = Buffer.concat([stderrTail, bytes.subarray(-stderrLimit)]).subarray(-stderrLimit);
+  }
+  stderr?.on("data", captureStderr);
+
+  let startupTimer;
+  const failed = new Promise((_, reject) => {
+    startupTimer = setTimeout(() => {
+      reject(new Error("启动本机 OPC OS 超时，请检查 npm run opc:start 输出"));
+    }, timeoutMs);
+
+    function reportFailure(message, cause) {
+      if (signal.aborted) return;
+      clearTimeout(startupTimer);
+      startup.abort();
+
+      function rejectWithStderr() {
+        const summary = stderrTail.toString("utf8").trim();
+        reject(new Error(summary ? `${message}\n${summary}` : message, { cause }));
+      }
+
+      if (!stderr || stderr.readableEnded || stderr.destroyed) {
+        rejectWithStderr();
+        return;
+      }
+
+      // The exit event can arrive before the pipe delivers its last bytes.
+      const drainTimer = setTimeout(onDrained, 50);
+      stderr.once("close", onDrained);
+      function onDrained() {
+        clearTimeout(drainTimer);
+        stderr.off("close", onDrained);
+        rejectWithStderr();
       }
     }
-    await delay(400);
+
+    child.once("error", (error) => reportFailure(`启动本机 OPC OS 子进程失败（${error.message}）`, error));
+    child.once("exit", (code, exitSignal) => {
+      if (code === 0) return;
+      const reason = exitSignal ? `信号 ${exitSignal}` : `退出码 ${code}`;
+      reportFailure(`启动本机 OPC OS 子进程提前退出（${reason}）`);
+    });
+  });
+
+  async function waitForHealth() {
+    try {
+      while (!signal.aborted) {
+        const conn = await readHealthyConnection(signal);
+        if (signal.aborted) break;
+        if (conn) return conn;
+        await delay(pollIntervalMs, undefined, { signal });
+      }
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
+    return failed;
   }
-  throw new Error("启动本机 OPC OS 超时，请检查 npm run opc:start 输出");
+
+  let ready = false;
+  try {
+    const conn = await Promise.race([waitForHealth(), failed]);
+    ready = true;
+    return conn;
+  } finally {
+    clearTimeout(startupTimer);
+    startup.abort();
+    stderr?.off("data", captureStderr);
+    if (ready && typeof stderr?.unref === "function") {
+      // Keep draining logs while the CLI finishes, without keeping it alive.
+      stderr.resume();
+      stderr.unref();
+    } else {
+      stderr?.destroy();
+    }
+  }
 }
 
 function connectZoomCli() {
@@ -144,20 +269,19 @@ function stopCompanions() {
   return { stopped };
 }
 
-const cmd = process.argv[2] || "up";
-if (!["up", "status", "verify", "stop"].includes(cmd)) {
-  console.log(usage);
-  process.exit(cmd === "help" || cmd === "--help" ? 0 : 1);
-}
-
-try {
+async function runCli(cmd) {
+  if (!["up", "status", "verify", "stop"].includes(cmd)) {
+    console.log(usage);
+    process.exitCode = cmd === "help" || cmd === "--help" ? 0 : 1;
+    return;
+  }
   if (cmd === "stop") {
     console.log(JSON.stringify(stopCompanions(), null, 2));
-    process.exit(0);
+    return;
   }
 
-  const postgres = checkOrStartPostgres(cmd === "up");
-  const conn = await ensureOpcOsRunning();
+  const postgres = await checkOrStartPostgres(cmd === "up");
+  const conn = await ensureOpcOsRunning({ postgres });
   connectZoomCli();
 
   if (cmd === "up") {
@@ -229,7 +353,13 @@ try {
       ),
     );
   }
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
+}
+
+if (isMainModule(import.meta.url)) {
+  try {
+    await runCli(process.argv[2] || "up");
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }
