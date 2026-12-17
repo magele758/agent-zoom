@@ -89,7 +89,7 @@ function walkDir(absDir, rootDir, out, seen, skipTests) {
 
   let names;
   try {
-    names = fs.readdirSync(absDir);
+    names = fs.readdirSync(absDir).sort();
   } catch {
     return;
   }
@@ -415,18 +415,23 @@ export async function ensureWebBuild(rootDir, options = {}) {
   }
 
   emitLog(logger, `开始前端构建：${freshness.reason}`);
+  const fingerprintBeforeBuild = freshness.fingerprint;
   await Promise.resolve(runBuild());
 
   const dist = verifyDistIntegrity(rootDir);
-  const fingerprint = computeBuildFingerprint(rootDir);
+  const fingerprintAfterBuild = computeBuildFingerprint(rootDir);
   if (!dist.valid) {
     throw new Error(`前端构建完成，但 web/dist 产物仍无效（${dist.reason}）`);
   }
-  writeBuildStamp(rootDir, fingerprint.fingerprint, dist.referencedAssets);
+  if (fingerprintAfterBuild.fingerprint === fingerprintBeforeBuild) {
+    writeBuildStamp(rootDir, fingerprintBeforeBuild, dist.referencedAssets);
+  } else {
+    emitLog(logger, "构建期间检测到源码变更，跳过写入构建戳记以便下次重构建");
+  }
   return {
     built: true,
     skipped: false,
     reason: freshness.reason,
-    fingerprint: fingerprint.fingerprint,
+    fingerprint: fingerprintBeforeBuild,
   };
 }

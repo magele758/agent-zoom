@@ -8,7 +8,7 @@ OPC_REPO_DIR="${OPC_REPO_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 OPC_HEALTH_URL="${OPC_HEALTH_URL:-http://127.0.0.1:52328/api/health}"
 OPC_COMPANIONS_MAX_WAIT_SECS="${OPC_COMPANIONS_MAX_WAIT_SECS:-40}"
 OPC_COMPANIONS_POLL_INTERVAL_SECS="${OPC_COMPANIONS_POLL_INTERVAL_SECS:-2}"
-OPC_CANONICAL_BACKOFF_FILE="${OPC_CANONICAL_BACKOFF_FILE:-${OPC_REPO_DIR}/data/zoom-local/startup-backoff.json}"
+OPC_CANONICAL_BACKOFF_FILE="${OPC_CANONICAL_BACKOFF_FILE:-${KUNLUN_LOCAL_DIR:-${OPC_REPO_DIR}/data/zoom-local}/startup-backoff.json}"
 OPC_STACK_SCRIPT="${OPC_STACK_SCRIPT:-${OPC_REPO_DIR}/scripts/opc-stack.mjs}"
 
 if [[ -z "${OPC_NODE_BIN:-}" ]]; then
@@ -27,8 +27,8 @@ if ! [[ "${OPC_COMPANIONS_MAX_WAIT_SECS}" =~ ^[0-9]+$ ]]; then
   printf '[opc-companions-boot] invalid OPC_COMPANIONS_MAX_WAIT_SECS=%s\n' "${OPC_COMPANIONS_MAX_WAIT_SECS}" >&2
   exit 1
 fi
-if ! [[ "${OPC_COMPANIONS_POLL_INTERVAL_SECS}" =~ ^[0-9]+$ ]]; then
-  printf '[opc-companions-boot] invalid OPC_COMPANIONS_POLL_INTERVAL_SECS=%s\n' "${OPC_COMPANIONS_POLL_INTERVAL_SECS}" >&2
+if ! [[ "${OPC_COMPANIONS_POLL_INTERVAL_SECS}" =~ ^[1-9][0-9]*$ ]]; then
+  printf '[opc-companions-boot] invalid OPC_COMPANIONS_POLL_INTERVAL_SECS=%s (must be integer >= 1)\n' "${OPC_COMPANIONS_POLL_INTERVAL_SECS}" >&2
   exit 1
 fi
 
@@ -196,7 +196,7 @@ while true; do
 
   fail_if_circuit_open
 
-  if "${OPC_CURL_BIN}" -fsS --max-time 2 "${OPC_HEALTH_URL}" >/dev/null 2>&1; then
+  if "${OPC_CURL_BIN}" --noproxy '127.0.0.1,localhost,::1' -fsS --max-time 2 "${OPC_HEALTH_URL}" >/dev/null 2>&1; then
     launch_stack
   fi
 

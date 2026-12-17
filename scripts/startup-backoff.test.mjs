@@ -345,3 +345,14 @@ test("formatCircuitOpenMessage prints the Chinese recovery commands", () => {
   assert.match(custom, /未记录/);
   assert.match(custom, /launchctl kickstart -k gui\/\$\(id -u\)\/local\.example\.opc/);
 });
+
+test("backward clock skew clamps cooldownRemainingMs to maxDelayMs", (t) => {
+  const stateFile = path.join(tempDir(t), "clock-skew.json");
+  const config = { baseDelayMs: 50, maxDelayMs: 200, circuitThreshold: 2, staleResetMs: 10_000 };
+  recordStartupFailure(stateFile, { reason: "f1", now: 10_000, config, supervised: true });
+  recordStartupFailure(stateFile, { reason: "f2", now: 10_050, config, supervised: true });
+  // Simulate backward clock jump (now < prev.lastFailureAt)
+  const skewed = recordStartupFailure(stateFile, { reason: "f3", now: 5_000, config, supervised: true });
+  assert.equal(skewed.alreadyOpenWithinCooldown, true);
+  assert.equal(skewed.cooldownRemainingMs, 200);
+});

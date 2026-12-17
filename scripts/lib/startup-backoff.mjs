@@ -191,9 +191,11 @@ export function recordStartupFailure(stateFile, options = {}) {
   );
   const circuitOpen = consecutiveFailures >= resolved.circuitThreshold;
   const justOpenedCircuit = circuitOpen && !wasOpen;
-  const elapsed = prevLast == null ? Number.POSITIVE_INFINITY : timestamp - prevLast;
+  const elapsed = prevLast == null ? Number.POSITIVE_INFINITY : Math.max(0, timestamp - prevLast);
   const alreadyOpenWithinCooldown = wasOpen && elapsed < resolved.maxDelayMs;
-  const cooldownRemainingMs = alreadyOpenWithinCooldown ? Math.max(0, resolved.maxDelayMs - elapsed) : 0;
+  const cooldownRemainingMs = alreadyOpenWithinCooldown
+    ? Math.min(resolved.maxDelayMs, Math.max(0, resolved.maxDelayMs - elapsed))
+    : 0;
   const firstFailureAt = continuing && Number.isFinite(prev.firstFailureAt) ? prev.firstFailureAt : timestamp;
   const openedAt = circuitOpen
     ? (wasOpen && Number.isFinite(prev?.openedAt) ? prev.openedAt : timestamp)

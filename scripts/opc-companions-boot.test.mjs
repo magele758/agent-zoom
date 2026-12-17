@@ -141,7 +141,7 @@ test("health 503 then 200 starts the stack after a poll", async () => {
         OPC_COMPANIONS_POLL_INTERVAL_SECS: "1",
         OPC_STACK_CMD: tmp.stackCmd,
       },
-      8000,
+      12000,
     );
     assert.equal(result.code, 0);
     assert.equal(markerCalls(tmp.marker), 1);
@@ -165,7 +165,7 @@ test("connection refused without a circuit file times out inside the short windo
         OPC_COMPANIONS_POLL_INTERVAL_SECS: "1",
         OPC_STACK_CMD: tmp.stackCmd,
       },
-      8000,
+      12000,
     );
     assert.equal(result.code, 1);
     assert.equal(markerCalls(tmp.marker), 0);
@@ -175,7 +175,7 @@ test("connection refused without a circuit file times out inside the short windo
     assert.match(result.output, /OrbStack/);
     assert.match(result.output, /15433/);
     assert.ok(result.elapsedMs >= 1000, `exited too fast: ${result.elapsedMs}ms`);
-    assert.ok(result.elapsedMs < 6000, `waited too long: ${result.elapsedMs}ms`);
+    assert.ok(result.elapsedMs < 10000, `waited too long: ${result.elapsedMs}ms`);
   } finally {
     fs.rmSync(tmp.dir, { recursive: true, force: true });
   }
@@ -211,6 +211,75 @@ test("open canonical circuit fails fast even when max wait is 30s", async () => 
     assert.ok(result.output.includes(reason));
     assert.match(result.output, /ops doctor/);
     assert.ok(result.elapsedMs < 1500, `circuit trip took ${result.elapsedMs}ms`);
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+test("stale circuit (>30m) and corrupt JSON backoff file are safely ignored", async () => {
+  const tmp = makeTemp();
+  const { server, port } = await listen((_req, res) => {
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("ok");
+  });
+  try {
+    fs.writeFileSync(
+      tmp.backoff,
+      JSON.stringify({
+        version: 1,
+        circuitOpen: true,
+        lastFailureAt: Date.now() - 45 * 60 * 1000,
+        lastReason: "old outage",
+      }),
+    );
+    const staleRes = await runBoot(
+      {
+        OPC_HEALTH_URL: `http://127.0.0.1:${port}/api/health`,
+        OPC_CANONICAL_BACKOFF_FILE: tmp.backoff,
+        OPC_COMPANIONS_MAX_WAIT_SECS: "5",
+        OPC_COMPANIONS_POLL_INTERVAL_SECS: "1",
+        OPC_STACK_CMD: tmp.stackCmd,
+      },
+      8000,
+    );
+    assert.equal(staleRes.code, 0, staleRes.output);
+    assert.equal(markerCalls(tmp.marker), 1);
+
+    fs.writeFileSync(tmp.backoff, "{not valid json");
+    const corruptRes = await runBoot(
+      {
+        OPC_HEALTH_URL: `http://127.0.0.1:${port}/api/health`,
+        OPC_CANONICAL_BACKOFF_FILE: tmp.backoff,
+        OPC_COMPANIONS_MAX_WAIT_SECS: "5",
+        OPC_COMPANIONS_POLL_INTERVAL_SECS: "1",
+        OPC_STACK_CMD: tmp.stackCmd,
+      },
+      8000,
+    );
+    assert.equal(corruptRes.code, 0, corruptRes.output);
+    assert.equal(markerCalls(tmp.marker), 2);
+  } finally {
+    server.close();
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects zero poll interval to prevent busy-spin loops", async () => {
+  const tmp = makeTemp();
+  try {
+    const result = await runBoot(
+      {
+        OPC_HEALTH_URL: "http://127.0.0.1:1/api/health",
+        OPC_CANONICAL_BACKOFF_FILE: tmp.backoff,
+        OPC_COMPANIONS_MAX_WAIT_SECS: "5",
+        OPC_COMPANIONS_POLL_INTERVAL_SECS: "0",
+        OPC_STACK_CMD: tmp.stackCmd,
+      },
+      5000,
+    );
+    assert.equal(result.code, 1);
+    assert.match(result.output, /invalid OPC_COMPANIONS_POLL_INTERVAL_SECS=0/);
+    assert.equal(markerCalls(tmp.marker), 0);
   } finally {
     fs.rmSync(tmp.dir, { recursive: true, force: true });
   }

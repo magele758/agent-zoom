@@ -154,7 +154,7 @@ export async function ensureOpcOsRunning({
   mkdirSync(zoomLocalDirPath, { mode: 0o700, recursive: true });
   const child = spawnFn(process.execPath, [scriptPath], {
     cwd: root,
-    env: { ...process.env, KUNLUN_LOCAL_DIR: resolve(zoomLocalDirPath) },
+    env: { ...process.env, KUNLUN_LOCAL_DIR: resolve(zoomLocalDirPath), ZOOM_SUPERVISED: "0" },
     detached: true,
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -203,7 +203,15 @@ export async function ensureOpcOsRunning({
 
     child.once("error", (error) => reportFailure(`启动本机 OPC OS 子进程失败（${error.message}）`, error));
     child.once("exit", (code, exitSignal) => {
-      if (code === 0) return;
+      if (code === 0) {
+        // Exit 0 may mean another instance is already running, or a supervised circuit-open exit.
+        void readHealthyConnection(signal).then((conn) => {
+          if (!conn && !signal.aborted) {
+            reportFailure("启动本机 OPC OS 子进程以退出码 0 提前结束，但健康检查未就绪");
+          }
+        });
+        return;
+      }
       const reason = exitSignal ? `信号 ${exitSignal}` : `退出码 ${code}`;
       reportFailure(`启动本机 OPC OS 子进程提前退出（${reason}）`);
     });
