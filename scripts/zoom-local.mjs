@@ -3,11 +3,31 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
+import { checkPgDependency, formatPgDiagnostic } from "./lib/pg-preflight.mjs";
+import {
+  clearBackoffState,
+  formatCircuitOpenMessage,
+  isSupervisedEnvironment,
+  recordStartupFailure,
+  resolveBackoffConfig,
+  waitInterruptible,
+} from "./lib/startup-backoff.mjs";
+import { checkBuildFreshness, ensureWebBuild } from "./lib/web-build-cache.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const directory = resolve(process.env.KUNLUN_LOCAL_DIR || join(root, "data", "zoom-local"));
 const serviceFile = join(directory, "service.env");
 const submitFile = join(directory, "submit.env");
+const backoffStateFile = join(directory, "startup-backoff.json");
+
+function printUsage() {
+  console.log(`用法：npm run opc:start -- [选项]
+  --rebuild, --force-build    强制构建前端（ZOOM_FORCE_BUILD=1 或 OPC_FORCE_BUILD=1）
+  --no-build, --skip-build  产物完整时跳过构建（ZOOM_SKIP_BUILD=1）
+  --check-only, --preflight 检查配置、PostgreSQL 和前端产物
+  --json                    输出 JSON 检查结果
+  --help                    显示用法`);
+}
 
 function readEnv(file) {
   try {
@@ -92,6 +112,67 @@ async function running({ port, origin, token }) {
   }
 }
 
+async function reuseRunningService(local, links) {
+  if (!(await running(local))) return false;
+  clearBackoffState(backoffStateFile);
+  console.log(links + "\n当前OPC OS已在运行");
+  return true;
+}
+
+function reportPreflight(local, pg, { force, json }) {
+  const build = checkBuildFreshness(root, { force });
+  if (json) {
+    console.log(JSON.stringify({ ok: pg.ok, config: { ok: true, origin: local.origin, serviceFile, submitFile }, pg, build }));
+    return;
+  }
+  console.log(`本机配置有效（${local.origin}）`);
+  if (!pg.ok) console.error(formatPgDiagnostic(pg));
+  else console.log(pg.configured ? "PostgreSQL 前置探活通过" : "未配置 PostgreSQL，将使用本机 SQLite");
+  console.log(`前端${build.needsBuild ? "需要构建" : "产物已是最新"}（${build.reason}）`);
+}
+
+async function waitForRetry(ms) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  process.once("SIGINT", abort);
+  process.once("SIGTERM", abort);
+  try {
+    return await waitInterruptible(ms, controller.signal);
+  } finally {
+    process.removeListener("SIGINT", abort);
+    process.removeListener("SIGTERM", abort);
+  }
+}
+
+async function handlePgFailure(pgCheck, pgOptions) {
+  console.error(formatPgDiagnostic(pgCheck));
+  const supervised = isSupervisedEnvironment();
+  const backoff = resolveBackoffConfig();
+  const failure = recordStartupFailure(backoffStateFile, {
+    reason: pgCheck.message,
+    config: backoff,
+    supervised,
+  });
+  if (!supervised) return 1;
+  if (failure.state.circuitOpen) {
+    if (failure.alreadyOpenWithinCooldown) await waitForRetry(failure.cooldownRemainingMs);
+    console.error(formatCircuitOpenMessage({ state: failure.state, threshold: backoff.circuitThreshold }));
+    return failure.recommendedExitCode;
+  }
+
+  console.error(`启动退避：等待 ${failure.delayMs / 1000} 秒后重新检查 PostgreSQL。`);
+  if ((await waitForRetry(failure.delayMs)).aborted) return 0;
+  const retry = await checkPgDependency(pgOptions);
+  if (!retry.ok) {
+    console.error(formatPgDiagnostic(retry));
+    return 1;
+  }
+
+  clearBackoffState(backoffStateFile);
+  console.log("PostgreSQL 已恢复，继续启动 OPC OS。");
+  return null;
+}
+
 function workflowConfig(service) {
   if (process.env.OPC_WORKFLOW_CONFIG) return resolve(process.env.OPC_WORKFLOW_CONFIG);
   if (service.WORKFLOW_CONFIG) return service.WORKFLOW_CONFIG;
@@ -106,21 +187,8 @@ function workflowConfig(service) {
   console.log("旧演示目录不可用，执行器已暂停。");
 }
 
-async function start() {
-  process.chdir(root);
-  const local = config();
-  const links = "全局看板 " + local.origin + "/\nAgent Home 群聊 " + local.origin + "/#home-room\n项目目录 " + local.origin + "/#projects";
-  if (await running(local)) {
-    console.log(links + "\n当前OPC OS已在运行");
-    return;
-  }
-  execFileSync("npm", ["run", "build"], { cwd: root, stdio: ["ignore", "pipe", "inherit"] });
-  if (await running(local)) {
-    console.log(links + "\n当前OPC OS已在运行");
-    return;
-  }
+async function loadService(local, pgUrl, links) {
   const { service } = local;
-  const pgUrl = process.env.OPC_PG_URL || process.env.DATABASE_URL || service.OPC_PG_URL || service.DATABASE_URL;
   const passthroughKeys = [
     "OPC_FEISHU_WEBHOOK_URL",
     "OPC_MOBILE_BASE_URL",
@@ -161,9 +229,70 @@ async function start() {
   await import("../src/server/index.ts");
 }
 
-try {
-  await start();
-} catch (error) {
-  console.error(error.message);
-  process.exitCode = 1;
+async function start(options) {
+  process.chdir(root);
+  const local = config();
+  const { origin, service } = local;
+  const links = `全局看板 ${origin}/\nAgent Home 群聊 ${origin}/#home-room\n项目目录 ${origin}/#projects`;
+  if (!options.checkOnly && await reuseRunningService(local, links)) return 0;
+
+  const pgUrl = process.env.OPC_PG_URL || process.env.DATABASE_URL || service.OPC_PG_URL || service.DATABASE_URL;
+  const container = process.env.OPC_PG_CONTAINER || service.OPC_PG_CONTAINER || "opc-postgres";
+  const pgOptions = { pgUrl, container };
+  const pgCheck = pgUrl ? await checkPgDependency(pgOptions) : { configured: false, ok: true };
+  if (options.checkOnly) {
+    reportPreflight(local, pgCheck, options);
+    return pgCheck.ok ? 0 : 1;
+  }
+  if (!pgCheck.ok) {
+    const exitCode = await handlePgFailure(pgCheck, pgOptions);
+    if (exitCode !== null) return exitCode;
+  }
+
+  const build = await ensureWebBuild(root, {
+    force: options.force,
+    skipBuild: options.skipBuild,
+    logger: message => console.log(message),
+    runBuild: () => execFileSync("npm", ["run", "build"], { cwd: root, stdio: ["ignore", "pipe", "inherit"] }),
+  });
+  if (build.reason === "skip_flag") console.log("跳过前端构建：已指定跳过，且前端产物完整。");
+  if (await reuseRunningService(local, links)) return 0;
+
+  try {
+    await loadService(local, pgUrl, links);
+  } catch (error) {
+    const reason = "服务加载或初始化失败";
+    const detail = String(error?.message ?? error).replace(/postgres(?:ql)?:\/\/[^\s"'<>]+/gi, "[PostgreSQL URL]");
+    let message = `OPC OS ${reason}：${detail}\n`;
+    try {
+      recordStartupFailure(backoffStateFile, { reason, config: resolveBackoffConfig() });
+    } catch (stateError) {
+      message += `无法记录启动失败：${stateError.message}\n`;
+    }
+    // A failed import may have already opened a listener or another active handle.
+    await new Promise(resolve => process.stderr.write(message, resolve));
+    process.exit(1);
+  }
+  clearBackoffState(backoffStateFile);
+  return 0;
+}
+
+const args = new Set(process.argv.slice(2));
+if (args.has("--help")) {
+  printUsage();
+} else {
+  const options = {
+    checkOnly: args.has("--check-only") || args.has("--preflight"),
+    json: args.has("--json"),
+    force: args.has("--rebuild") || args.has("--force-build") ||
+      process.env.ZOOM_FORCE_BUILD === "1" || process.env.OPC_FORCE_BUILD === "1",
+    skipBuild: args.has("--no-build") || args.has("--skip-build") || process.env.ZOOM_SKIP_BUILD === "1",
+  };
+  try {
+    process.exitCode = await start(options);
+  } catch (error) {
+    if (options.checkOnly && options.json) console.log(JSON.stringify({ ok: false, error: error.message }));
+    else console.error(error.message);
+    process.exitCode = 1;
+  }
 }
