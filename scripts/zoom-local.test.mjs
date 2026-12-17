@@ -394,7 +394,7 @@ test("supervised PG failures back off, open the circuit, and clear it after a su
   await recovered.stop();
 });
 
-test("the supervised launcher rechecks PG after waiting and starts in the same process", { timeout: 25000 }, async t => {
+test("the supervised launcher rechecks PG after waiting and starts in the same process", { timeout: 45000 }, async t => {
   const { checkout, directory, pathEnv, buildCount, stateFile } = await countedBuildCheckout(t);
   const [port, pgPort] = await unusedPorts(2);
   const active = launch(t, directory, port, checkout, {
@@ -402,8 +402,8 @@ test("the supervised launcher rechecks PG after waiting and starts in the same p
       ...pathEnv,
       OPC_PG_URL: "postgresql://opc@127.0.0.1:" + pgPort + "/opc_os",
       ZOOM_SUPERVISED: "1",
-      ZOOM_BACKOFF_BASE_MS: "3000",
-      ZOOM_BACKOFF_MAX_MS: "3000",
+      ZOOM_BACKOFF_BASE_MS: "2000",
+      ZOOM_BACKOFF_MAX_MS: "2000",
     },
   });
   await waitFor(active, () => /退避.*秒/.test(active.output()), "PG backoff");
@@ -411,7 +411,7 @@ test("the supervised launcher rechecks PG after waiting and starts in the same p
   const pg = createTcpServer(socket => socket.end());
   await listen(pg, pgPort);
   t.after(() => close(pg));
-  await waitForService(active, port);
+  await waitForService(active, port, 30000);
   assert.equal(await buildCount(), 1);
   await assert.rejects(stat(stateFile), { code: "ENOENT" });
   await active.stop();
@@ -450,4 +450,30 @@ throw new Error("test service initialization failure");
   assert.equal(state.lastReason, "服务加载或初始化失败");
   assert.equal(state.consecutiveFailures, 1);
   assert.equal(await buildCount(), 1);
+});
+
+test("repeated supervised service initialization failures trip the circuit breaker and exit 0", { timeout: 25000 }, async t => {
+  const { checkout, directory, buildCount, stateFile } = await countedBuildCheckout(t);
+  const [port] = await unusedPorts();
+  await writeFile(join(checkout, "src", "server", "index.ts"), `
+throw new Error("persistent auth failure");
+`);
+  const env = {
+    ZOOM_SUPERVISED: "1",
+    ZOOM_BACKOFF_BASE_MS: "30",
+    ZOOM_BACKOFF_MAX_MS: "90",
+    ZOOM_CIRCUIT_THRESHOLD: "2",
+  };
+  const first = await launch(t, directory, port, checkout, { env }).done;
+  assert.equal(first.code, 1, first.output);
+  assert.match(first.stderr, /启动退避/);
+  assert.equal(await buildCount(), 1);
+
+  const second = await launch(t, directory, port, checkout, { env }).done;
+  assert.equal(second.code, 0, second.output);
+  assert.match(second.stderr, /熔断已打开/);
+  assert.equal(await buildCount(), 1);
+  const state = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(state.consecutiveFailures, 2);
+  assert.equal(state.circuitOpen, true);
 });

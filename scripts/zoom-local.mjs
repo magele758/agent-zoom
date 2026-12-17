@@ -263,15 +263,29 @@ async function start(options) {
   } catch (error) {
     const reason = "服务加载或初始化失败";
     const detail = String(error?.message ?? error).replace(/postgres(?:ql)?:\/\/[^\s"'<>]+/gi, "[PostgreSQL URL]");
+    const supervised = isSupervisedEnvironment();
+    const backoff = resolveBackoffConfig();
     let message = `OPC OS ${reason}：${detail}\n`;
+    let exitCode = 1;
+    let failure;
     try {
-      recordStartupFailure(backoffStateFile, { reason, config: resolveBackoffConfig() });
+      failure = recordStartupFailure(backoffStateFile, { reason, config: backoff, supervised });
+      if (supervised && failure.state.circuitOpen) {
+        if (failure.alreadyOpenWithinCooldown) await waitForRetry(failure.cooldownRemainingMs);
+        message += `${formatCircuitOpenMessage({ state: failure.state, threshold: backoff.circuitThreshold })}\n`;
+        exitCode = failure.recommendedExitCode;
+      } else if (supervised) {
+        message += `启动退避：等待 ${failure.delayMs / 1000} 秒后退出供守护进程重试。\n`;
+      }
     } catch (stateError) {
       message += `无法记录启动失败：${stateError.message}\n`;
     }
     // A failed import may have already opened a listener or another active handle.
     await new Promise(resolve => process.stderr.write(message, resolve));
-    process.exit(1);
+    if (supervised && failure && !failure.state.circuitOpen) {
+      if ((await waitForRetry(failure.delayMs)).aborted) exitCode = 0;
+    }
+    process.exit(exitCode);
   }
   clearBackoffState(backoffStateFile);
   return 0;

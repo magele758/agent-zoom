@@ -40,6 +40,6 @@ node scripts/desktop-inbox.mjs reply --thread <threadId> --file /tmp/reply.json
 
 本次已配置当前用户的两个 launchd 服务 `local.ppeng.agent-chatroom.server` 和 `local.ppeng.agent-chatroom.web`，均仅监听 `127.0.0.1`。登录时启动，进程退出后重启；日志在 `data/service-logs/`。已实际终止后端验证恢复，待处理消息仍保留。
 
-`node scripts/local-services.mjs --stop` 停止并停用登录启动；`node scripts/local-services.mjs` 重新启用。修改源代码后先 `npm run build`，再运行启动脚本重启两个服务。常驻服务使用构建后的前端；运行 `npm run dev` 前要先停止常驻服务，否则端口冲突。
+`node scripts/local-services.mjs --stop` 停止并停用登录启动；`node scripts/local-services.mjs` 重新启用；`--dry-run` 仅打印将生成的 plist，`--render-only` 仅写入静态 plist 而不调用 `launchctl bootstrap`，`--profile chatroom|opc-os|all` 可选择生成范围。常驻守护统一使用 `KeepAlive.SuccessfulExit=false` 与 `ThrottleInterval>=30`（默认 60 秒），`opc-os.companions` 为 oneshot（`KeepAlive=false`），配合 `zoom-local.mjs` 的受监督退避熔断避免依赖离线时死循环。修改源代码后运行 `npm run build`（或 `npm run opc:start -- --rebuild`）再重启服务；运行 `npm run dev` 前要先停止常驻服务，否则端口冲突。
 
 launchd 只能恢复频道服务，不能代替桌面应用运行，也不会使休眠电脑继续回复。
