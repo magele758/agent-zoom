@@ -42,7 +42,7 @@ npm run dev
 
 「会话与仓库索引」每 15 秒扫描本机活跃 coding agent 会话并聚合 GitHub 与本地 Git/Worktree 仓库。「委派台」设置具名 coding agent 或 Agent Home Bot 的默认办理方式。普通答复回原任务，需本人批准的事项带着证据进入 Zoom。[委派与页面流转](docs/product/flows.html#delegation)
 
-一键拉起 OPC OS 本体、自动启动商业/分析伴生服务并纳管公司 7 层全景可运行 `npm run opc:up`（查看状态 `npm run opc:stack -- status`，执行端到端首单商业闭环自检 `npm run opc:verify`，停止附属服务 `npm run opc:stack -- stop`）。若仅启动本机持久项目库，运行 `npm run opc:start`（或 `npm run zoom:local`）打开打印的地址。使用「项目目录」可以从一个空项目开始，或用 `opc-os project sync owner/repo --product 产品名` 同步 GitHub 公开仓库的维护记录，也可用 `opc-os commercial overview|bootstrap|ensure|closed-loop|sync-analytics|playbook <模板ID>` 直接操控商业闭环。第一次接入这个本机服务时运行 `opc-os connect data/zoom-local/submit.env`。
+一键拉起 OPC OS 本体、自动启动商业/分析伴生服务并纳管公司 7 层全景可运行 `npm run opc:up`（查看状态 `npm run opc:stack -- status`，执行端到端首单商业闭环自检 `npm run opc:verify`，停止附属服务 `npm run opc:stack -- stop`）。若仅启动本机持久项目库，运行 `npm run opc:start`（或 `npm run zoom:local`）打开打印的地址；启动前会自动校验 PostgreSQL 依赖连通性与前端构建产物新鲜度（源码未变且产物完整时跳过 Vite 构建），并支持 `--check-only` / `--preflight`（可配 `--json`）只做预检、`--rebuild` / `ZOOM_FORCE_BUILD=1` 强制重构建、`--no-build` 跳过构建。使用「项目目录」可以从一个空项目开始，或用 `opc-os project sync owner/repo --product 产品名` 同步 GitHub 公开仓库的维护记录，也可用 `opc-os commercial overview|bootstrap|ensure|closed-loop|sync-analytics|playbook <模板ID>` 直接操控商业闭环。第一次接入这个本机服务时运行 `opc-os connect data/zoom-local/submit.env`。
 
 要让这个本机实例接管 Herdr 执行，可在 `data/zoom-local/service.env` 中设置 `WORKFLOW_CONFIG` 指向正式仓库的执行配置，再重新启动服务。[Herdr 项目配置](docs/WORKFLOW_UPGRADE.md)
 
