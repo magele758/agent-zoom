@@ -197,7 +197,8 @@ export type DeploymentStatus =
   | "deploying"
   | "deployed"
   | "rolled_back"
-  | "failed";
+  | "failed"
+  | "skipped";
 
 export interface DeploymentLogEntry {
   at: string;
@@ -260,6 +261,9 @@ export interface HeatmapProjectRow {
   cumulativeLossUsd: number;
   killSwitchAlert: boolean;
   killSwitch: KillSwitchRecord | null;
+  acceptedUsd?: number;
+  sunkUsd?: number;
+  costLabel?: string | null; // "成本未知" when every agent cost is unknown
 }
 
 export interface CommercialHeatmap {

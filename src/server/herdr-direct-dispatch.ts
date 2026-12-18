@@ -129,6 +129,13 @@ export interface DirectDispatchDeps {
   herdrAppBin?: string;
   callbackBaseUrl?: string;
   tabCleanupGraceMs?: number;
+  resolveAssetVerifyCommand?: (project: string) => string | null;
+  checkAdmission?: (
+    project: string,
+    opts?: { isEmergencyBug?: boolean },
+  ) => { allowed: boolean; code?: string; reason?: string };
+  ledgerSpendUsd?: (project: string) => { ledgerUsd: number; capUsd: number };
+  onBudgetExceeded?: (info: { project: string; title: string; ledgerUsd: number; capUsd: number }) => void;
   onTaskFinished?: (taskId: string, task: PlanningTask) => Promise<void> | void;
   onLifecycleEvent?: (
     event: "task_pr_open" | "task_failed" | "task_awaiting_closeout",
@@ -535,7 +542,7 @@ function normalizeDeliveryPolicyInput(
   const taskCloseout: HerdrCloseoutMode = herdrFlow.closeout ?? "auto";
   let closeoutMode: DeliveryCloseoutMode =
     raw.closeoutMode ??
-    (raw.protectedRepo ? "open_pr" : raw.autoPush ? "auto_merge_push" : "auto_merge");
+    (raw.protectedRepo ? "open_pr" : raw.autoPush ? "auto_merge_push" : "manual");
   let source: EffectiveDeliveryPolicy["source"] = raw.source ?? "global";
 
   if (taskCloseout !== "auto") {
@@ -561,6 +568,20 @@ function normalizeDeliveryPolicyInput(
     fallbackAuditOnError: raw.fallbackAuditOnError ?? true,
     autoCleanupHerdrTab: raw.autoCleanupHerdrTab ?? true,
     source,
+  };
+}
+
+/** Asset-registered verify commands are the only authority for auto merge. */
+export function downgradeCloseoutWithoutVerify<T extends { closeoutMode: string; protectedRepo: boolean; autoPush: boolean }>(
+  policy: T,
+  registeredCommand: string,
+): T {
+  if (registeredCommand.trim()) return policy;
+  if (policy.closeoutMode !== "auto_merge" && policy.closeoutMode !== "auto_merge_push") return policy;
+  return {
+    ...policy,
+    closeoutMode: policy.protectedRepo ? "open_pr" : "manual",
+    autoPush: false,
   };
 }
 
@@ -1071,6 +1092,30 @@ export class HerdrDirectDispatchService {
       "/Applications/Herdr.app/Contents/MacOS/Herdr",
       enrichedPath,
     );
+  }
+
+  private registeredVerify(
+    task: Pick<PlanningTask, "project" | "verifyCommand">,
+    flow?: HerdrFlowDispatchParams | null,
+  ): { command: string; conflict: boolean } {
+    const asset = this.deps.resolveAssetVerifyCommand?.(task.project)?.trim() ?? "";
+    const taskVerify = task.verifyCommand?.trim() ?? "";
+    const requested = flow?.verify?.trim() ?? "";
+    const command = asset || taskVerify;
+    const conflict = Boolean(
+      (asset && taskVerify && asset !== taskVerify) ||
+      (command && requested && requested !== command),
+    );
+    return { command, conflict };
+  }
+
+  private gatedDeliveryPolicy(
+    task: Pick<PlanningTask, "project" | "verifyCommand">,
+    herdrFlow: HerdrFlowDispatchParams,
+    fallbackProtected = false,
+  ): EffectiveDeliveryPolicy {
+    const policy = this.resolveEffectivePolicy(task.project, herdrFlow, fallbackProtected);
+    return downgradeCloseoutWithoutVerify(policy, this.registeredVerify(task, herdrFlow).command);
   }
 
   private resolveEffectivePolicy(
@@ -1614,6 +1659,22 @@ export class HerdrDirectDispatchService {
 
   private async dispatchTaskOnce(taskId: string, opts?: DirectDispatchOptions): Promise<DirectDispatchResult> {
     const task = this.deps.taskPlanning.getTask(taskId);
+    const emergency = task.type === "bug" && task.priority >= 9;
+    const admission = this.deps.checkAdmission?.(task.project, { isEmergencyBug: emergency });
+    if (admission && !admission.allowed) {
+      throw new ApiError(409, admission.code ?? "mainline_frozen", admission.reason ?? "主线冻结，拒绝派发");
+    }
+    const spend = this.deps.ledgerSpendUsd?.(task.project);
+    if (spend && spend.ledgerUsd > spend.capUsd) {
+      const reason = `累计账本费用 $${spend.ledgerUsd.toFixed(4)} 超过上限 $${spend.capUsd.toFixed(4)}，已拒绝新的派发`;
+      this.deps.onBudgetExceeded?.({
+        project: task.project,
+        title: task.title,
+        ledgerUsd: spend.ledgerUsd,
+        capUsd: spend.capUsd,
+      });
+      throw new ApiError(409, "budget_exceeded", reason);
+    }
     const pipeMeta = extractTaskPipelineMetadata(task.metadata, task.sourceRef);
     if (opts?.expectedWorkspace) this.requireWorkspace(taskId, opts.expectedWorkspace);
     const queued = pipeMeta.directDispatch?.status === "queued" ? pipeMeta.directDispatch : null;
@@ -2248,8 +2309,8 @@ export class HerdrDirectDispatchService {
       }
     }
 
-    const effectivePolicy = this.resolveEffectivePolicy(
-      task.project,
+    const effectivePolicy = this.gatedDeliveryPolicy(
+      task,
       direct.herdrFlowParams ?? pipe.herdrFlow ?? {},
       Boolean(pipe.protectedRepo),
     );
@@ -2741,11 +2802,12 @@ export class HerdrDirectDispatchService {
       const validRepoPath = Boolean(repoPath && isAbsolute(repoPath) && existsSync(repoPath));
       const pendingTarget = ppeng && effectiveRunId && validRepoPath ? readPpengGateCloseoutTarget(repoPath, effectiveRunId) : null;
 
-      const policy = this.resolveEffectivePolicy(
-        task.project,
-        direct.herdrFlowParams ?? pipe.herdrFlow ?? {},
-        Boolean(pipe.protectedRepo),
-      );
+      const closeoutFlow = direct.herdrFlowParams ?? pipe.herdrFlow ?? {};
+      const registered = this.registeredVerify(task, closeoutFlow);
+      if (registered.conflict) {
+        throw new ApiError(409, "verify_command_conflict", "请求中的验收命令与资产档案登记不一致");
+      }
+      const policy = this.gatedDeliveryPolicy(task, closeoutFlow, Boolean(pipe.protectedRepo));
       const env = this.enrichedEnv();
       const enrichedPath = env.PATH ?? "";
       const isProtected = policy.protectedRepo || policy.closeoutMode === "open_pr";
@@ -2804,7 +2866,7 @@ export class HerdrDirectDispatchService {
 
       const pendingGitBefore = pendingTarget ? await this.inspectGitState(pendingTarget.cwd, true) : null;
       if (pendingTarget && (pendingGitBefore?.headSha !== evaluatedSha || pendingGitBefore?.dirtyFiles.length)) rejectChangedTarget();
-      const verifyCmd = directVerifyCommand(direct.herdrFlowParams?.verify, task.verifyCommand, policy.defaultVerifyCommand);
+      const verifyCmd = registered.command || policy.defaultVerifyCommand?.trim() || "";
       let verified = false;
       let verifyOutput: string | null = null;
 
@@ -3475,8 +3537,8 @@ export class HerdrDirectDispatchService {
       };
     }
 
-    const effectivePolicy = this.resolveEffectivePolicy(
-      task.project,
+    const effectivePolicy = this.gatedDeliveryPolicy(
+      task,
       direct.herdrFlowParams ?? pipe.herdrFlow ?? {},
       Boolean(pipe.protectedRepo),
     );

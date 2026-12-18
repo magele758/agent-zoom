@@ -14,6 +14,7 @@ import {
   type HubDiagnostic,
   type HubToolUsage,
   type ManualPlan,
+  type ProjectRunCostSplit,
   type ResourceDepartmentIndex,
 } from "../resource-department-types.ts";
 import { ApiError } from "./logic.ts";
@@ -526,6 +527,71 @@ function runHubQuota(executable: string, directory: string): Promise<void> {
   });
 }
 
+const ACCEPTED_RUN_STATUSES = new Set(["completed", "pr_open"]);
+
+function round4(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
+export function splitRunCosts(runs: Array<{
+  project: string;
+  status: string;
+  costUsd: number;
+  costSource?: "ledger" | "unknown" | string | null;
+  verificationPassed?: boolean | null;
+}>): ProjectRunCostSplit[] {
+  const byProject = new Map<string, { acceptedUsd: number; sunkUsd: number; sawLedger: boolean }>();
+  for (const run of runs) {
+    const bucket = byProject.get(run.project) ?? { acceptedUsd: 0, sunkUsd: 0, sawLedger: false };
+    if (run.costSource === "ledger") {
+      bucket.sawLedger = true;
+      const usd = Number.isFinite(run.costUsd) ? run.costUsd : 0;
+      const accepted = run.verificationPassed === true && ACCEPTED_RUN_STATUSES.has(run.status);
+      if (accepted) bucket.acceptedUsd += usd;
+      else bucket.sunkUsd += usd;
+    }
+    byProject.set(run.project, bucket);
+  }
+  return [...byProject.entries()]
+    .map(([project, bucket]) => ({
+      project,
+      acceptedUsd: round4(bucket.acceptedUsd),
+      sunkUsd: round4(bucket.sunkUsd),
+      costLabel: bucket.sawLedger ? null : "成本未知",
+    }))
+    .sort((a, b) => (a.project < b.project ? -1 : a.project > b.project ? 1 : 0));
+}
+
+function verificationPassedFlag(raw: unknown): boolean | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const passed = (parsed as { passed?: unknown }).passed;
+    return typeof passed === "boolean" ? passed : null;
+  } catch {
+    return null;
+  }
+}
+
+function readProjectRunCosts(db: DatabaseSync): ProjectRunCostSplit[] | undefined {
+  if (!hasTable(db, "opc_agent_runs")) return undefined;
+  try {
+    const rows = db.prepare(
+      "SELECT project, status, cost_usd, cost_source, verification_json FROM opc_agent_runs",
+    ).all() as Array<Record<string, unknown>>;
+    return splitRunCosts(rows.map(row => ({
+      project: row.project == null ? "" : String(row.project),
+      status: row.status == null ? "" : String(row.status),
+      costUsd: typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) ? row.cost_usd : 0,
+      costSource: row.cost_source == null ? null : String(row.cost_source),
+      verificationPassed: verificationPassedFlag(row.verification_json),
+    })));
+  } catch {
+    return undefined;
+  }
+}
+
 export function registerResourceDepartmentRoutes(app: Hono, db: DatabaseSync, user: (c: Context) => unknown,
   directory = join(homedir(), ".agent-hub")) {
   const store = new ResourcePlanStore(db);
@@ -557,7 +623,13 @@ export function registerResourceDepartmentRoutes(app: Hono, db: DatabaseSync, us
     user(c);
     c.header("Cache-Control", "no-store");
     const hub = await readHubResourcesWithLiveAuthAsync(path);
-    return c.json({ plans: store.list(), hub, canCollect: canCollect() } satisfies ResourceDepartmentIndex);
+    const projectCosts = readProjectRunCosts(db);
+    return c.json({
+      plans: store.list(),
+      hub,
+      canCollect: canCollect(),
+      ...(projectCosts ? { projectCosts } : {}),
+    } satisfies ResourceDepartmentIndex);
   });
   app.post(`${base}/collect`, async c => {
     user(c);

@@ -7,6 +7,9 @@ export type WorkflowNode = {
   instruction: string;
   capability?: string;
   dependsOn: string[];
+  budgetUsd?: number;
+  maxRetries?: number;
+  artifactHash?: string;
 };
 
 export type WorkflowPlan = { nodes: WorkflowNode[]; acceptance: string[] };
@@ -53,6 +56,7 @@ export type WorkflowEvidence = {
   checks: Array<{ name: string; exitCode: number; output: string }>;
   artifacts: Array<{ name: string; content: string }>;
   patch: string;
+  command?: string;
 };
 export type WorkflowAttempt = {
   id: string;
@@ -65,6 +69,11 @@ export type WorkflowAttempt = {
   terminal?: string;
   problem?: string;
   evidence?: WorkflowEvidence;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+  costSource?: "ledger" | "unknown";
 };
 export type WorkflowEvent = {
   at: string;

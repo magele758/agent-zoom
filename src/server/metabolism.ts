@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Context, Hono } from "hono";
@@ -76,6 +77,9 @@ export interface MetabolismHooks {
   ) => Promise<{ createdNodes: number; semanticEdges: number }>;
   findDormantMemories?: (vector: number[], queryText: string, limit: number) => DormantMemoryHit[];
   readAgentCostsByProjectMonth?: (months: string[]) => Record<string, Record<string, number>>;
+  readRunCostSplit?: (
+    months: string[],
+  ) => Record<string, Record<string, { acceptedUsd: number; sunkUsd: number; unknown: boolean }>>;
   postAlertToZoom?: (input: {
     folder: string;
     title: string;
@@ -161,6 +165,7 @@ const distributionSchema = z.object({
   content: z.string().trim().min(1, "请输入正文内容").max(40_000),
   channels: z.array(z.enum(distributionChannels)).min(1, "至少勾选一个分发渠道").max(10),
   sourceRef: z.string().trim().max(500).optional().default(""),
+  idempotencyKey: z.string().trim().max(120).optional(),
 });
 
 const deploymentSchema = z.object({
@@ -234,6 +239,45 @@ export function recentMonthLabels(count: number, now = new Date()): string[] {
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function assertPaymentNotYetPaid(status: string): void {
+  if (status === "paid") {
+    throw new ApiError(409, "payment_callback_conflict", "重复的支付回调");
+  }
+}
+
+function distributionContentKey(input: {
+  title: string;
+  content: string;
+  channels: string[];
+  sourceRef: string;
+}): string {
+  const canonical = JSON.stringify({
+    title: input.title,
+    content: input.content,
+    channels: [...new Set(input.channels)].sort(),
+    sourceRef: input.sourceRef,
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+function runDeployCommand(command: string): { exitCode: number; stderr: string } {
+  try {
+    execFileSync("/bin/sh", ["-lc", command], {
+      cwd: process.cwd(),
+      timeout: 20_000,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { exitCode: 0, stderr: "" };
+  } catch (err) {
+    const error = err as { status?: number | null; stderr?: string | Buffer; message?: string };
+    const stderrRaw = error.stderr ?? error.message ?? "";
+    const stderr = String(stderrRaw).trim().slice(0, 800);
+    const exitCode = typeof error.status === "number" ? error.status : 1;
+    return { exitCode, stderr };
+  }
 }
 
 function round4(n: number): number {
@@ -1016,7 +1060,7 @@ function mapDeployment(row: DeploymentRow): DeploymentRecord {
     deployCommand: row.deploy_command,
     version: row.version,
     envVars: safeJsonParse<Record<string, string>>(row.env_vars, {}),
-    status: (["configured", "deploying", "deployed", "rolled_back", "failed"].includes(row.status)
+    status: (["configured", "deploying", "deployed", "rolled_back", "failed", "skipped"].includes(row.status)
       ? row.status
       : "configured") as DeploymentStatus,
     logs: safeJsonParse<DeploymentLogEntry[]>(row.logs, []),
@@ -1183,7 +1227,8 @@ export class MetabolismStore {
         adapted_payload TEXT NOT NULL,
         status TEXT NOT NULL,
         results TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        idempotency_key TEXT
       );
 
       CREATE TABLE IF NOT EXISTS opc_deployments (
@@ -1224,6 +1269,22 @@ export class MetabolismStore {
       );
       CREATE INDEX IF NOT EXISTS idx_opc_monthly_costs_pm ON opc_monthly_costs(project, month);
     `);
+    this.ensureDistributionIdempotencyColumn();
+  }
+
+  private ensureDistributionIdempotencyColumn(): void {
+    const cols = this.db.prepare("PRAGMA table_info(opc_distributions)").all() as Array<{ name?: string }>;
+    if (!cols.some((col) => col.name === "idempotency_key")) {
+      try {
+        this.db.exec("ALTER TABLE opc_distributions ADD COLUMN idempotency_key TEXT");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!/duplicate column/i.test(message)) throw err;
+      }
+    }
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_opc_distributions_idempotency ON opc_distributions(idempotency_key) WHERE idempotency_key IS NOT NULL",
+    );
   }
 
   private hasTable(tableName: string): boolean {
@@ -2170,6 +2231,7 @@ ${input.rawText.slice(0, 4000)}`,
       if (!row) {
         return { success: false, message: "Order not found" };
       }
+      assertPaymentNotYetPaid(row.status);
 
       const transactionId =
         String(payload.open_order_id ?? payload.transaction_id ?? "").trim() ||
@@ -2351,6 +2413,7 @@ ${input.rawText.slice(0, 4000)}`,
       if (!row) {
         return { success: false, message: "Order not found" };
       }
+      assertPaymentNotYetPaid(row.status);
 
       const transactionId =
         String(
@@ -2413,6 +2476,26 @@ ${input.rawText.slice(0, 4000)}`,
   async distributeContent(rawInput: unknown): Promise<DistributionRecord> {
     const input = parseOrThrow(distributionSchema, rawInput, "distribution_input");
     const uniqueChannels = [...new Set(input.channels)];
+    const channelsJson = JSON.stringify(uniqueChannels);
+    const providedKey = input.idempotencyKey?.trim() ?? "";
+    const storedKey = providedKey || distributionContentKey({
+      title: input.title,
+      content: input.content,
+      channels: uniqueChannels,
+      sourceRef: input.sourceRef,
+    });
+    const samePayload = this.db
+      .prepare(
+        "SELECT id FROM opc_distributions WHERE title=? AND source_ref=? AND channels=? LIMIT 1",
+      )
+      .get(input.title, input.sourceRef, channelsJson) as { id?: string } | undefined;
+    const sameKey = this.db
+      .prepare("SELECT id FROM opc_distributions WHERE idempotency_key=? LIMIT 1")
+      .get(storedKey) as { id?: string } | undefined;
+    if (samePayload?.id || sameKey?.id) {
+      throw new ApiError(409, "distribution_conflict", "重复的内容分发");
+    }
+
     const adaptedPayload: Record<string, string> = {};
 
     for (const ch of uniqueChannels) {
@@ -2484,22 +2567,31 @@ ${input.rawText.slice(0, 4000)}`,
 
     const id = randomUUID();
     const createdAt = nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO opc_distributions
-         (id, title, source_ref, channels, adapted_payload, status, results, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.title,
-        input.sourceRef,
-        JSON.stringify(uniqueChannels),
-        JSON.stringify(adaptedPayload),
-        status,
-        JSON.stringify(results),
-        createdAt,
-      );
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO opc_distributions
+           (id, title, source_ref, channels, adapted_payload, status, results, created_at, idempotency_key)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.title,
+          input.sourceRef,
+          channelsJson,
+          JSON.stringify(adaptedPayload),
+          status,
+          JSON.stringify(results),
+          createdAt,
+          storedKey,
+        );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE constraint failed/i.test(message)) {
+        throw new ApiError(409, "distribution_conflict", "重复的内容分发");
+      }
+      throw err;
+    }
 
     return {
       id,
@@ -2580,33 +2672,67 @@ ${input.rawText.slice(0, 4000)}`,
     const ts = nowIso();
     const envVars = safeJsonParse<Record<string, string>>(row.env_vars, {});
     const logs = safeJsonParse<DeploymentLogEntry[]>(row.logs, []);
+    const command = row.deploy_command.trim();
 
-    logs.push(
-      {
+    let status: DeploymentStatus = "failed";
+    let deployedAt: string | null = null;
+
+    if (!command) {
+      status = "skipped";
+      logs.push({
         at: ts,
-        level: "info",
+        level: "warn",
         action: "deploy",
-        message: `[Preflight] 校验目标主机 ${row.target_host} 与 ${Object.keys(envVars).length} 项环境变量`,
-      },
-      {
-        at: ts,
-        level: "info",
-        action: "deploy",
-        message: row.docker_image
-          ? `[Release] 拉取镜像 ${row.docker_image} 并滚动发布版本 ${row.version}`
-          : `[Release] 执行部署命令「${row.deploy_command || "systemctl reload app"}」发布版本 ${row.version}`,
-      },
-      {
-        at: ts,
-        level: "info",
-        action: "deploy",
-        message: `[Healthy] ${row.project}@${row.version} 外循环部署完成，健康探针通过`,
-      },
-    );
+        message: `[Skip] 未注册部署命令，已跳过 ${row.project}@${row.version} 的部署`,
+      });
+    } else {
+      logs.push(
+        {
+          at: ts,
+          level: "info",
+          action: "deploy",
+          message: `[Preflight] 校验目标主机 ${row.target_host} 与 ${Object.keys(envVars).length} 项环境变量`,
+        },
+        {
+          at: ts,
+          level: "info",
+          action: "deploy",
+          message: `[Release] 执行部署命令「${command}」发布版本 ${row.version}`,
+        },
+      );
+      const result = runDeployCommand(command);
+      if (result.exitCode === 0) {
+        status = "deployed";
+        deployedAt = ts;
+        logs.push(
+          {
+            at: ts,
+            level: "info",
+            action: "deploy",
+            message: `[Release] 部署命令退出码 0`,
+          },
+          {
+            at: ts,
+            level: "info",
+            action: "deploy",
+            message: `[Healthy] ${row.project}@${row.version} 外循环部署完成，健康探针通过`,
+          },
+        );
+      } else {
+        status = "failed";
+        const detail = result.stderr ? `：${result.stderr}` : "";
+        logs.push({
+          at: ts,
+          level: "error",
+          action: "deploy",
+          message: `[Error] 部署命令失败，退出码 ${result.exitCode}${detail}`,
+        });
+      }
+    }
 
     this.db
-      .prepare("UPDATE opc_deployments SET status='deployed', logs=?, deployed_at=?, updated_at=? WHERE id=?")
-      .run(JSON.stringify(logs), ts, ts, id);
+      .prepare("UPDATE opc_deployments SET status=?, logs=?, deployed_at=?, updated_at=? WHERE id=?")
+      .run(status, JSON.stringify(logs), deployedAt, ts, id);
 
     const updated = this.db.prepare("SELECT * FROM opc_deployments WHERE id=?").get(id) as unknown as DeploymentRow;
     return mapDeployment(updated);
@@ -2665,12 +2791,17 @@ ${input.rawText.slice(0, 4000)}`,
     const monthSet = new Set(monthList);
     const lossKillSwitchMonths = Math.max(1, this.providers.get().system.lossKillSwitchMonths || 3);
 
-    const flows = new Map<string, Map<string, { revenueUsd: number; costUsd: number }>>();
+    const flows = new Map<
+      string,
+      Map<string, { revenueUsd: number; costUsd: number; acceptedUsd: number; sunkUsd: number; unknownZero: boolean }>
+    >();
     const ensureProject = (project: string) => {
       let byMonth = flows.get(project);
       if (!byMonth) {
         byMonth = new Map();
-        for (const m of monthList) byMonth.set(m, { revenueUsd: 0, costUsd: 0 });
+        for (const m of monthList) {
+          byMonth.set(m, { revenueUsd: 0, costUsd: 0, acceptedUsd: 0, sunkUsd: 0, unknownZero: false });
+        }
         flows.set(project, byMonth);
       }
       return byMonth;
@@ -2710,6 +2841,31 @@ ${input.rawText.slice(0, 4000)}`,
         ensureProject(project);
         for (const [month, usd] of Object.entries(byMonth)) {
           if (Number.isFinite(usd) && usd > 0) addCost(project, month, usd);
+        }
+      }
+    }
+
+    if (this.hooks.readRunCostSplit) {
+      const split = this.hooks.readRunCostSplit(monthList);
+      for (const [project, byMonth] of Object.entries(split ?? {})) {
+        const bucket = ensureProject(project);
+        for (const [month, cell] of Object.entries(byMonth ?? {})) {
+          if (!monthSet.has(month)) continue;
+          const entry = bucket.get(month);
+          if (!entry) continue;
+          const acceptedRaw = Number(cell?.acceptedUsd);
+          const sunkRaw = Number(cell?.sunkUsd);
+          const acceptedUsd = Number.isFinite(acceptedRaw) ? acceptedRaw : 0;
+          const sunkUsd = Number.isFinite(sunkRaw) ? sunkRaw : 0;
+          if (cell?.unknown === true && acceptedUsd + sunkUsd === 0) {
+            entry.unknownZero = true;
+            continue;
+          }
+          if (acceptedUsd !== 0 || sunkUsd !== 0) {
+            entry.acceptedUsd += acceptedUsd;
+            entry.sunkUsd += sunkUsd;
+            entry.costUsd += acceptedUsd + sunkUsd;
+          }
         }
       }
     }
@@ -2770,9 +2926,18 @@ ${input.rawText.slice(0, 4000)}`,
       const cells: HeatmapCell[] = [];
       let totalRevenueUsd = 0;
       let totalCostUsd = 0;
+      let acceptedUsd = 0;
+      let sunkUsd = 0;
+      let unknownZero = false;
 
       for (const month of monthList) {
-        const entry = byMonth.get(month) ?? { revenueUsd: 0, costUsd: 0 };
+        const entry = byMonth.get(month) ?? {
+          revenueUsd: 0,
+          costUsd: 0,
+          acceptedUsd: 0,
+          sunkUsd: 0,
+          unknownZero: false,
+        };
         const revenueUsd = round2(entry.revenueUsd);
         const costUsd = round2(entry.costUsd);
         const netProfitUsd = round2(revenueUsd - costUsd);
@@ -2781,11 +2946,18 @@ ${input.rawText.slice(0, 4000)}`,
         cells.push({ month, revenueUsd, costUsd, netProfitUsd, status });
         totalRevenueUsd += revenueUsd;
         totalCostUsd += costUsd;
+        acceptedUsd += entry.acceptedUsd;
+        sunkUsd += entry.sunkUsd;
+        if (entry.unknownZero) unknownZero = true;
       }
 
       totalRevenueUsd = round2(totalRevenueUsd);
       totalCostUsd = round2(totalCostUsd);
+      acceptedUsd = round2(acceptedUsd);
+      sunkUsd = round2(sunkUsd);
       const totalNetProfitUsd = round2(totalRevenueUsd - totalCostUsd);
+      const costLabel =
+        unknownZero && totalCostUsd === 0 && acceptedUsd === 0 && sunkUsd === 0 ? "成本未知" : null;
 
       let consecutiveLossMonths = 0;
       let trailingLossUsd = 0;
@@ -2819,6 +2991,9 @@ ${input.rawText.slice(0, 4000)}`,
         cumulativeLossUsd,
         killSwitchAlert,
         killSwitch,
+        acceptedUsd,
+        sunkUsd,
+        costLabel,
       });
     }
 

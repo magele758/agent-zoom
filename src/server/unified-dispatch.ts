@@ -450,6 +450,26 @@ function doneStatus(status: string): boolean {
   return status === "done" || status === "published";
 }
 
+export function sumLedgerCostUsd(db: DatabaseSync, project: string): number {
+  try {
+    const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='opc_agent_runs'").get();
+    if (!table) return 0;
+    const cols = new Set(
+      (db.prepare("PRAGMA table_info(opc_agent_runs)").all() as Array<{ name?: string }>)
+        .map((col) => col.name)
+        .filter((name): name is string => Boolean(name)),
+    );
+    if (!cols.has("cost_source") || !cols.has("cost_usd")) return 0;
+    const row = db.prepare(
+      "SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM opc_agent_runs WHERE project = ? AND cost_source = 'ledger'",
+    ).get(project) as { usd?: number } | undefined;
+    const usd = Number(row?.usd ?? 0);
+    return Number.isFinite(usd) ? usd : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function taskRole(task: PlanningTask, fallback: "upstream" | "downstream" | "single"): "upstream" | "downstream" | "single" {
   const role = task.metadata?.multiRepoRole;
   if (role === "upstream" || role === "downstream" || role === "single") return role;
@@ -691,6 +711,42 @@ export class UnifiedDispatchService {
     return this.submitSingle(input, actor);
   }
 
+  private async rejectFrozenOrOverBudget(task: PlanningTask): Promise<void> {
+    const emergency = (task.type === "bug" && task.priority >= 9) || task.metadata.isEmergencyBug === true;
+    const admission = this.kernel.registry.checkAdmission(task.project || task.title, {
+      isEmergencyBug: emergency,
+    });
+    if (!admission.allowed) {
+      throw new ApiError(409, admission.code ?? "mainline_frozen", admission.reason ?? "主线冻结，拒绝派发");
+    }
+    const ledgerUsd = sumLedgerCostUsd(this.db, task.project);
+    const policyCap = this.kernel.decisions.getPolicy().autoApproveMaxCostUsd;
+    const rawBudget = task.metadata.budgetUsd;
+    const nodeBudget = typeof rawBudget === "number" && Number.isFinite(rawBudget) ? rawBudget : null;
+    const capUsd = nodeBudget === null ? policyCap : Math.min(policyCap, nodeBudget);
+    if (!(ledgerUsd > capUsd)) return;
+    const reason = `累计真实账本费用 $${ledgerUsd.toFixed(4)} 超过上限 $${capUsd.toFixed(4)}`;
+    await this.kernel.decisions.propose({
+      dedupeKey: `dispatch-budget:${task.project}:${task.id}`,
+      domain: "factory",
+      kind: "budget_cap",
+      riskLevel: "high",
+      projectOrAssetRef: task.project,
+      title: `超出预算，拒绝派发「${task.title.slice(0, 80)}」`,
+      backgroundSummary: reason,
+      costEstimateUsd: ledgerUsd,
+      costSource: "ledger",
+      options: [{
+        id: "hold",
+        label: "暂缓派发，转总裁信箱",
+        outcome: "rejected",
+        handlerKey: "factory.budget_hold",
+      }],
+      recommendedOptionId: "hold",
+    }).catch(() => {});
+    throw new ApiError(409, "budget_exceeded", reason);
+  }
+
   async dispatchExistingTask(
     taskId: string,
     options?: {
@@ -708,6 +764,7 @@ export class UnifiedDispatchService {
     if (task.type === "epic" && task.subtasks.length > 0) {
       throw new ApiError(400, "epic_has_subtasks", `禁止直接派发包含 ${task.subtasks.length} 个子任务的父级 Epic`);
     }
+    await this.rejectFrozenOrOverBudget(task);
     const active = this.findActiveRun(task.id);
     if (active) return this.receiptFromExisting(task, active, options?.strategy, options?.triggeredBy);
 
