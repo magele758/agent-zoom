@@ -405,7 +405,62 @@ function migrate(db: DatabaseSync) {
   add("tasks", "offer_until", "offer_until TEXT");
   add("tasks", "offer_index", "offer_index INTEGER");
   add("tasks", "claim_timeout_ms", "claim_timeout_ms INTEGER NOT NULL DEFAULT 120000");
+  // Option C (P1) three-system topic & provenance extensions
+  add("messages", "topic_id", "topic_id TEXT NOT NULL DEFAULT ''");
+  add("messages", "reply_to", "reply_to TEXT");
+  add("messages", "idempotency_key", "idempotency_key TEXT NOT NULL DEFAULT ''");
+  add("messages", "provenance_json", "provenance_json TEXT NOT NULL DEFAULT ''");
+  add("messages", "evidence_json", "evidence_json TEXT NOT NULL DEFAULT '[]'");
+  add("messages", "causal_json", "causal_json TEXT NOT NULL DEFAULT ''");
+  add("agents", "kind", "kind TEXT NOT NULL DEFAULT 'cli'");
+  add("agents", "external_bot_id", "external_bot_id TEXT NOT NULL DEFAULT ''");
   db.exec(`
+    CREATE TABLE IF NOT EXISTS room_topics (
+      id TEXT PRIMARY KEY,
+      room_id TEXT NOT NULL REFERENCES rooms(id),
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open',
+      accepted_message_id TEXT,
+      graph_id TEXT NOT NULL DEFAULT '',
+      bot_channel_id TEXT NOT NULL DEFAULT '',
+      distill_state TEXT NOT NULL DEFAULT 'none',
+      distill_error TEXT NOT NULL DEFAULT '',
+      proposal_id TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS room_topics_room_idx ON room_topics(room_id, updated_at);
+    CREATE TABLE IF NOT EXISTS room_topic_memories (
+      id TEXT PRIMARY KEY,
+      topic_id TEXT NOT NULL REFERENCES room_topics(id),
+      room_id TEXT NOT NULL,
+      mem_key TEXT NOT NULL,
+      mem_value TEXT NOT NULL,
+      author_type TEXT NOT NULL,
+      author_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (topic_id, mem_key)
+    );
+    CREATE INDEX IF NOT EXISTS room_topic_memories_topic_idx ON room_topic_memories(topic_id, updated_at);
+    CREATE TABLE IF NOT EXISTS room_topic_distill_queue (
+      id TEXT PRIMARY KEY,
+      topic_id TEXT NOT NULL,
+      room_id TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      proposal_id TEXT NOT NULL DEFAULT '',
+      next_retry_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS room_topic_distill_queue_status_idx ON room_topic_distill_queue(status, next_retry_at);
+    CREATE INDEX IF NOT EXISTS messages_topic_seq_idx ON messages(room_id, topic_id, seq);
+    CREATE UNIQUE INDEX IF NOT EXISTS messages_room_idempotency_idx
+      ON messages(room_id, idempotency_key) WHERE idempotency_key != '';
     CREATE TABLE IF NOT EXISTS pipeline_conclusions (
       id TEXT PRIMARY KEY,
       task_id TEXT NOT NULL,
