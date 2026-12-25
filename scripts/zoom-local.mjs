@@ -193,6 +193,12 @@ function workflowConfig(service) {
 async function loadService(local, pgUrl, links) {
   const { service } = local;
   const passthroughKeys = [
+    "PPENG_BASE_URL",
+    "PPENG_TOKEN",
+    "PPENG_WEB_URL",
+    "AGENT_HOME_WEB_URL",
+    "RAW_AGENT_WEB_URL",
+    "RAW_AGENT_WEB_PORT",
     "OPC_FEISHU_WEBHOOK_URL",
     "OPC_MOBILE_BASE_URL",
     "OPC_PUBLIC_URL",

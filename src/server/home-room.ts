@@ -756,6 +756,7 @@ export class HomeRoomBridge {
   }
 
   async patchChatRoom(roomId: string, raw: unknown): Promise<{ room: HomeChatRoom; links: HomeChatLink[] }> {
+    this.linkedChatRoom(roomId);
     const input = parse(patchChatRoomSchema, raw);
     if (!Object.keys(input).length) throw conflict("请提供要修改的群聊字段");
     const patched = await this.client.call(roomPath(roomId), z.object({ room: roomSchema }), input, "PATCH");
@@ -768,11 +769,13 @@ export class HomeRoomBridge {
   }
 
   async addChatMember(roomId: string, raw: unknown): Promise<{ room: HomeChatRoom }> {
+    this.linkedChatRoom(roomId);
     const { botId } = parse(chatMemberSchema, raw);
     return this.client.call(roomPath(roomId) + "/members", z.object({ room: roomSchema }), { botId }, "POST");
   }
 
   async removeChatMember(roomId: string, botId: string): Promise<{ room: HomeChatRoom }> {
+    this.linkedChatRoom(roomId);
     return this.client.call(
       roomPath(roomId) + "/members/" + encodeURIComponent(botId),
       z.object({ room: roomSchema }),
@@ -782,14 +785,17 @@ export class HomeRoomBridge {
   }
 
   async stopChatRoom(roomId: string): Promise<{ room: HomeChatRoom }> {
+    this.linkedChatRoom(roomId);
     return this.client.call(roomPath(roomId) + "/stop", z.object({ room: roomSchema }), {}, "POST");
   }
 
   async resumeChatRoom(roomId: string): Promise<{ room: HomeChatRoom }> {
+    this.linkedChatRoom(roomId);
     return this.client.call(roomPath(roomId) + "/resume", z.object({ room: roomSchema }), {}, "POST");
   }
 
   async chatMessages(roomId: string, opts: { limit?: number; beforeSeq?: number } = {}): Promise<HomeChatRoomDetail> {
+    this.linkedChatRoom(roomId);
     const query = new URLSearchParams({ limit: String(Math.min(Math.max(opts.limit ?? 80, 1), 200)) });
     if (opts.beforeSeq && Number.isSafeInteger(opts.beforeSeq) && opts.beforeSeq > 0) {
       query.set("beforeSeq", String(opts.beforeSeq));
@@ -811,6 +817,7 @@ export class HomeRoomBridge {
   }
 
   async sendChatMessage(roomId: string, raw: unknown) {
+    this.linkedChatRoom(roomId);
     const input = parse(sendChatMessageSchema, raw);
     const idempotencyKey = input.idempotencyKey ?? "opc-chat/" + randomUUID();
     const sent = await this.client.call(
@@ -851,6 +858,13 @@ export class HomeRoomBridge {
     return sent;
   }
 
+  private linkedChatRoom(roomId: string) {
+    const linked = this.db
+      .prepare("SELECT 1 FROM opc_home_chat_links WHERE connection=? AND remote_room=? LIMIT 1")
+      .get(this.client.identity, roomId);
+    if (!linked) throw new ApiError(403, "home_chat_room", "只能访问已绑定的 Agent Home 群聊。");
+  }
+
   private saveChatLink(scopeKey: string, remoteRoom: string, roomTitle: string) {
     this.db
       .prepare(
@@ -862,6 +876,8 @@ export class HomeRoomBridge {
 
   async setChatLink(raw: unknown): Promise<{ links: HomeChatLink[] }> {
     const input = parse(chatLinkSchema, raw);
+    const { room } = await this.client.call(roomPath(input.remoteRoom), z.object({ room: roomSchema }));
+    if (!allowed(room)) throw conflict("只能绑定活动的 Agent Home 群聊。");
     let roomTitle = input.roomTitle;
     if (!roomTitle) {
       const { room } = await this.client.call(roomPath(input.remoteRoom), z.object({ room: roomSchema }));
@@ -1029,8 +1045,15 @@ export function addHomeRoomRoutes(
   caller: (c: Context) => Principal,
 ) {
   const bridge = new HomeRoomBridge(store);
-  app.get(base, (c) => {
+  const authenticatedUser = (c: Context) => {
     const principal = caller(c);
+    const localUser = user(c);
+    if (principal.type !== "user" || principal.id !== localUser.id)
+      throw new ApiError(401, "auth", "请使用本机用户会话访问 Agent Home 讨论。");
+    return localUser;
+  };
+  app.get(base, (c) => {
+    const principal = authenticatedUser(c);
     return c.json({ localRooms: bridge.localRooms(principal), bindings: bridge.list(principal) });
   });
   app.get(base + "/directory", async (c) => {
@@ -1039,21 +1062,21 @@ export function addHomeRoomRoutes(
   });
   app.get(base + "/references", (c) => {
     const idea = c.req.query("idea") ?? "";
-    return c.json({ references: bridge.referencesForIdea(caller(c), idea) });
+    return c.json({ references: bridge.referencesForIdea(authenticatedUser(c), idea) });
   });
   app.post(base, async (c) => c.json(await bridge.bind(user(c), await c.req.json())));
-  app.get(base + "/:id/messages", (c) => c.json({ posts: bridge.posts(caller(c), c.req.param("id")!) }));
+  app.get(base + "/:id/messages", (c) => c.json({ posts: bridge.posts(authenticatedUser(c), c.req.param("id")!) }));
   app.get(base + "/:id/messages/:messageId", (c) =>
-    c.json(bridge.postDetail(caller(c), c.req.param("id")!, c.req.param("messageId")!)),
+    c.json(bridge.postDetail(authenticatedUser(c), c.req.param("id")!, c.req.param("messageId")!)),
   );
   app.post(base + "/:id/messages", async (c) =>
-    c.json(await bridge.send(caller(c), c.req.param("id")!, await c.req.json()), 202),
+    c.json(await bridge.send(authenticatedUser(c), c.req.param("id")!, await c.req.json()), 202),
   );
   app.post(base + "/:id/messages/:messageId/retry", async (c) =>
-    c.json(await bridge.retry(caller(c), c.req.param("id")!, c.req.param("messageId")!), 202),
+    c.json(await bridge.retry(authenticatedUser(c), c.req.param("id")!, c.req.param("messageId")!), 202),
   );
   app.post(base + "/:id/reconcile", async (c) => {
-    await bridge.reconcile(c.req.param("id")!, caller(c));
+    await bridge.reconcile(c.req.param("id")!, authenticatedUser(c));
     return c.json({ ok: true });
   });
   app.use(chatBase + "/*", async (c, next) => {
