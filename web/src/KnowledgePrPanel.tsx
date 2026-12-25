@@ -361,10 +361,12 @@ function KnowledgeSearch() {
 export function KnowledgePrPanel({
   focusProposalId,
   onJumpToTopic,
+  onHealthChange,
 }: {
   /** 深链定位：切到「全部」并高亮该提案。 */
   focusProposalId?: string;
   onJumpToTopic?: (topicId: string, roomId?: string) => void;
+  onHealthChange?: (health: ThreeSystemHealthView | null) => void;
 }) {
   const headingId = useId();
   const [filter, setFilter] = useState<ProposalFilter>(focusProposalId ? "all" : "pending");
@@ -382,10 +384,18 @@ export function KnowledgePrPanel({
   useEffect(() => {
     let active = true;
     threeSystemApi.health()
-      .then((next) => { if (active) setHealth(next); })
-      .catch(() => { if (active) setHealth(null); });
+      .then((next) => {
+        if (!active) return;
+        setHealth(next);
+        onHealthChange?.(next);
+      })
+      .catch(() => {
+        if (!active) return;
+        setHealth(null);
+        onHealthChange?.(null);
+      });
     return () => { active = false; };
-  }, [reload]);
+  }, [reload, onHealthChange]);
 
   useEffect(() => {
     let active = true;

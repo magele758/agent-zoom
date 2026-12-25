@@ -23,7 +23,6 @@ import { decisionTarget } from "./zoom-routes";
 import { messageText } from "./zoom-view";
 import { KnowledgePrPanel } from "./KnowledgePrPanel";
 import { LoopTraceBar } from "./LoopTraceBar";
-import { threeSystemApi } from "./three-system-api";
 import type { ThreeSystemHealthView } from "../../src/three-system-types";
 import "./founder-mailbox.css";
 
@@ -549,21 +548,6 @@ export function FounderMailbox({
     window.addEventListener("hashchange", syncHash);
     return () => window.removeEventListener("hashchange", syncHash);
   }, []);
-  useEffect(() => {
-    if (mailboxTab !== "knowledge-pr") return;
-    let active = true;
-    void threeSystemApi
-      .health()
-      .then((next) => {
-        if (active) setThreeSystemHealth(next);
-      })
-      .catch(() => {
-        if (active) setThreeSystemHealth(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, [mailboxTab]);
   const [mailbox, setMailbox] = useState<ExecutiveMailboxResponse | null>(null);
   const [decisions, setDecisions] = useState<DecisionPacket[]>([]);
   const [policy, setPolicy] = useState<GovernancePolicy | null>(null);
@@ -1377,6 +1361,7 @@ export function FounderMailbox({
           />
           <KnowledgePrPanel
             focusProposalId={focusProposalId || undefined}
+            onHealthChange={setThreeSystemHealth}
             onJumpToTopic={(topicId, roomId) => {
               const qs = new URLSearchParams({ view: "topics", topic: topicId });
               if (roomId) qs.set("room", roomId);

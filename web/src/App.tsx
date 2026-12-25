@@ -194,7 +194,7 @@ export function App() {
   const [bootError, setBootError] = useState("");
   const [roomId, setRoomId] = useState<string | null>(null);
   useEffect(() => {
-    if (!viewingChannels || channelView !== "topics") return;
+    if (!me || !viewingChannels || channelView !== "topics") return;
     let active = true;
     void threeSystemApi
       .health()
@@ -207,7 +207,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [viewingChannels, channelView, roomId]);
+  }, [me?.user.id, viewingChannels, channelView, roomId]);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [error, setError] = useState("");
   const [mobile, setMobile] = useState<"rooms" | "chat" | "tasks">("chat");
@@ -380,6 +380,7 @@ export function App() {
             type="button"
             data-testid="channel-view-messages"
             aria-pressed={channelView === "messages"}
+            style={channelView === "messages" ? { background: "#a13b22", color: "#fff", borderColor: "#a13b22" } : undefined}
             onClick={() => {
               setChannelView("messages");
               if (roomId && (targetTopic || targetView === "topics")) {
@@ -393,6 +394,7 @@ export function App() {
             type="button"
             data-testid="channel-view-topics"
             aria-pressed={channelView === "topics"}
+            style={channelView === "topics" ? { background: "#a13b22", color: "#fff", borderColor: "#a13b22" } : undefined}
             onClick={() => {
               setChannelView("topics");
               if (roomId) {
