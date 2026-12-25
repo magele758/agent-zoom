@@ -579,11 +579,54 @@ function resolveTokenForBase(
   return "";
 }
 
+const MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024;
+
 async function readJsonSafely(response: Response): Promise<{ ok: true; data: unknown } | { ok: false }> {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > MAX_JSON_RESPONSE_BYTES) {
+    await response.body?.cancel();
+    throw new PpengHttpError(502, "response_too_large", "ppeng response exceeded byte limit");
+  }
   try {
-    return { ok: true, data: await response.json() };
+    let text: string;
+    if (!response.body) {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      if (buf.byteLength > MAX_JSON_RESPONSE_BYTES) {
+        throw new PpengHttpError(502, "response_too_large", "ppeng response exceeded byte limit");
+      }
+      text = new TextDecoder().decode(buf);
+    } else {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            total += value.byteLength;
+            if (total > MAX_JSON_RESPONSE_BYTES) {
+              await reader.cancel();
+              throw new PpengHttpError(502, "response_too_large", "ppeng response exceeded byte limit");
+            }
+            chunks.push(value);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      text = new TextDecoder().decode(merged);
+    }
+    if (!text.trim()) return { ok: false };
+    return { ok: true, data: JSON.parse(text) };
   } catch (error) {
-    if (isTimeoutError(error)) throw error;
+    if (error instanceof PpengHttpError || isTimeoutError(error)) throw error;
     return { ok: false };
   }
 }

@@ -299,6 +299,9 @@ export function addThreeSystemRoutes(
   // 6. Post a message in topic (CLI agent or human; mirrors to CG; triggers @Bot turns for human posts)
   app.post(`${BASE}/topics/:topicId/messages`, async (c) => {
     const principal = options.member(c);
+    if (principal.type === "agent" && principal.paused) {
+      throw new ApiError(409, "stopped", "你已被停下，不能继续发言");
+    }
     const topicId = c.req.param("topicId");
     const topic = topics.getTopic(topicId);
     requireRoomMember(store, principal, topic.roomId);
@@ -346,6 +349,9 @@ export function addThreeSystemRoutes(
   // 7. Upsert shared topic memory (human or room member agent)
   app.put(`${BASE}/topics/:topicId/memories`, async (c) => {
     const principal = options.member(c);
+    if (principal.type === "agent" && principal.paused) {
+      throw new ApiError(409, "stopped", "你已被停下，不能修改共享记忆");
+    }
     const topicId = c.req.param("topicId");
     const topic = topics.getTopic(topicId);
     requireRoomMember(store, principal, topic.roomId);

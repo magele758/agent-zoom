@@ -14,6 +14,7 @@ import type {
   TopicMemoryRecord,
   TopicMessageRecord,
 } from "../three-system-types.ts";
+import { fenceUntrustedText } from "./room-topics.ts";
 
 export interface DistillCgClient {
   ensureGraph(graphId: string, title?: string): Promise<boolean>;
@@ -82,7 +83,7 @@ const MAX_EXCERPT_MESSAGES = 30;
 const MAX_EXCERPT_CHARS = 1000;
 
 export function distillIdempotencyKey(topic: RoomTopicRecord): string {
-  const revision = topic.acceptedMessageId || topic.resolvedAt || "resolved";
+  const revision = `${topic.resolvedAt || "resolved"}:${topic.acceptedMessageId || "auto"}`;
   return createHash("sha256").update(`opc-topic:${topic.id}:${revision}`).digest("hex");
 }
 
@@ -310,7 +311,9 @@ export class TopicDistillService {
         .slice(-MAX_EXCERPT_MESSAGES)
         .map((message) => {
           const author = message.provenance?.authority ?? message.authorType;
-          return `- ${author} · ${message.id}\n${quote(message.body.slice(0, MAX_EXCERPT_CHARS))}`;
+          const sliced = message.body.slice(0, MAX_EXCERPT_CHARS);
+          const safeText = message.provenance ? fenceUntrustedText(sliced, message.provenance) : sliced;
+          return `- ${author} · ${message.id}\n${quote(safeText)}`;
         });
       sections.push("## 话题讨论摘录", excerpt.join("\n") || "（无）");
     }

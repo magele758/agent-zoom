@@ -1057,14 +1057,14 @@ export function addHomeRoomRoutes(
     return c.json({ localRooms: bridge.localRooms(principal), bindings: bridge.list(principal) });
   });
   app.get(base + "/directory", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.directory());
   });
   app.get(base + "/references", (c) => {
     const idea = c.req.query("idea") ?? "";
     return c.json({ references: bridge.referencesForIdea(authenticatedUser(c), idea) });
   });
-  app.post(base, async (c) => c.json(await bridge.bind(user(c), await c.req.json())));
+  app.post(base, async (c) => c.json(await bridge.bind(authenticatedUser(c), await c.req.json())));
   app.get(base + "/:id/messages", (c) => c.json({ posts: bridge.posts(authenticatedUser(c), c.req.param("id")!) }));
   app.get(base + "/:id/messages/:messageId", (c) =>
     c.json(bridge.postDetail(authenticatedUser(c), c.req.param("id")!, c.req.param("messageId")!)),
@@ -1084,55 +1084,55 @@ export function addHomeRoomRoutes(
     await next();
   });
   app.get(chatBase + "/overview", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.chatOverview());
   });
   app.post(chatBase + "/rooms", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.createChatRoom(await c.req.json()), 201);
   });
   app.patch(chatBase + "/rooms/:roomId", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.patchChatRoom(c.req.param("roomId")!, await c.req.json()));
   });
   app.post(chatBase + "/rooms/:roomId/members", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.addChatMember(c.req.param("roomId")!, await c.req.json()));
   });
   app.delete(chatBase + "/rooms/:roomId/members/:botId", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.removeChatMember(c.req.param("roomId")!, c.req.param("botId")!));
   });
   app.get(chatBase + "/rooms/:roomId/messages", async (c) => {
-    user(c);
+    authenticatedUser(c);
     const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
     const beforeSeq = c.req.query("beforeSeq") ? Number(c.req.query("beforeSeq")) : undefined;
     return c.json(await bridge.chatMessages(c.req.param("roomId")!, { limit, beforeSeq }));
   });
   app.post(chatBase + "/rooms/:roomId/messages", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.sendChatMessage(c.req.param("roomId")!, await c.req.json()), 202);
   });
   app.post(chatBase + "/rooms/:roomId/stop", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.stopChatRoom(c.req.param("roomId")!));
   });
   app.post(chatBase + "/rooms/:roomId/resume", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.resumeChatRoom(c.req.param("roomId")!));
   });
   app.put(chatBase + "/links", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.setChatLink(await c.req.json()));
   });
   app.delete(chatBase + "/links", (c) => {
-    user(c);
+    authenticatedUser(c);
     const scopeKey = c.req.query("scopeKey") ?? "";
     if (!scopeKey) throw conflict("请指定要解除的提醒绑定范围");
     return c.json(bridge.deleteChatLink(scopeKey));
   });
   app.post(chatBase + "/notify-pending", async (c) => {
-    user(c);
+    authenticatedUser(c);
     return c.json(await bridge.notifyPendingDecisions());
   });
   return bridge;

@@ -79,11 +79,71 @@ function isTimeout(error: unknown): boolean {
   return error instanceof Error && error.name === "TimeoutError";
 }
 
-async function readJson(response: Response, signal: AbortSignal): Promise<unknown> {
+export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+class ResponseTooLargeError extends Error {
+  constructor() {
+    super("Upstream response body exceeded byte limit");
+    this.name = "ResponseTooLargeError";
+  }
+}
+
+async function readBoundedText(response: Response, signal: AbortSignal, maxBytes = MAX_RESPONSE_BYTES): Promise<string> {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel();
+    throw new ResponseTooLargeError();
+  }
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) throw new ResponseTooLargeError();
+    return new TextDecoder().decode(buf);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   try {
-    return await response.json();
-  } catch {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new ResponseTooLargeError();
+        }
+        chunks.push(value);
+      }
+    }
+  } catch (error) {
+    if (error instanceof ResponseTooLargeError) throw error;
     signal.throwIfAborted();
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+async function readJson(response: Response, signal: AbortSignal): Promise<unknown> {
+  let text: string;
+  try {
+    text = await readBoundedText(response, signal);
+  } catch (error) {
+    if (error instanceof ResponseTooLargeError) throw error;
+    signal.throwIfAborted();
+    return null;
+  }
+  if (!text.trim()) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
     return null;
   }
 }
@@ -369,6 +429,9 @@ export class EakbClient {
       response = result.response;
       json = await readJson(response, result.signal);
     } catch (error) {
+      if (error instanceof ResponseTooLargeError) {
+        throw new EakbClientError(502, "response_too_large", "EAKB response body exceeded byte limit");
+      }
       if (isTimeout(error)) throw new EakbClientError(504, "timeout", "EAKB request timed out");
       throw new EakbClientError(502, "unreachable", "EAKB request failed");
     }

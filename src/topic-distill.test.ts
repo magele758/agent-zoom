@@ -153,7 +153,7 @@ test("happy path: human_pinned CG decision, L2 knowledge PR, topic receipt", asy
   assert.equal(pr.sourceChannelId, "opc:r1:t1");
   assert.equal(
     pr.idempotencyKey,
-    createHash("sha256").update("opc-topic:t1:m1").digest("hex"),
+    createHash("sha256").update(`opc-topic:t1:${s.topic.resolvedAt}:m1`).digest("hex"),
   );
   assert.ok(pr.content.startsWith("## 已采纳核心结论"));
   assert.match(pr.content, /## 共享记忆[\s\S]*owner[\s\S]*平台组/);

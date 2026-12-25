@@ -2384,7 +2384,7 @@ export class Store {
       .prepare(
         `SELECT a.id, a.tags, a.level FROM agents a
          JOIN room_members m ON m.principal_id = a.id AND m.principal_type = 'agent'
-         WHERE m.room_id = ? AND a.paused = 0`,
+         WHERE m.room_id = ? AND a.paused = 0 AND COALESCE(a.kind, 'cli') != 'ppeng_bot'`,
       )
       .all(task.room_id) as Array<{ id: string; tags: string; level: number }>;
     return agents.filter((agent) => tagsMatch(wanted, parseTags(agent.tags)) && this.isIdle(agent.id));
@@ -2502,7 +2502,7 @@ export class Store {
       .prepare(
         `SELECT a.tags FROM agents a
          JOIN room_members m ON m.principal_id = a.id AND m.principal_type = 'agent'
-         WHERE m.room_id = ? AND a.paused = 0`,
+         WHERE m.room_id = ? AND a.paused = 0 AND COALESCE(a.kind, 'cli') != 'ppeng_bot'`,
       )
       .all(roomId) as Array<{ tags: string }>;
   }
@@ -2530,7 +2530,7 @@ export class Store {
       .prepare(
         `SELECT a.id, a.tags FROM agents a
          JOIN room_members m ON m.principal_id = a.id AND m.principal_type = 'agent'
-         WHERE m.room_id = ? AND a.paused = 0`,
+         WHERE m.room_id = ? AND a.paused = 0 AND COALESCE(a.kind, 'cli') != 'ppeng_bot'`,
       )
       .all(task.room_id) as Array<{ id: string; tags: string }>;
     for (const agent of agents) {
@@ -2636,7 +2636,7 @@ export class Store {
 
   private dispatchAddressed(task: TaskRow, named: Addressed[]) {
     const awake = this.db
-      .prepare(`SELECT id FROM agents WHERE paused = 0 AND id IN (${named.map(() => "?").join(",")})`)
+      .prepare(`SELECT id FROM agents WHERE paused = 0 AND COALESCE(kind, 'cli') != 'ppeng_bot' AND id IN (${named.map(() => "?").join(",")})`)
       .all(...named.map((item) => item.id)) as Array<{ id: string }>;
     const handles = named.map((item) => `@${item.handle}`).join(" ");
     const noted = (body: string) => {
@@ -2862,7 +2862,7 @@ export class Store {
       .prepare(
         `SELECT a.id FROM agents a
          JOIN room_members m ON m.principal_id = a.id AND m.principal_type = 'agent'
-         WHERE m.room_id = ? AND a.paused = 0`,
+         WHERE m.room_id = ? AND a.paused = 0 AND COALESCE(a.kind, 'cli') != 'ppeng_bot'`,
       )
       .all(roomId) as Array<{ id: string }>;
     for (const agent of agents) {
@@ -3121,7 +3121,7 @@ export class Store {
       .prepare(
         `SELECT a.id, a.handle FROM agents a
          JOIN room_members m ON m.principal_id = a.id AND m.principal_type = 'agent'
-         WHERE m.room_id = ?`,
+         WHERE m.room_id = ? AND COALESCE(a.kind, 'cli') != 'ppeng_bot'`,
       )
       .all(roomId) as Array<{ id: string; handle: string }>;
     return agents

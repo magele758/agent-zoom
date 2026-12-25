@@ -46,11 +46,31 @@ test("HomeRoom routes reject agent bearer tokens instead of impersonating the lo
   const headers = { authorization: `Bearer ${token}`, cookie };
   const list = await app.app.request("/api/opc/home-rooms", { headers });
   assert.equal(list.status, 401);
+  const directory = await app.app.request("/api/opc/home-rooms/directory", { headers });
+  assert.equal(directory.status, 401);
+  const bind = await app.app.request("/api/opc/home-rooms", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ localRoom: room, remoteRoom: "r1", botId: "b1" }),
+  });
+  assert.equal(bind.status, 401);
   const references = await app.app.request(
     "/api/opc/home-rooms/references?idea=22222222-3333-4444-8555-666666666666",
     { headers },
   );
   assert.equal(references.status, 401);
+  const chatOverview = await app.app.request("/api/opc/home-chat/overview", { headers });
+  assert.equal(chatOverview.status, 401);
+  const delLink = await app.app.request("/api/opc/home-chat/links?scopeKey=test", {
+    method: "DELETE",
+    headers,
+  });
+  assert.equal(delLink.status, 401);
+  const notifyPending = await app.app.request("/api/opc/home-chat/notify-pending", {
+    method: "POST",
+    headers,
+  });
+  assert.equal(notifyPending.status, 401);
 });
 
 test("unlinked Agent Home chat room IDs are rejected before remote access", async (t) => {

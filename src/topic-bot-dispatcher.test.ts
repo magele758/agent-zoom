@@ -1402,3 +1402,22 @@ test("rejects HTTP redirects, rejects non-JSON health HTML, and rejects mismatch
   assert.equal(mismatch[0]!.error, "message_not_in_topic");
 });
 
+test("HttpPpengThreadClient rejects oversized response bodies with response_too_large", async (t) => {
+  const bigServer = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    const chunk = Buffer.alloc(512 * 1024, 0x20);
+    res.write('{"bots":[');
+    for (let i = 0; i < 11; i++) {
+      if (!res.writableEnded) res.write(chunk);
+    }
+    res.end("]}");
+  });
+  await new Promise<void>((resolve) => bigServer.listen(0, "127.0.0.1", () => resolve()));
+  t.after(() => new Promise<void>((resolve) => bigServer.close(() => resolve())));
+  const port = (bigServer.address() as AddressInfo).port;
+  const client = new HttpPpengThreadClient({ baseUrl: `http://127.0.0.1:${port}`, timeoutMs: 2_000 });
+  await assert.rejects(client.listBots(), (err: unknown) => {
+    return err instanceof Error && "code" in err && (err as { code: string }).code === "response_too_large";
+  });
+});
+

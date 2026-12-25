@@ -275,7 +275,7 @@ export class RoomTopicService {
   constructor(private readonly store: Store) {}
 
   createTopic(roomId: string, input: { title: string; createdBy: string }): RoomTopicRecord {
-    this.requireRoom(roomId);
+    this.requireWritableRoom(roomId);
     const title = String(input.title ?? "").trim();
     if (!title) throw new ApiError(400, "empty_title", "话题标题不能为空");
     if (title.length > TITLE_LIMIT) throw new ApiError(400, "title_too_long", `话题标题最多 ${TITLE_LIMIT} 字`);
@@ -364,6 +364,10 @@ export class RoomTopicService {
 
   postTopicMessage(topicId: string, input: PostTopicMessageInput): PostTopicMessageResult {
     const topic = this.getTopic(topicId);
+    this.requireWritableRoom(topic.roomId);
+    if (input.authorType === "agent") {
+      this.requireActiveAgent(input.authorId);
+    }
     const idempotencyKey = String(input.idempotencyKey ?? "").trim();
     if (idempotencyKey) {
       const existing = this.findByIdempotency(topic.roomId, idempotencyKey);
@@ -381,6 +385,11 @@ export class RoomTopicService {
     const kind = String(input.kind ?? "chat").trim() || "chat";
     const replyTo = input.replyTo ? String(input.replyTo) : null;
     if (replyTo) this.requireTopicMessage(topicId, replyTo);
+    const untrustedForRouting =
+      input.authorType === "system" ||
+      input.provenance?.authority === "bot_relayed" ||
+      input.provenance?.authority === "external_untrusted" ||
+      input.provenance?.mustFenceAsData === true;
 
     const result = this.store.writeRoomMessages(() => {
       if (idempotencyKey) {
@@ -389,7 +398,7 @@ export class RoomTopicService {
           return { message: raced, deduped: true, mentionedBots: [] as TopicParticipantOption[], cliIds: [] as string[] };
         }
       }
-      const mentioned = this.resolveRoomMentions(topic.roomId, body);
+      const mentioned = untrustedForRouting ? [] : this.resolveRoomMentions(topic.roomId, body);
       const addressed = mentioned.map((item) => item.handle);
       const seqRow = this.store.db
         .prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM messages WHERE room_id = ?")
@@ -458,6 +467,10 @@ export class RoomTopicService {
     input: { key: string; value: string; authorType: string; authorId: string },
   ): TopicMemoryRecord {
     const topic = this.getTopic(topicId);
+    this.requireWritableRoom(topic.roomId);
+    if (input.authorType === "agent") {
+      this.requireActiveAgent(input.authorId);
+    }
     if (topic.status === "archived") throw new ApiError(409, "topic_archived", "话题已归档，不能改共享记忆");
     const key = String(input.key ?? "").trim();
     const value = String(input.value ?? "");
@@ -498,10 +511,19 @@ export class RoomTopicService {
     input: { acceptedMessageId?: string; resolvedBy: string },
   ): RoomTopicRecord {
     const topic = this.getTopic(topicId);
+    this.requireWritableRoom(topic.roomId);
     if (topic.status === "archived") throw new ApiError(409, "topic_archived", "话题已归档，不能标记解决");
     const acceptedMessageId = input.acceptedMessageId ? String(input.acceptedMessageId) : null;
     if (acceptedMessageId) this.requireTopicMessage(topicId, acceptedMessageId);
-    const stamp = nowIso();
+    // Repeated resolve with the same conclusion is idempotent: preserve resolved_at so distillation deduplicates.
+    if (topic.status === "resolved" && topic.acceptedMessageId === acceptedMessageId) {
+      return topic;
+    }
+    const prevMs = Math.max(
+      Date.parse(topic.updatedAt || "0") || 0,
+      Date.parse(topic.resolvedAt || "0") || 0,
+    );
+    const stamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
     this.store.db
       .prepare(
         `UPDATE room_topics
@@ -513,10 +535,25 @@ export class RoomTopicService {
   }
 
   reopenTopic(topicId: string): RoomTopicRecord {
-    this.getTopic(topicId);
-    const stamp = nowIso();
+    const topic = this.getTopic(topicId);
+    this.requireWritableRoom(topic.roomId);
+    const prevMs = Math.max(
+      Date.parse(topic.updatedAt || "0") || 0,
+      Date.parse(topic.resolvedAt || "0") || 0,
+    );
+    const stamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
     this.store.db
-      .prepare("UPDATE room_topics SET status = 'open', resolved_at = NULL, updated_at = ? WHERE id = ?")
+      .prepare(
+        `UPDATE room_topics
+         SET status = 'open',
+             accepted_message_id = NULL,
+             resolved_at = NULL,
+             distill_state = 'none',
+             distill_error = '',
+             proposal_id = '',
+             updated_at = ?
+         WHERE id = ?`,
+      )
       .run(stamp, topicId);
     return this.getTopic(topicId);
   }
@@ -584,12 +621,27 @@ export class RoomTopicService {
     return rows.map(presentParticipant);
   }
 
-  private requireRoom(roomId: string): { id: string; org_id: string; created_by: string } {
+  private requireRoom(roomId: string): { id: string; org_id: string; created_by: string; archived: number } {
     const row = this.store.db
-      .prepare("SELECT id, org_id, created_by FROM rooms WHERE id = ?")
-      .get(roomId) as { id: string; org_id: string; created_by: string } | undefined;
+      .prepare("SELECT id, org_id, created_by, COALESCE(archived, 0) AS archived FROM rooms WHERE id = ?")
+      .get(roomId) as { id: string; org_id: string; created_by: string; archived: number } | undefined;
     if (!row) throw new ApiError(404, "no_room", "没有这个频道");
     return row;
+  }
+
+  private requireWritableRoom(roomId: string): { id: string; org_id: string; created_by: string; archived: number } {
+    const row = this.requireRoom(roomId);
+    if (row.archived === 1) throw new ApiError(409, "room_archived", "频道已归档，不能继续写入");
+    return row;
+  }
+
+  private requireActiveAgent(agentId: string): void {
+    const row = this.store.db
+      .prepare("SELECT paused FROM agents WHERE id = ?")
+      .get(agentId) as { paused: number } | undefined;
+    if (row && row.paused === 1) {
+      throw new ApiError(409, "stopped", "你已被停下，不能继续操作");
+    }
   }
 
   private requireTopicMessage(topicId: string, messageId: string): void {

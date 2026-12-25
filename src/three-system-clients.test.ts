@@ -485,3 +485,38 @@ test("clients reject malformed success bodies instead of manufacturing persisted
     title: "Topic one", content: "Accepted conclusion", idempotencyKey: "topic-one-resolved",
   }));
 });
+
+test("clients enforce response body byte cap without buffering unbounded payloads", async (t) => {
+  const { createServer } = await import("node:http");
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    const chunk = Buffer.alloc(512 * 1024, 0x20);
+    // Stream >5 MiB without Content-Length to exercise streaming cap
+    res.write('{"proposals":[');
+    for (let i = 0; i < 11; i++) {
+      if (!res.writableEnded) res.write(chunk);
+    }
+    res.end("]}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const kb = new EakbClient(readThreeSystemConfig({
+    EAKB_BASE_URL: baseUrl,
+    EAKB_REVIEW_API_KEY: "test-review-key",
+    OPC_THREE_SYSTEM_TIMEOUT_MS: "2000",
+  }));
+  await assert.rejects(kb.listProposals(), (error: unknown) => {
+    assert.ok(error instanceof EakbClientError);
+    assert.equal(error.status, 502);
+    assert.equal(error.code, "response_too_large");
+    return true;
+  });
+  const cg = new ContextGraphClient(readThreeSystemConfig({
+    CONTEXT_GRAPH_URL: baseUrl,
+    OPC_THREE_SYSTEM_TIMEOUT_MS: "2000",
+  }));
+  await assert.rejects(cg.listNodes("chan_one"), /byte limit/);
+});
