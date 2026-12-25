@@ -21,6 +21,10 @@ import { MailboxIssueHistory, issueTaskTitle } from "./MailboxIssueHistory";
 import type { WorkflowDetail } from "../../src/workflow-types";
 import { decisionTarget } from "./zoom-routes";
 import { messageText } from "./zoom-view";
+import { KnowledgePrPanel } from "./KnowledgePrPanel";
+import { LoopTraceBar } from "./LoopTraceBar";
+import { threeSystemApi } from "./three-system-api";
+import type { ThreeSystemHealthView } from "../../src/three-system-types";
 import "./founder-mailbox.css";
 
 type MailFilter = "pending" | "working" | "decisions" | "all" | "executive" | "handled";
@@ -529,6 +533,37 @@ export function FounderMailbox({
   const linkedDecision = routeParams.get("decision");
   const linkedMessage = routeParams.get("message");
   const linkedId = linkedDecision ? "dec:" + linkedDecision : linkedMessage ? "sys:" + linkedMessage : "";
+  const [mailboxTab, setMailboxTab] = useState<"mailbox" | "knowledge-pr">(() =>
+    routeParams.get("tab") === "knowledge-pr" || Boolean(routeParams.get("proposal")) ? "knowledge-pr" : "mailbox",
+  );
+  const [focusProposalId, setFocusProposalId] = useState<string>(() => routeParams.get("proposal") ?? "");
+  const [threeSystemHealth, setThreeSystemHealth] = useState<ThreeSystemHealthView | null>(null);
+  useEffect(() => {
+    const syncHash = () => {
+      const params = new URLSearchParams(location.hash.split("?")[1] ?? "");
+      const proposal = params.get("proposal") ?? "";
+      setFocusProposalId(proposal);
+      if (params.get("tab") === "knowledge-pr" || proposal) setMailboxTab("knowledge-pr");
+      else if (params.get("tab") === "mailbox") setMailboxTab("mailbox");
+    };
+    window.addEventListener("hashchange", syncHash);
+    return () => window.removeEventListener("hashchange", syncHash);
+  }, []);
+  useEffect(() => {
+    if (mailboxTab !== "knowledge-pr") return;
+    let active = true;
+    void threeSystemApi
+      .health()
+      .then((next) => {
+        if (active) setThreeSystemHealth(next);
+      })
+      .catch(() => {
+        if (active) setThreeSystemHealth(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mailboxTab]);
   const [mailbox, setMailbox] = useState<ExecutiveMailboxResponse | null>(null);
   const [decisions, setDecisions] = useState<DecisionPacket[]>([]);
   const [policy, setPolicy] = useState<GovernancePolicy | null>(null);
@@ -1264,6 +1299,35 @@ export function FounderMailbox({
         {nav}
         <h1>总裁审批网关与信箱</h1>
         <div className="mb-head-actions">
+          <div role="tablist" aria-label="信箱与知识提案切换" style={{ display: "inline-flex", gap: "6px", marginRight: "4px" }}>
+            <button
+              type="button"
+              role="tab"
+              data-testid="mailbox-tab-decisions"
+              aria-selected={mailboxTab === "mailbox"}
+              className={mailboxTab === "mailbox" ? "mb-primary" : undefined}
+              onClick={() => {
+                setMailboxTab("mailbox");
+                setFocusProposalId("");
+                location.hash = "#mailbox";
+              }}
+            >
+              审批与决策
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="mailbox-tab-knowledge-pr"
+              aria-selected={mailboxTab === "knowledge-pr"}
+              className={mailboxTab === "knowledge-pr" ? "mb-primary" : undefined}
+              onClick={() => {
+                setMailboxTab("knowledge-pr");
+                location.hash = "#mailbox?tab=knowledge-pr";
+              }}
+            >
+              EAKB 知识提案与检索
+            </button>
+          </div>
           {policy && (
             <a className="mb-link-btn" href="#strategy-hub?tab=habits" title="切换自治档位、免打扰策略与偏好记忆">
               {policy.autonomyMode === "assisted"
@@ -1304,6 +1368,24 @@ export function FounderMailbox({
         </div>
       </header>
 
+      {mailboxTab === "knowledge-pr" ? (
+        <div style={{ padding: "14px 20px", display: "grid", gap: "12px", alignContent: "start" }}>
+          <LoopTraceBar
+            health={threeSystemHealth}
+            activeStage="eakb"
+            proposalId={focusProposalId || undefined}
+          />
+          <KnowledgePrPanel
+            focusProposalId={focusProposalId || undefined}
+            onJumpToTopic={(topicId, roomId) => {
+              const qs = new URLSearchParams({ view: "topics", topic: topicId });
+              if (roomId) qs.set("room", roomId);
+              location.hash = `#channels?${qs}`;
+            }}
+          />
+        </div>
+      ) : (
+      <>
       <div className="mb-shell">
         <aside className="mb-stream" aria-label="信件与审批列表">
           <div className="mb-stream-tools">
@@ -2291,6 +2373,8 @@ export function FounderMailbox({
             </div>
           )}
         </div>
+      )}
+      </>
       )}
     </section>
   );

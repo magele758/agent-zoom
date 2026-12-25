@@ -30,10 +30,14 @@ import type {
   SemanticSearchResultItem,
 } from "../../src/knowledge-canvas-types";
 import { request } from "./api";
+import { LoopTraceBar } from "./LoopTraceBar";
+import { TopicCgDrawer } from "./TopicCgDrawer";
+import { threeSystemApi } from "./three-system-api";
+import type { ThreeSystemHealthView } from "../../src/three-system-types";
 import "./knowledge-canvas.css";
 
 type CanvasToolMode = "select" | "ink" | "expand" | "connect";
-type SidebarTab = "compass" | "inspector" | "outline";
+type SidebarTab = "compass" | "inspector" | "outline" | "cg";
 
 interface PortalBreadcrumb {
   canvasId: string;
@@ -87,12 +91,13 @@ function describeError(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
-function parseHashCanvasParams(): { canvasId: string; nodeId: string } {
+function parseHashCanvasParams(): { canvasId: string; nodeId: string; graphId: string } {
   const rawQuery = location.hash.split("?")[1] ?? "";
   const params = new URLSearchParams(rawQuery);
   return {
     canvasId: params.get("id") ?? params.get("canvasId") ?? "",
     nodeId: params.get("node") ?? "",
+    graphId: params.get("graph") ?? params.get("cg") ?? "",
   };
 }
 
@@ -366,7 +371,12 @@ export function KnowledgeCanvas({
   const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarTab, setSidebarTab] = useState<SidebarTab>("compass");
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>(() =>
+    parseHashCanvasParams().graphId ? "cg" : "compass",
+  );
+  const [cgGraphId, setCgGraphId] = useState<string>(() => parseHashCanvasParams().graphId);
+  const [cgGraphInput, setCgGraphInput] = useState<string>(() => parseHashCanvasParams().graphId);
+  const [cgHealth, setCgHealth] = useState<ThreeSystemHealthView | null>(null);
   const [compassQuery, setCompassQuery] = useState("");
   const [compassAllCanvases, setCompassAllCanvases] = useState(true);
   const [compassResults, setCompassResults] = useState<SemanticSearchResultItem[]>([]);
@@ -508,7 +518,43 @@ export function KnowledgeCanvas({
     if (targetId) {
       void openCanvas(targetId, { focusNodeId: hashParams.nodeId || undefined });
     }
+    if (hashParams.graphId) {
+      setCgGraphId(hashParams.graphId);
+      setCgGraphInput(hashParams.graphId);
+      setSidebarOpen(true);
+      setSidebarTab("cg");
+    }
   }, [initialCanvasId, openCanvas]);
+
+  useEffect(() => {
+    const syncGraphFromHash = () => {
+      const next = parseHashCanvasParams().graphId;
+      if (next) {
+        setCgGraphId(next);
+        setCgGraphInput(next);
+        setSidebarOpen(true);
+        setSidebarTab("cg");
+      }
+    };
+    window.addEventListener("hashchange", syncGraphFromHash);
+    return () => window.removeEventListener("hashchange", syncGraphFromHash);
+  }, []);
+
+  useEffect(() => {
+    if (!cgGraphId && sidebarTab !== "cg") return;
+    let active = true;
+    void threeSystemApi
+      .health()
+      .then((next) => {
+        if (active) setCgHealth(next);
+      })
+      .catch(() => {
+        if (active) setCgHealth(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [cgGraphId, sidebarTab]);
 
   useEffect(() => {
     return () => {
@@ -1550,6 +1596,13 @@ export function KnowledgeCanvas({
             </div>
           )}
 
+          {cgGraphId && (
+            <div style={{ display: "grid", gap: "10px", marginBottom: "14px" }} data-testid="canvas-lobby-cg-panel">
+              <LoopTraceBar health={cgHealth} activeStage="cg" graphId={cgGraphId} />
+              <TopicCgDrawer graphId={cgGraphId} />
+            </div>
+          )}
+
           <form className="kc-create-bar" onSubmit={(e) => void handleCreateCanvas(e)}>
             <input
               name="name"
@@ -2326,6 +2379,15 @@ export function KnowledgeCanvas({
               >
                 ☰ 大纲 ({activeDetail.nodes.length})
               </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="canvas-tab-cg"
+                aria-selected={sidebarTab === "cg"}
+                onClick={() => setSidebarTab("cg")}
+              >
+                🕸 上下文图 v0.3
+              </button>
             </div>
 
             <div className="kc-sidebar-body">
@@ -2621,6 +2683,32 @@ export function KnowledgeCanvas({
                     )}
                   </ul>
                 </>
+              )}
+              {sidebarTab === "cg" && (
+                <div style={{ display: "grid", gap: "10px" }}>
+                  <LoopTraceBar health={cgHealth} activeStage="cg" graphId={cgGraphId || undefined} />
+                  <form
+                    className="kc-compass-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const clean = cgGraphInput.trim();
+                      setCgGraphId(clean);
+                    }}
+                  >
+                    <div className="kc-compass-row">
+                      <input
+                        type="text"
+                        value={cgGraphInput}
+                        onChange={(e) => setCgGraphInput(e.target.value)}
+                        placeholder="输入 Context Graph ID（如 chan_...）"
+                      />
+                      <button type="submit" className="kc-primary" disabled={!cgGraphInput.trim()}>
+                        载入
+                      </button>
+                    </div>
+                  </form>
+                  <TopicCgDrawer graphId={cgGraphId} />
+                </div>
               )}
             </div>
           </aside>

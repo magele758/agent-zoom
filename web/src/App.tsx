@@ -2,6 +2,10 @@ import { DelegateWork, DelegationProvider } from "./Delegation";
 import { ZoomInbox } from "./ZoomInbox";
 import { DesktopBridgePanel } from "./DesktopBridgePanel";
 import { CoordinatorPanel } from "./CoordinatorPanel";
+import { LoopTraceBar } from "./LoopTraceBar";
+import { RoomTopicsPanel } from "./RoomTopicsPanel";
+import { threeSystemApi } from "./three-system-api";
+import type { ThreeSystemHealthView } from "../../src/three-system-types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { groupById, GROUPS, groupLabel, groupsOf, splitTags } from "../../src/groups";
@@ -167,7 +171,19 @@ export function App() {
   const viewingBoard = Boolean(workflowRoute && workflowEnabled !== false);
   const viewingChannels = hash.split("?")[0] === "#channels";
   const channelParams = new URLSearchParams(viewingChannels ? hash.split("?")[1] : "");
-  const targetRoom=channelParams.get("room"), targetTask=channelParams.get("task");
+  const targetRoom = channelParams.get("room"),
+    targetTask = channelParams.get("task"),
+    targetTopic = channelParams.get("topic") ?? "",
+    targetView = channelParams.get("view") ?? "";
+  const [channelView, setChannelView] = useState<"messages" | "topics">(() =>
+    targetTopic || targetView === "topics" ? "topics" : "messages",
+  );
+  const [threeSystemHealth, setThreeSystemHealth] = useState<ThreeSystemHealthView | null>(null);
+  useEffect(() => {
+    if (!viewingChannels) return;
+    if (targetTopic || targetView === "topics") setChannelView("topics");
+    else if (targetView === "messages") setChannelView("messages");
+  }, [viewingChannels, targetTopic, targetView]);
   useEffect(() => {
     const sync = () => setHash(location.hash);
     window.addEventListener("hashchange", sync);
@@ -177,6 +193,21 @@ export function App() {
   const [me, setMe] = useState<Me | null>(null);
   const [bootError, setBootError] = useState("");
   const [roomId, setRoomId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!viewingChannels || channelView !== "topics") return;
+    let active = true;
+    void threeSystemApi
+      .health()
+      .then((next) => {
+        if (active) setThreeSystemHealth(next);
+      })
+      .catch(() => {
+        if (active) setThreeSystemHealth(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [viewingChannels, channelView, roomId]);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [error, setError] = useState("");
   const [mobile, setMobile] = useState<"rooms" | "chat" | "tasks">("chat");
@@ -325,7 +356,9 @@ export function App() {
           rooms={me.rooms}
           active={roomId}
           onPick={(id) => {
-            if(targetRoom)location.hash="channels";
+            if (targetRoom || targetTopic) {
+              location.hash = channelView === "topics" ? `#channels?room=${encodeURIComponent(id)}&view=topics` : "#channels";
+            }
             setRoomId(id);
             setMobile("chat");
           }}
@@ -340,24 +373,73 @@ export function App() {
         <div className="view-toolbar">
           <a href="#overview">全局看板</a>
           <a href="#home-room">Agent Home 群聊</a>
+          <a href="#mailbox?tab=knowledge-pr">EAKB 知识提案</a>
           <a href="#delegations">委派台</a>
           {workflowEnabled && <a href="#workflows">工作流决策</a>}
+          <button
+            type="button"
+            data-testid="channel-view-messages"
+            aria-pressed={channelView === "messages"}
+            onClick={() => {
+              setChannelView("messages");
+              if (roomId && (targetTopic || targetView === "topics")) {
+                location.hash = `#channels?room=${encodeURIComponent(roomId)}&view=messages`;
+              }
+            }}
+          >
+            频道消息
+          </button>
+          <button
+            type="button"
+            data-testid="channel-view-topics"
+            aria-pressed={channelView === "topics"}
+            onClick={() => {
+              setChannelView("topics");
+              if (roomId) {
+                location.hash = `#channels?room=${encodeURIComponent(roomId)}&view=topics`;
+              }
+            }}
+          >
+            三系统话题
+          </button>
           <button type="button" data-testid="toggle-channels" aria-expanded={channelsOpen} onClick={() => setChannelsOpen(!channelsOpen)}>{channelsOpen ? "收起频道" : "展开频道"}</button>
           <button type="button" data-testid="toggle-tools" aria-expanded={toolsOpen} onClick={() => setToolsOpen(!toolsOpen)}>{toolsOpen ? "收起任务与成员" : "任务与成员"}</button>
         </div>
-        <Channel
-          key={roomId}
-          roomId={roomId}
-          snap={snap?.room.id === roomId ? snap : null}
-          error={error}
-          onPosted={() => void refresh()}
-          onError={setError}
-          onClose={async () => {
-            if (!roomId) return;
-            try { await api.closeConversation(roomId); const next = await api.me(); setMe(next); setRoomId(next.rooms.find(room => room.general)?.id ?? next.rooms[0]?.id ?? null); }
-            catch (reason) { setError(reason instanceof Error ? reason.message : "关闭失败"); }
-          }}
-        />
+        {channelView === "topics" && roomId ? (
+          <div style={{ flex: 1, minHeight: 0, overflow: "auto", padding: "12px 16px", display: "grid", alignContent: "start", gap: "12px" }}>
+            <LoopTraceBar
+              health={threeSystemHealth}
+              activeStage="im"
+              roomId={roomId}
+              topicId={targetTopic || undefined}
+            />
+            <RoomTopicsPanel
+              roomId={roomId}
+              roomName={me.rooms.find((r) => r.id === roomId)?.name ?? snap?.room.name ?? "当前频道"}
+              initialTopicId={targetTopic || undefined}
+              onOpenProposal={(proposalId) => {
+                location.hash = `#mailbox?${new URLSearchParams({ tab: "knowledge-pr", proposal: proposalId })}`;
+              }}
+              onOpenCanvasGraph={(graphId) => {
+                location.hash = `#canvas?${new URLSearchParams({ graph: graphId })}`;
+              }}
+            />
+          </div>
+        ) : (
+          <Channel
+            key={roomId}
+            roomId={roomId}
+            snap={snap?.room.id === roomId ? snap : null}
+            error={error}
+            onPosted={() => void refresh()}
+            onError={setError}
+            onClose={async () => {
+              if (!roomId) return;
+              try { await api.closeConversation(roomId); const next = await api.me(); setMe(next); setRoomId(next.rooms.find(room => room.general)?.id ?? next.rooms[0]?.id ?? null); }
+              catch (reason) { setError(reason instanceof Error ? reason.message : "关闭失败"); }
+            }}
+          />
+        )}
       </main>
       <aside className={`side ${mobile === "tasks" ? "on" : ""}`}>
         {snap?.room.id === roomId ? (

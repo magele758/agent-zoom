@@ -17,6 +17,7 @@ import { addWorkflowRoutes, submitAuth, type configureWorkflow } from "./workflo
 import { addOpportunityRoutes } from "./autonomy.ts";
 import { addSourceDiscoveryRoutes, SourceDiscovery } from "./source-discovery.ts";
 import { addHomeRoomRoutes } from "./home-room.ts";
+import { addThreeSystemRoutes, type ThreeSystemRoutesOptions } from "./three-system-http.ts";
 import { agentDelegationRoutes, type AgentDelegations } from "./delegated-agent.ts";
 import { addActivityIndex } from "./company-activity-index.ts";
 import { addZoomRoutes } from "./zoom-http.ts";
@@ -63,6 +64,7 @@ export interface CreateAppOptions {
   hflowLedger?: HflowV3LedgerService;
   hflowHome?: string;
   attachHflowLedger?: boolean;
+  threeSystem?: Partial<Omit<ThreeSystemRoutesOptions, "user" | "member">>;
 }
 
 export function createApp(store: Store, options: CreateAppOptions = {}) {
@@ -111,8 +113,14 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     ? new SourceDiscovery(store.db, opportunities, discoveryConfig) : undefined;
   addSourceDiscoveryRoutes(app, sourceDiscovery, submitToken, homeUser);
   const activityIndex = addActivityIndex(app, store.db, homeUser, options.activityIndexEnabled === true);
-  const homeRooms = addHomeRoomRoutes(app, store, homeUser,
-    c => c.req.header("authorization") ? requireAgent(c.req.header("authorization")) : homeUser(c));
+  const memberOrUser = (c: Context) =>
+    c.req.header("authorization") ? requireAgent(c.req.header("authorization")) : homeUser(c);
+  const homeRooms = addHomeRoomRoutes(app, store, homeUser, memberOrUser);
+  const threeSystem = addThreeSystemRoutes(app, store, {
+    ...(options.threeSystem ?? {}),
+    user: homeUser,
+    member: memberOrUser,
+  });
   const agentWork = agentDelegationRoutes(app, store, c => requireAgent(c.req.header("authorization")));
   const {
     delegations,
@@ -1509,6 +1517,7 @@ export function createApp(store: Store, options: CreateAppOptions = {}) {
     opportunities,
     sourceDiscovery,
     homeRooms,
+    threeSystem,
     activityIndex,
     delegations,
     providers,

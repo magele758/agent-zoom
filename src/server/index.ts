@@ -25,6 +25,7 @@ const {
   opportunities,
   sourceDiscovery,
   homeRooms,
+  threeSystem,
   activityIndex,
   delegations,
   darkFactory,
@@ -114,6 +115,13 @@ reaper.unref?.();
 const syncRoomDiscussions = () => void homeRooms.tick().catch(error => console.error("房间回执核对", error));
 setInterval(syncRoomDiscussions, 5000).unref();
 syncRoomDiscussions();
+
+const drainThreeSystemDistill = () => {
+  if (!threeSystem.config.enabled) return;
+  void threeSystem.distill.tick().catch((error) => console.error("三系统蒸馏重试队列", error));
+};
+setInterval(drainThreeSystemDistill, 15_000).unref();
+setTimeout(drainThreeSystemDistill, 5_000).unref();
 
 const reconcileDelegations = () => void delegations.tick().catch(error => console.error("委派回执核对", error));
 setInterval(reconcileDelegations, 5000).unref();

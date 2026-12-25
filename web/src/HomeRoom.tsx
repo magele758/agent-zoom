@@ -887,7 +887,9 @@ export function HomeRoom({
           <div className="hr-head-crumbs">
             <a href="#overview">全局看板 ↗</a>
             {" · "}
-            <a href="#mailbox">总裁信箱 ↗</a>
+            <a href="#channels?view=topics">三系统话题工作台 ↗</a>
+            {" · "}
+            <a href="#mailbox?tab=knowledge-pr">EAKB 知识提案 ↗</a>
           </div>
           <h1>Agent Home 群聊</h1>
         </div>
