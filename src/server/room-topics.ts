@@ -22,6 +22,14 @@ const MEMORY_VALUE_LIMIT = 4000;
 
 const nowIso = () => new Date().toISOString();
 
+function monotonicTopicStamp(topic: Pick<RoomTopicRecord, "updatedAt" | "resolvedAt">): string {
+  const prevMs = Math.max(
+    Date.parse(topic.updatedAt || "0") || 0,
+    Date.parse(topic.resolvedAt || "0") || 0,
+  );
+  return new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+}
+
 type TopicRow = {
   id: string;
   room_id: string;
@@ -429,7 +437,7 @@ export class RoomTopicService {
           JSON.stringify(input.evidenceRefs ?? []),
           input.causal ? JSON.stringify(input.causal) : "",
         );
-      this.store.db.prepare("UPDATE room_topics SET updated_at = ? WHERE id = ?").run(stamp, topicId);
+      this.store.db.prepare("UPDATE room_topics SET updated_at = ? WHERE id = ?").run(monotonicTopicStamp(topic), topicId);
       const cliMentions = mentioned.filter((item) => item.kind !== "ppeng_bot");
       const cliIds: string[] = [];
       for (const agent of cliMentions) {
@@ -491,7 +499,7 @@ export class RoomTopicService {
            updated_at = excluded.updated_at`,
       )
       .run(id, topicId, topic.roomId, key, value, input.authorType, input.authorId, stamp);
-    this.store.db.prepare("UPDATE room_topics SET updated_at = ? WHERE id = ?").run(stamp, topicId);
+    this.store.db.prepare("UPDATE room_topics SET updated_at = ? WHERE id = ?").run(monotonicTopicStamp(topic), topicId);
     const row = this.store.db
       .prepare("SELECT * FROM room_topic_memories WHERE topic_id = ? AND mem_key = ?")
       .get(topicId, key) as MemoryRow;
@@ -519,11 +527,7 @@ export class RoomTopicService {
     if (topic.status === "resolved" && topic.acceptedMessageId === acceptedMessageId) {
       return topic;
     }
-    const prevMs = Math.max(
-      Date.parse(topic.updatedAt || "0") || 0,
-      Date.parse(topic.resolvedAt || "0") || 0,
-    );
-    const stamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+    const stamp = monotonicTopicStamp(topic);
     this.store.db
       .prepare(
         `UPDATE room_topics
@@ -537,11 +541,7 @@ export class RoomTopicService {
   reopenTopic(topicId: string): RoomTopicRecord {
     const topic = this.getTopic(topicId);
     this.requireWritableRoom(topic.roomId);
-    const prevMs = Math.max(
-      Date.parse(topic.updatedAt || "0") || 0,
-      Date.parse(topic.resolvedAt || "0") || 0,
-    );
-    const stamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+    const stamp = monotonicTopicStamp(topic);
     this.store.db
       .prepare(
         `UPDATE room_topics
@@ -568,7 +568,7 @@ export class RoomTopicService {
   }
 
   syncPpengBotAgents(roomId: string, bots: Array<{ id: string; name: string }>): TopicParticipantOption[] {
-    const room = this.requireRoom(roomId);
+    const room = this.requireWritableRoom(roomId);
     const stamp = nowIso();
     const synced: TopicParticipantOption[] = [];
     this.store.writeRoomMessages(() => {

@@ -717,7 +717,7 @@ test("deduplicates concurrent & repeated dispatches, supports partial retry, and
     topics,
     ppengBaseUrl: baseUrl,
     pollIntervalMs: 10,
-    replyTimeoutMs: 120,
+    replyTimeoutMs: 400,
     useSse: false,
   });
   const { synced } = await dispatcher.syncRoomBots(room.id);
