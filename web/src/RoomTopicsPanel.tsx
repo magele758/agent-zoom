@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type {
   RoomTopicRecord,
   TopicMessageRecord,
@@ -7,6 +7,13 @@ import type {
 import { mentionAtCaret, splitMentions } from "./mentions";
 import { threeSystemApi } from "./three-system-api.ts";
 import { TopicCgDrawer } from "./TopicCgDrawer.tsx";
+import {
+  buildTopicParticipantsView,
+  extractRecentParticipantHandles,
+  PARTICIPANT_KIND_FILTERS,
+  participantKindLabel,
+  type ParticipantKindFilter,
+} from "./topic-participants.ts";
 import "./three-system.css";
 
 export interface RoomTopicsPanelProps {
@@ -238,6 +245,9 @@ function SelectedTopic({ topic, onUpdateTopic, onOpenProposal, onOpenCanvasGraph
   const [memoryKey, setMemoryKey] = useState("");
   const [memoryValue, setMemoryValue] = useState("");
   const [cgOpen, setCgOpen] = useState(false);
+  const [participantKind, setParticipantKind] = useState<ParticipantKindFilter>("all");
+  const [participantQuery, setParticipantQuery] = useState("");
+  const [participantsExpanded, setParticipantsExpanded] = useState(false);
   const composer = useRef<HTMLTextAreaElement>(null);
   const actionLock = useRef(false);
   const mounted = useRef(false);
@@ -294,7 +304,15 @@ function SelectedTopic({ topic, onUpdateTopic, onOpenProposal, onOpenCanvasGraph
     }
   }
 
-  const participants = detail?.participants ?? [];
+  const participants = useMemo(() => detail?.participants ?? [], [detail?.participants]);
+  const recentHandles = useMemo(() => extractRecentParticipantHandles(detail?.messages ?? []), [detail?.messages]);
+  const participantsView = useMemo(() => buildTopicParticipantsView(participants, {
+    kind: participantKind,
+    query: participantQuery,
+    expanded: participantsExpanded,
+    expandOnSearch: true,
+    recentHandles,
+  }), [participants, participantKind, participantQuery, participantsExpanded, recentHandles]);
   const writable = topic.status !== "archived";
 
   function insertMention(handle: string) {
@@ -420,28 +438,80 @@ function SelectedTopic({ topic, onUpdateTopic, onOpenProposal, onOpenCanvasGraph
       {actionError && <p className="ts-error" role="alert">{actionError}</p>}
       {detail && (
         <>
-          <div className="ts-topic-participants ts-actions" role="group" aria-label="话题成员">
-            {participants.map((agent) => (
-              <button
-                key={agent.agentId}
-                type="button"
-                className="ts-participant"
-                data-kind={agent.kind}
-                title={`${agent.displayName} · ${agent.online ? "在线" : "离线"}`}
-                disabled={!writable || Boolean(pending)}
-                onClick={() => insertMention(agent.handle)}
-              >
-                <span className="ts-badge" data-kind={agent.kind} data-tone={agent.kind === "ppeng_bot" ? "info" : undefined}>
-                  {agent.kind === "ppeng_bot" ? "Bot" : "CLI"}
+          <div className="ts-topic-participants" role="group" aria-label="话题成员">
+            <div className="ts-participants-toolbar">
+              <div className="ts-participants-filters" role="group" aria-label="成员类型筛选">
+                {PARTICIPANT_KIND_FILTERS.map(({ value, label }) => (
+                  <button
+                    key={value}
+                    type="button"
+                    className="ts-pill"
+                    aria-pressed={participantsView.kind === value}
+                    onClick={() => setParticipantKind(value)}
+                  >
+                    {label} <span className="ts-participants-count">{participantsView.queryCounts[value]}</span>
+                  </button>
+                ))}
+              </div>
+              <input
+                type="search"
+                className="ts-participants-search"
+                aria-label="搜索成员"
+                placeholder="搜索成员 handle / 名称"
+                value={participantQuery}
+                onChange={(event) => setParticipantQuery(event.target.value)}
+              />
+              <button type="button" disabled={Boolean(pending)} onClick={() => void run("sync", async () => {
+                const { error } = await threeSystemApi.syncPpengBots(roomId);
+                await refresh();
+                if (error) setActionError(error);
+              })}>{pending === "sync" ? "同步中…" : "同步 ppeng Bot"}</button>
+            </div>
+            <div className="ts-participants-list ts-actions">
+              {participantsView.visible.map((agent) => (
+                <button
+                  key={agent.agentId}
+                  type="button"
+                  className="ts-participant"
+                  data-kind={agent.kind}
+                  title={`${agent.displayName} · ${agent.online ? "在线" : "离线"}`}
+                  disabled={!writable || Boolean(pending)}
+                  onClick={() => insertMention(agent.handle)}
+                >
+                  <span className="ts-badge" data-kind={agent.kind} data-tone={agent.kind === "ppeng_bot" ? "info" : undefined}>
+                    {participantKindLabel(agent.kind)}
+                  </span>
+                  @{agent.handle}
+                </button>
+              ))}
+              {participantsView.emptyReason && (
+                <span className="ts-muted" role="status">
+                  {participantsView.emptyReason === "no_participants" ? "暂无成员"
+                    : participantsView.emptyReason === "no_search_match" ? "没有匹配的成员" : "该类型下暂无成员"}
                 </span>
-                @{agent.handle}
-              </button>
-            ))}
-            <button type="button" disabled={Boolean(pending)} onClick={() => void run("sync", async () => {
-              const { error } = await threeSystemApi.syncPpengBots(roomId);
-              await refresh();
-              if (error) setActionError(error);
-            })}>{pending === "sync" ? "同步中…" : "同步 ppeng Bot"}</button>
+              )}
+            </div>
+            <div className="ts-participants-foot ts-muted">
+              <span role="status">
+                显示 {participantsView.visible.length} / {participantsView.matchedCount}
+                {participantsView.hasActiveFilter ? `（共 ${participantsView.totalCount}）` : ""}
+                {" · "}在线 {participantsView.counts.online}
+              </span>
+              {participantsView.canToggleCollapse && (
+                <button
+                  type="button"
+                  className="ts-participants-toggle"
+                  aria-expanded={!participantsView.isCollapsed}
+                  onClick={() => setParticipantsExpanded(!participantsExpanded)}
+                >
+                  {participantsView.isCollapsed ? `展开其余 ${participantsView.hiddenCount} 位` : "收起"}
+                </button>
+              )}
+              {participantsView.hasActiveFilter && (
+                <button type="button" className="ts-participants-toggle"
+                  onClick={() => { setParticipantKind("all"); setParticipantQuery(""); }}>清除筛选</button>
+              )}
+            </div>
           </div>
           <ol className="ts-topic-messages" aria-label="话题消息">
             {detail.messages.map((message) => {

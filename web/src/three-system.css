@@ -357,7 +357,22 @@ a.ts-loop-node:hover { border-color: var(--ts-line-strong); background: var(--ts
 .ts-topic-meta :is(h3, strong) { color: var(--ts-ink); }
 .ts-topic-meta strong { font-weight: 600; }
 .ts-topic-meta time { font: 11px var(--ts-digits); }
-.ts-topic-participants { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ts-topic-participants { display: grid; gap: 8px; }
+.ts-participants-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.ts-participants-filters { display: flex; flex-wrap: wrap; gap: 4px; }
+.ts-participants-count { font: 11px var(--ts-digits); color: inherit; opacity: 0.78; }
+.ts-participants-search { flex: 1 1 160px; min-width: 0; max-width: 280px; min-height: 28px; font-size: 12.5px; }
+/* 50+ 成员时限制高度，超出滚动，避免挤占消息区。 */
+.ts-participants-list { max-height: 148px; overflow-y: auto; align-content: flex-start; }
+.ts-participants-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; }
+[class^="ts-"] .ts-participants-foot button.ts-participants-toggle.ts-participants-toggle {
+  min-height: 0;
+  padding: 1px 8px;
+  border-color: var(--ts-line);
+  background: transparent;
+  color: var(--ts-accent);
+  font-size: 12px;
+}
 [class^="ts-"] .ts-topic-participants button.ts-participant.ts-participant {
   min-height: 28px;
   padding: 2px 9px 2px 4px;
