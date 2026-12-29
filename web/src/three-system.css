@@ -360,8 +360,17 @@ a.ts-loop-node:hover { border-color: var(--ts-line-strong); background: var(--ts
 .ts-topic-participants { display: grid; gap: 8px; }
 .ts-participants-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .ts-participants-filters { display: flex; flex-wrap: wrap; gap: 4px; }
-.ts-participants-count { font: 11px var(--ts-digits); color: inherit; opacity: 0.78; }
-.ts-participants-search { flex: 1 1 160px; min-width: 0; max-width: 280px; min-height: 28px; font-size: 12.5px; }
+.ts-participants-count { font: 11px var(--ts-digits); color: inherit; }
+button.ts-pill[aria-pressed="true"] .ts-participants-count { opacity: 0.85; }
+[class^="ts-"] .ts-participants-toolbar input.ts-participants-search.ts-participants-search {
+  flex: 1 1 160px;
+  min-width: 0;
+  max-width: 280px;
+  min-height: 28px;
+  padding: 3px 9px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
 /* 50+ 成员时限制高度，超出滚动，避免挤占消息区。 */
 .ts-participants-list { max-height: 148px; overflow-y: auto; align-content: flex-start; }
 .ts-participants-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; }
